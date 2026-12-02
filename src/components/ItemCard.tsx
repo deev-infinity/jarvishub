@@ -1,0 +1,335 @@
+import {
+  AlertCircle,
+  Code2,
+  Copy,
+  ExternalLink,
+  Pencil,
+  Pin,
+  Sparkles,
+  Terminal,
+  Unlink,
+} from "lucide-react";
+import { openInEditor, openInSystem, openInTerminal } from "../services/tauri";
+import { useJarvisStore } from "../store/useJarvisStore";
+import type { EditorType, ItemRecord, PathInspection, ViewMode } from "../types";
+import { ItemTypeIcon } from "./IconResolver";
+
+interface ItemCardProps {
+  item: ItemRecord;
+  inspection?: PathInspection;
+  viewMode: ViewMode;
+  sectionLabel?: string;
+  onEdit: (item: ItemRecord) => void;
+}
+
+function formatBytes(bytes: number | null | undefined): string | null {
+  if (bytes === null || bytes === undefined) return null;
+  if (bytes < 1024) return `${bytes} Б`;
+  const units = ["КБ", "МБ", "ГБ", "ТБ"];
+  let value = bytes / 1024;
+  let unitIdx = 0;
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024;
+    unitIdx++;
+  }
+  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unitIdx]}`;
+}
+
+export function ItemCard({
+  item,
+  inspection,
+  viewMode,
+  sectionLabel,
+  onEdit,
+}: ItemCardProps) {
+  const { pushToast, setSelectedTag, unlinkItemById } = useJarvisStore();
+
+  const isMissing = inspection?.status === "missing";
+  const formattedSize = formatBytes(inspection?.sizeBytes);
+
+  const runAction = async (fn: () => Promise<void>, errorTitle: string) => {
+    try {
+      await fn();
+    } catch (err) {
+      pushToast({
+        type: "error",
+        title: errorTitle,
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleCopyPath = async () => {
+    try {
+      await navigator.clipboard.writeText(item.physical_path);
+      pushToast({
+        type: "success",
+        title: "Путь скопирован",
+        description: item.physical_path,
+      });
+    } catch {
+      pushToast({
+        type: "error",
+        title: "Не удалось скопировать путь",
+      });
+    }
+  };
+
+  const handleEditor = (editor: EditorType) => {
+    void runAction(
+      () => openInEditor(item.physical_path, editor),
+      `Не удалось открыть в ${editor === "code" ? "VS Code" : "Cursor"}`
+    );
+  };
+
+  const actionButtons = (
+    <div className="flex items-center justify-between gap-2 flex-wrap">
+      <div className="flex items-center gap-1 flex-wrap">
+        <button
+          type="button"
+          onClick={() =>
+            void runAction(
+              () => openInSystem(item.physical_path),
+              "Ошибка открытия в системе"
+            )
+          }
+          title="Открыть в системе"
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#171B24] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 transition-colors"
+        >
+          <ExternalLink className="w-3 h-3" />
+          <span className={viewMode === "list" ? "hidden xl:inline" : ""}>
+            Открыть
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleEditor("code")}
+          title="Открыть в VS Code"
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#171B24] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 transition-colors"
+        >
+          <Code2 className="w-3 h-3 text-sky-400" />
+          <span>VS Code</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleEditor("cursor")}
+          title="Открыть в Cursor"
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#171B24] hover:bg-cyan-500/15 border border-[#1F2430] hover:border-cyan-500/40 text-slate-300 hover:text-cyan-300 transition-colors"
+        >
+          <Sparkles className="w-3 h-3 text-cyan-400" />
+          <span>Cursor</span>
+        </button>
+      </div>
+
+      <div className="flex items-center gap-1">
+        <button
+          type="button"
+          onClick={() =>
+            void runAction(
+              () => openInTerminal(item.physical_path),
+              "Не удалось открыть терминал"
+            )
+          }
+          title="Открыть терминал здесь"
+          className="p-1.5 rounded-md bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-slate-400 hover:text-slate-100 transition-colors"
+        >
+          <Terminal className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={handleCopyPath}
+          title="Копировать путь"
+          className="p-1.5 rounded-md bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-slate-400 hover:text-slate-100 transition-colors"
+        >
+          <Copy className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onEdit(item)}
+          title="Редактировать теги и заметку"
+          className="p-1.5 rounded-md bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-slate-400 hover:text-sky-300 transition-colors"
+        >
+          <Pencil className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void unlinkItemById(item.id)}
+          title="Открепить из раздела (файл на диске сохранится)"
+          className="p-1.5 rounded-md bg-[#171B24] hover:bg-rose-500/15 border border-[#1F2430] hover:border-rose-500/30 text-slate-400 hover:text-rose-400 transition-colors"
+        >
+          <Unlink className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </div>
+  );
+
+  if (viewMode === "list") {
+    return (
+      <div
+        className={`group flex items-center justify-between gap-4 rounded-xl bg-[#12151C] border px-4 py-3 transition-all ${
+          isMissing
+            ? "border-rose-500/35 bg-rose-950/10"
+            : "border-[#1F2430] hover:border-[#2E3648]"
+        }`}
+      >
+        <div className="flex items-center gap-3 min-w-0 flex-1">
+          <div className="w-9 h-9 rounded-lg bg-[#0B0D10] border border-[#1F2430] flex items-center justify-center shrink-0">
+            <ItemTypeIcon
+              itemType={item.item_type}
+              extension={inspection?.extension}
+              name={item.name}
+            />
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-sm font-medium text-slate-100 truncate">
+                {item.name}
+              </span>
+              {item.is_pinned && (
+                <Pin className="w-3 h-3 text-sky-400 shrink-0" />
+              )}
+              {sectionLabel && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#171B24] border border-[#1F2430] text-slate-400">
+                  {sectionLabel}
+                </span>
+              )}
+              {isMissing && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                  <AlertCircle className="w-3 h-3" />
+                  Не найден на диске
+                </span>
+              )}
+              {!isMissing && formattedSize && (
+                <span className="text-[11px] font-mono text-slate-500">
+                  {formattedSize}
+                </span>
+              )}
+            </div>
+
+            <p className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+              {item.physical_path}
+            </p>
+
+            {(item.tags.length > 0 || item.notes) && (
+              <div className="flex items-center gap-2 mt-1.5 flex-wrap">
+                {item.tags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => setSelectedTag(tag)}
+                    className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-sky-500/10 text-sky-300 border border-sky-500/20 hover:bg-sky-500/20 transition-colors"
+                  >
+                    #{tag}
+                  </button>
+                ))}
+                {item.notes && (
+                  <span className="text-[11px] text-slate-400 truncate max-w-md">
+                    {item.notes}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="shrink-0">{actionButtons}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`group flex flex-col justify-between rounded-xl bg-[#12151C] border p-4 transition-all ${
+        isMissing
+          ? "border-rose-500/35 bg-rose-950/10"
+          : "border-[#1F2430] hover:border-sky-500/35 hover:shadow-[0_0_24px_rgba(56,189,248,0.06)]"
+      }`}
+    >
+      <div>
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-lg bg-[#0B0D10] border border-[#1F2430] flex items-center justify-center shrink-0">
+              <ItemTypeIcon
+                itemType={item.item_type}
+                extension={inspection?.extension}
+                name={item.name}
+                className="w-5 h-5"
+              />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <h3 className="text-sm font-semibold text-slate-100 truncate">
+                  {item.name}
+                </h3>
+                {item.is_pinned && (
+                  <Pin className="w-3 h-3 text-sky-400 shrink-0" />
+                )}
+              </div>
+              <div className="flex items-center gap-2 mt-0.5 text-[11px] text-slate-500">
+                <span>
+                  {item.item_type === "folder" ? "Папка" : "Файл"}
+                </span>
+                {formattedSize && (
+                  <span className="font-mono">• {formattedSize}</span>
+                )}
+                {sectionLabel && (
+                  <span className="truncate text-slate-400">
+                    • {sectionLabel}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {isMissing && (
+            <span
+              title="Файл или папка не найдены по указанному пути"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-rose-500/15 text-rose-300 border border-rose-500/30 shrink-0"
+            >
+              <AlertCircle className="w-3 h-3" />
+              Missing
+            </span>
+          )}
+        </div>
+
+        <div className="mt-3 rounded-lg bg-[#0B0D10] border border-[#1F2430] px-2.5 py-1.5">
+          <p
+            className="text-[11px] font-mono text-slate-400 break-all line-clamp-2"
+            title={item.physical_path}
+          >
+            {item.physical_path}
+          </p>
+        </div>
+
+        {item.notes && (
+          <p className="mt-2.5 text-xs text-slate-400 line-clamp-2 leading-relaxed">
+            {item.notes}
+          </p>
+        )}
+
+        {item.tags.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 mt-3">
+            {item.tags.map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                onClick={() => setSelectedTag(tag)}
+                className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-sky-500/10 text-sky-300 border border-sky-500/20 hover:bg-sky-500/20 transition-colors"
+              >
+                #{tag}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="mt-4 pt-3 border-t border-[#1F2430]">{actionButtons}</div>
+    </div>
+  );
+}
