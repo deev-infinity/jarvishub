@@ -45,6 +45,7 @@ import type {
   NodeRecord,
   PathInspection,
   PeerRecord,
+  PendingFileEditRequest,
   RemoteCachedItem,
   SourceViewMode,
   ToastMessage,
@@ -79,6 +80,8 @@ interface JarvisState {
 
   hardwareStats: HardwareStats | null;
   accessProfiles: AccessProfile[];
+  pendingFileEdit: PendingFileEditRequest | null;
+  pendingFileEditResolver: ((confirmed: boolean) => void) | null;
 
   toasts: ToastMessage[];
   isLoading: boolean;
@@ -143,6 +146,10 @@ interface JarvisState {
   toggleJarvisFullscreen: () => void;
   sendJarvisPrompt: (text: string) => Promise<string | null>;
   clearJarvisHistory: () => Promise<void>;
+  requestFileEditConfirmation: (
+    req: PendingFileEditRequest
+  ) => Promise<boolean>;
+  resolveFileEditConfirmation: (confirmed: boolean) => void;
 
   pushToast: (toast: Omit<ToastMessage, "id">) => void;
   dismissToast: (id: string) => void;
@@ -185,6 +192,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
 
   hardwareStats: null,
   accessProfiles: [],
+  pendingFileEdit: null,
+  pendingFileEditResolver: null,
 
   toasts: [],
   isLoading: false,
@@ -824,6 +833,29 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         title: "Не удалось очистить историю",
         description: extractErrorMessage(err),
       });
+    }
+  },
+
+  requestFileEditConfirmation: (req) => {
+    const prev = get().pendingFileEditResolver;
+    if (prev) prev(false);
+
+    return new Promise<boolean>((resolve) => {
+      set({
+        pendingFileEdit: req,
+        pendingFileEditResolver: resolve,
+      });
+    });
+  },
+
+  resolveFileEditConfirmation: (confirmed) => {
+    const resolver = get().pendingFileEditResolver;
+    set({
+      pendingFileEdit: null,
+      pendingFileEditResolver: null,
+    });
+    if (resolver) {
+      resolver(confirmed);
     }
   },
 }));

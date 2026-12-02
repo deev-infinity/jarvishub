@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use tauri::Manager;
 
+use commands::apps::launch_app;
+use commands::browser::{open_url, read_active_browser_tab, read_local_clipboard};
 use commands::device::get_device_info;
+use commands::files::{assistant_create_file, assistant_edit_file, assistant_read_file};
 use commands::fs_ops::{inspect_path, open_in_editor, open_in_system, open_in_terminal};
 use commands::jarvis::{create_note_file, jarvis_gemini_generate};
 use db::{get_db_url, get_default_transfer_dir};
@@ -82,6 +85,13 @@ pub fn run() {
             create_access_profile,
             toggle_access_profile,
             delete_access_profile,
+            launch_app,
+            assistant_create_file,
+            assistant_read_file,
+            assistant_edit_file,
+            open_url,
+            read_active_browser_tab,
+            read_local_clipboard,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

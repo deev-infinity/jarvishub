@@ -2,14 +2,22 @@ import { useJarvisStore } from "../store/useJarvisStore";
 import type { JarvisMessageRecord, JarvisToolCallLog } from "../types";
 import { getSetting, insertItem } from "./database";
 import {
+  assistantCreateFile,
+  assistantEditFile,
+  assistantReadFile,
   controlLocalSession,
   controlPeerSession,
+  copyToClipboard,
   createNoteFile,
   jarvisGeminiGenerate,
+  launchApp,
   notifyPeersTreeChanged,
   openInEditor,
   openInSystem,
   openInTerminal,
+  openUrl,
+  readActiveBrowserTab,
+  readLocalClipboard,
   sendClipboardToPeer,
   transferToPeer,
   wakePeer,
@@ -190,6 +198,135 @@ const TOOL_DECLARATIONS = [
           description: "На каком ПК открыть сессию Kids (peer или local).",
         },
       },
+    },
+  },
+  {
+    name: "launch_app",
+    description:
+      "Запустить любую установленную программу на текущем ПК (поддерживает нечёткий поиск и русские названия, например «курсор» -> Cursor, «хром» -> Google Chrome).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        app_name: {
+          type: "STRING",
+          description: "Название программы для запуска.",
+        },
+      },
+      required: ["app_name"],
+    },
+  },
+  {
+    name: "create_file",
+    description:
+      "Создать новый файл (код, скрипт, конфиг, документ) на диске и привязать его в JarvisHub. По умолчанию защищает от перезаписи существующих файлов.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path_or_name: {
+          type: "STRING",
+          description: "Имя файла (например script.py) или полный путь.",
+        },
+        content: {
+          type: "STRING",
+          description: "Содержимое файла.",
+        },
+        node_id: {
+          type: "INTEGER",
+          description: "Необязательный ID раздела JarvisHub для привязки.",
+        },
+        overwrite: {
+          type: "BOOLEAN",
+          description: "Разрешить перезапись, если файл уже существует (по умолчанию false).",
+        },
+      },
+      required: ["path_or_name", "content"],
+    },
+  },
+  {
+    name: "read_file",
+    description:
+      "Прочитать содержимое текстового файла или кода на диске (до 32 КБ) по пути или item_id для анализа.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path_or_item_id: {
+          type: "STRING",
+          description: "Полный путь к файлу или числовой item_id / имя элемента.",
+        },
+      },
+      required: ["path_or_item_id"],
+    },
+  },
+  {
+    name: "append_or_edit_file",
+    description:
+      "Дописать в конец или заменить содержимое файла (всегда запрашивает подтверждение пользователя в интерфейсе).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path_or_item_id: {
+          type: "STRING",
+          description: "Полный путь к файлу или числовой item_id.",
+        },
+        content: {
+          type: "STRING",
+          description: "Новый или дописываемый текст.",
+        },
+        mode: {
+          type: "STRING",
+          enum: ["append", "replace"],
+          description: "Режим: append (дописать) или replace (заменить).",
+        },
+      },
+      required: ["path_or_item_id", "content", "mode"],
+    },
+  },
+  {
+    name: "open_url",
+    description:
+      "Открыть веб-ссылку (только http:// или https://) в браузере по умолчанию.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        url: {
+          type: "STRING",
+          description: "URL вида https://...",
+        },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "read_active_browser_tab",
+    description:
+      "Получить URL, заголовок и текст активной вкладки Safari / Google Chrome на macOS (или из буфера обмена) для пересказа или разбора.",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
+  {
+    name: "read_local_clipboard",
+    description:
+      "Прочитать текст из системного буфера обмена текущего компьютера.",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
+  {
+    name: "write_local_clipboard",
+    description:
+      "Записать текст в системный буфер обмена текущего компьютера.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        text: {
+          type: "STRING",
+          description: "Текст для копирования в буфер обмена.",
+        },
+      },
+      required: ["text"],
     },
   },
 ];
@@ -555,6 +692,182 @@ async function executeTool(
         };
       }
 
+      case "launch_app": {
+        const appName = String(args.app_name ?? "").trim();
+        const msg = await launchApp(appName);
+        return {
+          output: { ok: true, message: msg },
+          log: { name, args, resultSummary: msg, ok: true },
+        };
+      }
+
+      case "create_file": {
+        const pathOrName = String(args.path_or_name ?? "").trim();
+        const content = String(args.content ?? "");
+        const overwrite = Boolean(args.overwrite ?? false);
+        const requestedNodeId = args.node_id ? Number(args.node_id) : null;
+        const targetNodeId =
+          requestedNodeId ?? store.selectedNodeId ?? store.nodes[0]?.id ?? null;
+
+        const folderItem = targetNodeId
+          ? store.items.find(
+              (i) => i.node_id === targetNodeId && i.item_type === "folder"
+            )
+          : undefined;
+
+        const created = await assistantCreateFile(
+          pathOrName,
+          content,
+          folderItem?.physical_path ?? null,
+          overwrite
+        );
+
+        if (targetNodeId !== null) {
+          try {
+            await insertItem({
+              node_id: targetNodeId,
+              name: created.name,
+              physical_path: created.path,
+              item_type: "file",
+              device_name: store.deviceInfo?.hostname ?? "Local-Device",
+              tags: ["jarvis-created"],
+              notes: "Создано ассистентом Jarvis",
+            });
+            await store.refreshLocalItems();
+            void notifyPeersTreeChanged();
+          } catch {
+            // If item already attached when overwrite=true, refresh only
+            await store.refreshLocalItems();
+          }
+        }
+
+        return {
+          output: { ok: true, ...created, nodeId: targetNodeId },
+          log: {
+            name,
+            args: { pathOrName, overwrite },
+            resultSummary: `Создан файл «${created.name}» (${created.sizeBytes} Б)`,
+            ok: true,
+          },
+        };
+      }
+
+      case "read_file": {
+        const raw = String(args.path_or_item_id ?? "").trim();
+        const resolvedPath = resolvePathOrItemId(raw);
+        const readRes = await assistantReadFile(resolvedPath);
+        return {
+          output: { ok: true, ...readRes },
+          log: {
+            name,
+            args: { path_or_item_id: raw },
+            resultSummary: `Прочитано «${readRes.name}» (${readRes.content.length} симв.${
+              readRes.truncated ? ", обрезано до 32 КБ" : ""
+            })`,
+            ok: true,
+          },
+        };
+      }
+
+      case "append_or_edit_file": {
+        const raw = String(args.path_or_item_id ?? "").trim();
+        const content = String(args.content ?? "");
+        const mode = String(args.mode ?? "append").toLowerCase() === "replace"
+          ? "replace"
+          : "append";
+        const resolvedPath = resolvePathOrItemId(raw);
+        const fileName = resolvedPath.split(/[\\/]/).pop() || resolvedPath;
+
+        const confirmed = await store.requestFileEditConfirmation({
+          path: resolvedPath,
+          name: fileName,
+          mode,
+          content,
+        });
+
+        if (!confirmed) {
+          return {
+            output: {
+              ok: false,
+              cancelled: true,
+              message: "Пользователь отменил изменение файла.",
+            },
+            log: {
+              name,
+              args: { path: resolvedPath, mode },
+              resultSummary: `Отменено пользователем (${fileName})`,
+              ok: false,
+            },
+          };
+        }
+
+        const edited = await assistantEditFile(resolvedPath, content, mode);
+        await store.refreshLocalItems();
+        return {
+          output: { ok: true, ...edited, mode },
+          log: {
+            name,
+            args: { path: resolvedPath, mode },
+            resultSummary: `Обновлён «${edited.name}» (${mode})`,
+            ok: true,
+          },
+        };
+      }
+
+      case "open_url": {
+        const url = String(args.url ?? "").trim();
+        const opened = await openUrl(url);
+        return {
+          output: { ok: true, url: opened },
+          log: {
+            name,
+            args: { url: opened },
+            resultSummary: `Открыта ссылка ${opened}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "read_active_browser_tab": {
+        const tab = await readActiveBrowserTab();
+        return {
+          output: { ok: true, ...tab },
+          log: {
+            name,
+            args,
+            resultSummary: `${tab.browser}: ${tab.title || tab.url || "буфер"}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "read_local_clipboard": {
+        const text = await readLocalClipboard();
+        return {
+          output: { ok: true, text },
+          log: {
+            name,
+            args,
+            resultSummary: `Прочитан буфер (${text.length} симв.)`,
+            ok: true,
+          },
+        };
+      }
+
+      case "write_local_clipboard": {
+        const text = String(args.text ?? "");
+        await copyToClipboard(text);
+        return {
+          output: { ok: true, chars: text.length },
+          log: {
+            name,
+            args: { chars: text.length },
+            resultSummary: `Записано в буфер (${text.length} симв.)`,
+            ok: true,
+          },
+        };
+      }
+
       default:
         throw new Error(`Неизвестный инструмент: ${name}`);
     }
@@ -570,6 +883,23 @@ async function executeTool(
       },
     };
   }
+}
+
+function resolvePathOrItemId(raw: string): string {
+  const store = useJarvisStore.getState();
+  if (/^\d+$/.test(raw)) {
+    const id = Number(raw);
+    const byId = store.items.find((i) => i.id === id);
+    if (byId) return byId.physical_path;
+  }
+  const lower = raw.toLowerCase();
+  const byName = store.items.find(
+    (i) => i.name.toLowerCase() === lower || i.name.toLowerCase().includes(lower)
+  );
+  if (byName && !raw.includes("/") && !raw.includes("\\")) {
+    return byName.physical_path;
+  }
+  return raw;
 }
 
 async function runOfflineCommand(userText: string): Promise<AgentTurnResult> {
@@ -799,10 +1129,103 @@ async function runOfflineCommand(userText: string): Promise<AgentTurnResult> {
     };
   }
 
+  // 8. Launch app / Open URL / Browser tab / File tools / Local clipboard
+  const urlMatch = trimmed.match(/^(?:открой\s+ссылку|открой\s+сайт|open\s+url|открой)\s+(https?:\/\/\S+)$/i);
+  if (urlMatch) {
+    const { output, log } = await executeTool("open_url", { url: urlMatch[1] });
+    return {
+      replyText: output.ok
+        ? `Открываю ссылку в браузере: ${String(output.url)}`
+        : `Ошибка URL: ${String(output.error ?? "")}`,
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
+  const launchMatch = trimmed.match(
+    /^(?:открой\s+программу|запусти\s+программу|запусти|launch)\s+(.+)$/i
+  );
+  if (launchMatch) {
+    const { output, log } = await executeTool("launch_app", {
+      app_name: launchMatch[1].trim(),
+    });
+    return {
+      replyText: output.ok
+        ? String(output.message)
+        : `Не удалось запустить: ${String(output.error ?? "")}`,
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
+  if (/^(?:прочитай\s+вкладку|что\s+в\s+браузере|вкладка\s+браузера)/i.test(lower)) {
+    const { output, log } = await executeTool("read_active_browser_tab", {});
+    if (!output.ok) {
+      return {
+        replyText: String(output.error ?? "Не удалось прочитать вкладку."),
+        toolCalls: [log],
+        usedOfflineFallback: true,
+      };
+    }
+    const snippet = String(output.text ?? "").slice(0, 1000);
+    return {
+      replyText: `Вкладка (${String(output.browser)}): ${String(
+        output.title || output.url
+      )}\n${output.url ? `URL: ${String(output.url)}\n` : ""}\n${
+        snippet || "(текст страницы недоступен — разрешите JavaScript from Apple Events или скопируйте текст)"
+      }`,
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
+  const readFileMatch = trimmed.match(/^(?:прочитай\s+файл|read\s+file)\s+(.+)$/i);
+  if (readFileMatch) {
+    const { output, log } = await executeTool("read_file", {
+      path_or_item_id: readFileMatch[1].trim(),
+    });
+    return {
+      replyText: output.ok
+        ? `Содержимое «${String(output.name)}»:\n\n${String(output.content)}`
+        : `Ошибка чтения: ${String(output.error ?? "")}`,
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
+  const createFileMatch = trimmed.match(/^(?:создай\s+файл|create\s+file)\s+([^|]+)\|([\s\S]+)$/i);
+  if (createFileMatch) {
+    const { output, log } = await executeTool("create_file", {
+      path_or_name: createFileMatch[1].trim(),
+      content: createFileMatch[2].trim(),
+    });
+    return {
+      replyText: output.ok
+        ? `Файл «${String(output.name)}» создан: ${String(output.path)}`
+        : `Не удалось создать файл: ${String(output.error ?? "")}`,
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
+  if (/^(?:прочитай\s+буфер|что\s+в\s+буфере)/i.test(lower)) {
+    const { output, log } = await executeTool("read_local_clipboard", {});
+    return {
+      replyText: output.ok
+        ? `В буфере обмена:\n\n${String(output.text)}`
+        : `Буфер пуст: ${String(output.error ?? "")}`,
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
   return {
     replyText:
       "API-ключ Gemini не задан, активен локальный offline-режим. Доступные быстрые команды:\n" +
       "• «статус системы»\n" +
+      "• «запусти <программа>» (например: «запусти курсор»)\n" +
+      "• «открой ссылку https://...» / «прочитай вкладку»\n" +
+      "• «создай файл имя.txt | текст» / «прочитай файл <имя>»\n" +
       "• «найди <название или тег>»\n" +
       "• «открой <имя> [в cursor | в vscode | в терминале]»\n" +
       "• «заметка: <заголовок> | <текст>»\n" +

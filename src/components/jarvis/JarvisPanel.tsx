@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
+  Clipboard,
+  Copy,
+  FileWarning,
+  Globe,
   Maximize2,
   Mic,
   Minimize2,
@@ -17,6 +21,11 @@ import {
   XCircle,
 } from "lucide-react";
 import { useJarvisVoice } from "../../hooks/useJarvisVoice";
+import {
+  copyToClipboard,
+  readActiveBrowserTab,
+  readLocalClipboard,
+} from "../../services/tauri";
 import { useJarvisStore } from "../../store/useJarvisStore";
 import type { JarvisCoreState } from "../../types";
 import { JarvisCore } from "./JarvisCore";
@@ -33,10 +42,12 @@ export function JarvisPanel() {
     jarvisMessages,
     jarvisPanelMode,
     jarvisThinking,
+    pendingFileEdit,
     setJarvisPanelMode,
     toggleJarvisFullscreen,
     sendJarvisPrompt,
     clearJarvisHistory,
+    resolveFileEditConfirmation,
     pushToast,
   } = useJarvisStore();
 
@@ -81,6 +92,54 @@ export function JarvisPanel() {
   });
 
   speakProxyRef.current = voice.speak;
+
+  const handleClipboardAction = async (
+    actionLabel: "Перевести" | "Выжимка" | "Ответить" | "Разобрать код"
+  ) => {
+    try {
+      const clip = await readLocalClipboard();
+      if (!clip.trim()) {
+        pushToast({ type: "warning", title: "Буфер обмена пуст" });
+        return;
+      }
+      const promptMap: Record<typeof actionLabel, string> = {
+        Перевести: `Переведи следующий текст из буфера обмена (на русский, если он иностранный, или на английский, если он на русском):\n\n${clip}`,
+        Выжимка: `Сделай краткую структурную выжимку (главные тезисы) из следующего текста:\n\n${clip}`,
+        Ответить: `Подготовь вежливый, чёткий и готовый к отправке ответ на следующее сообщение:\n\n${clip}`,
+        "Разобрать код": `Разбери этот фрагмент кода/ошибки из буфера, объясни суть и предложи исправление:\n\n${clip}`,
+      };
+      await handleSubmitPrompt(promptMap[actionLabel], voice.speak);
+    } catch (err) {
+      pushToast({
+        type: "error",
+        title: "Не удалось прочитать буфер",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleSummarizeBrowserTab = async () => {
+    try {
+      const tab = await readActiveBrowserTab();
+      const prompt = [
+        `Перескажи кратко и по сути открытую страницу (${tab.browser}).`,
+        tab.title ? `Заголовок: ${tab.title}` : "",
+        tab.url ? `URL: ${tab.url}` : "",
+        tab.text
+          ? `Содержимое:\n${tab.text}`
+          : "Текст страницы пуст — дай краткую справку по заголовку и URL.",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      await handleSubmitPrompt(prompt, voice.speak);
+    } catch (err) {
+      pushToast({
+        type: "warning",
+        title: "Вкладка браузера",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -338,6 +397,26 @@ export function JarvisPanel() {
                     >
                       {msg.content}
 
+                      {!isUser && (
+                        <div className="mt-2 flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void copyToClipboard(msg.content).then(() =>
+                                pushToast({
+                                  type: "success",
+                                  title: "Ответ скопирован в буфер",
+                                })
+                              );
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] text-slate-400 hover:text-sky-300 bg-[#0B0D10] border border-[#1F2430] transition-colors"
+                          >
+                            <Copy className="w-2.5 h-2.5" />
+                            Скопировать ответ
+                          </button>
+                        </div>
+                      )}
+
                       {msg.tool_calls.length > 0 && (
                         <div className="mt-2 pt-2 border-t border-[#1F2430] space-y-1">
                           {msg.tool_calls.map((tc, idx) => (
@@ -371,6 +450,80 @@ export function JarvisPanel() {
               </div>
             )}
             <div ref={messagesEndRef} />
+          </div>
+
+          {/* Confirmation card for append_or_edit_file */}
+          {pendingFileEdit && (
+            <div className="mx-3 mb-2 rounded-xl bg-amber-500/10 border border-amber-500/40 p-3 space-y-2">
+              <div className="flex items-start gap-2">
+                <FileWarning className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-semibold text-amber-200">
+                    Подтвердите изменение файла ({pendingFileEdit.mode === "append" ? "дописать" : "заменить"})
+                  </p>
+                  <p className="text-[10px] font-mono text-slate-400 truncate mt-0.5">
+                    {pendingFileEdit.path}
+                  </p>
+                  <pre className="mt-1.5 max-h-24 overflow-y-auto rounded bg-[#0B0D10] border border-[#1F2430] p-2 text-[10px] font-mono text-slate-300 whitespace-pre-wrap break-all">
+                    {pendingFileEdit.content}
+                  </pre>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => resolveFileEditConfirmation(false)}
+                  className="px-2.5 py-1 rounded-md text-[11px] bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-slate-300"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  onClick={() => resolveFileEditConfirmation(true)}
+                  className="px-3 py-1 rounded-md text-[11px] font-medium bg-amber-400 hover:bg-amber-300 text-slate-950"
+                >
+                  Подтвердить запись
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Quick Surfing & Clipboard Actions Bar */}
+          <div className="px-3 py-2 border-t border-[#1F2430] bg-[#0B0D10]/50 space-y-1.5">
+            <div className="flex items-center gap-1 flex-wrap">
+              <span className="inline-flex items-center gap-1 text-[10px] text-slate-500 mr-1">
+                <Clipboard className="w-3 h-3 text-sky-400" />
+                Из буфера:
+              </span>
+              {(
+                ["Перевести", "Выжимка", "Ответить", "Разобрать код"] as const
+              ).map((lbl) => (
+                <button
+                  key={lbl}
+                  type="button"
+                  disabled={jarvisThinking}
+                  onClick={() => void handleClipboardAction(lbl)}
+                  className="px-2 py-0.5 rounded text-[10px] bg-[#12151C] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 disabled:opacity-40 transition-colors"
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1">
+              <span className="inline-flex items-center gap-1 text-[10px] text-slate-500 mr-1">
+                <Globe className="w-3 h-3 text-cyan-400" />
+                Браузер:
+              </span>
+              <button
+                type="button"
+                disabled={jarvisThinking}
+                onClick={() => void handleSummarizeBrowserTab()}
+                className="px-2 py-0.5 rounded text-[10px] bg-[#12151C] hover:bg-cyan-500/15 border border-[#1F2430] hover:border-cyan-500/40 text-slate-300 hover:text-cyan-300 disabled:opacity-40 transition-colors"
+              >
+                Пересказать активную вкладку
+              </button>
+            </div>
           </div>
 
           {/* Input Bar */}

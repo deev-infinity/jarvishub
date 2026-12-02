@@ -2,6 +2,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AccessProfile,
+  AssistantFileResult,
+  AssistantReadResult,
+  BrowserTabContent,
   CreatedNoteResult,
   DeviceInfo,
   DiscoveredPeer,
@@ -248,4 +251,52 @@ export async function toggleAccessProfile(
 
 export async function deleteAccessProfile(id: number): Promise<void> {
   return invoke<void>("delete_access_profile", { id });
+}
+
+export async function launchApp(appName: string): Promise<string> {
+  return invoke<string>("launch_app", { appName });
+}
+
+export async function assistantCreateFile(
+  pathOrName: string,
+  content: string,
+  targetDir?: string | null,
+  overwrite = false
+): Promise<AssistantFileResult> {
+  return invoke<AssistantFileResult>("assistant_create_file", {
+    pathOrName,
+    content,
+    targetDir: targetDir ?? null,
+    overwrite,
+  });
+}
+
+export async function assistantReadFile(
+  path: string
+): Promise<AssistantReadResult> {
+  return invoke<AssistantReadResult>("assistant_read_file", { path });
+}
+
+export async function assistantEditFile(
+  path: string,
+  content: string,
+  mode: "append" | "replace"
+): Promise<AssistantFileResult> {
+  return invoke<AssistantFileResult>("assistant_edit_file", {
+    path,
+    content,
+    mode,
+  });
+}
+
+export async function openUrl(url: string): Promise<string> {
+  return invoke<string>("open_url", { url });
+}
+
+export async function readActiveBrowserTab(): Promise<BrowserTabContent> {
+  return invoke<BrowserTabContent>("read_active_browser_tab");
+}
+
+export async function readLocalClipboard(): Promise<string> {
+  return invoke<string>("read_local_clipboard");
 }

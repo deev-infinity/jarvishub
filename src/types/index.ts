@@ -213,3 +213,32 @@ export interface AccessProfile {
   createdAt: string;
   lastUsedAt?: string | null;
 }
+
+export interface AssistantFileResult {
+  path: string;
+  name: string;
+  sizeBytes: number;
+}
+
+export interface AssistantReadResult {
+  path: string;
+  name: string;
+  content: string;
+  totalBytes: number;
+  truncated: boolean;
+}
+
+export interface BrowserTabContent {
+  browser: string;
+  url: string;
+  title: string;
+  text: string;
+  source: string;
+}
+
+export interface PendingFileEditRequest {
+  path: string;
+  name: string;
+  mode: "append" | "replace";
+  content: string;
+}
