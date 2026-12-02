@@ -1,0 +1,434 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  CheckCircle2,
+  Maximize2,
+  Mic,
+  Minimize2,
+  PanelRightClose,
+  PanelRightOpen,
+  Send,
+  Settings2,
+  Sparkles,
+  Square,
+  Trash2,
+  Volume2,
+  VolumeX,
+  Wrench,
+  XCircle,
+} from "lucide-react";
+import { useJarvisVoice } from "../../hooks/useJarvisVoice";
+import { useJarvisStore } from "../../store/useJarvisStore";
+import type { JarvisCoreState } from "../../types";
+import { JarvisCore } from "./JarvisCore";
+import { JarvisSettingsModal } from "./JarvisSettingsModal";
+
+const QUICK_PROMPTS = [
+  "Статус системы",
+  "Найди проекты",
+  "Заметка: Идея | Проверить релиз",
+];
+
+export function JarvisPanel() {
+  const {
+    jarvisMessages,
+    jarvisPanelMode,
+    jarvisThinking,
+    setJarvisPanelMode,
+    toggleJarvisFullscreen,
+    sendJarvisPrompt,
+    clearJarvisHistory,
+    pushToast,
+  } = useJarvisStore();
+
+  const [input, setInput] = useState("");
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [lang, setLang] = useState<"ru-RU" | "en-US">("ru-RU");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleSubmitPrompt = useCallback(
+    async (rawText: string, speakFn: (t: string) => void) => {
+      const clean = rawText.trim();
+      if (!clean) return;
+      setInput("");
+      const reply = await sendJarvisPrompt(clean);
+      if (reply) {
+        speakFn(reply);
+      }
+    },
+    [sendJarvisPrompt]
+  );
+
+  // Ref wrapper so STT callback always triggers latest speak function cleanly
+  const speakProxyRef = useRef<(t: string) => void>(() => undefined);
+
+  const voice = useJarvisVoice({
+    lang,
+    voiceEnabled,
+    onTranscriptFinal: (transcript) => {
+      void handleSubmitPrompt(transcript, speakProxyRef.current);
+    },
+    onSpeechError: (msg) => {
+      pushToast({
+        type: "warning",
+        title: "Голосовой ввод",
+        description: msg,
+      });
+      inputRef.current?.focus();
+    },
+  });
+
+  speakProxyRef.current = voice.speak;
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [jarvisMessages, jarvisThinking, jarvisPanelMode]);
+
+  // Global Cmd+J / Ctrl+J shortcut for Fullscreen "Пульт Джарвиса"
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        toggleJarvisFullscreen();
+      } else if (e.key === "Escape" && jarvisPanelMode === "fullscreen") {
+        setJarvisPanelMode("dock");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [jarvisPanelMode, setJarvisPanelMode, toggleJarvisFullscreen]);
+
+  const coreState: JarvisCoreState = jarvisThinking
+    ? "thinking"
+    : voice.isListening
+    ? "listening"
+    : voice.isSpeaking
+    ? "speaking"
+    : "idle";
+
+  if (jarvisPanelMode === "collapsed") {
+    return (
+      <aside className="w-12 shrink-0 h-full bg-[#0E1116] border-l border-[#1F2430] flex flex-col items-center py-4 justify-between">
+        <div className="flex flex-col items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setJarvisPanelMode("dock")}
+            title="Открыть Джарвис Ассистент"
+            className="p-2 rounded-lg bg-sky-500/15 border border-sky-500/35 text-sky-400 hover:bg-sky-500/25 transition-colors"
+          >
+            <PanelRightOpen className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleJarvisFullscreen}
+            title="Пульт Джарвиса (Cmd/Ctrl+J)"
+            className="p-2 rounded-lg bg-[#12151C] border border-[#1F2430] text-slate-400 hover:text-sky-300 transition-colors"
+          >
+            <Sparkles className="w-4 h-4" />
+          </button>
+        </div>
+
+        <span className="text-[10px] font-mono tracking-widest uppercase text-slate-600 [writing-mode:vertical-rl] rotate-180">
+          J.A.R.V.I.S
+        </span>
+
+        <button
+          type="button"
+          onClick={voice.startListening}
+          title="Голосовая команда"
+          className={`p-2 rounded-lg border transition-colors ${
+            voice.isListening
+              ? "bg-cyan-500/20 border-cyan-400 text-cyan-300 animate-pulse"
+              : "bg-[#12151C] border-[#1F2430] text-slate-400 hover:text-sky-300"
+          }`}
+        >
+          <Mic className="w-4 h-4" />
+        </button>
+      </aside>
+    );
+  }
+
+  const isFullscreen = jarvisPanelMode === "fullscreen";
+
+  const containerClass = isFullscreen
+    ? "fixed inset-0 z-40 bg-[#0B0D10]/95 backdrop-blur-xl flex flex-col"
+    : "w-[368px] shrink-0 h-full bg-[#0E1116] border-l border-[#1F2430] flex flex-col";
+
+  return (
+    <aside className={containerClass}>
+      {/* Assistant Header */}
+      <div className="px-4 py-3 border-b border-[#1F2430] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-7 h-7 rounded-lg bg-sky-500/15 border border-sky-500/35 flex items-center justify-center text-sky-400 shrink-0">
+            <Sparkles className="w-3.5 h-3.5" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-xs font-semibold text-slate-100 truncate">
+              {isFullscreen ? "Пульт Джарвиса" : "Джарвис Ассистент"}
+            </h2>
+            <p className="text-[10px] text-slate-500 font-mono">
+              {isFullscreen ? "Fullscreen HUD • Esc" : "⌘J / Ctrl+J"}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setLang((l) => (l === "ru-RU" ? "en-US" : "ru-RU"))}
+            title="Язык распознавания речи"
+            className="px-1.5 py-1 rounded-md text-[10px] font-mono bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-300"
+          >
+            {lang === "ru-RU" ? "RU" : "EN"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (voiceEnabled) voice.stopSpeaking();
+              setVoiceEnabled((v) => !v);
+            }}
+            title={voiceEnabled ? "Голос Вкл (нажмите, чтобы выключить)" : "Голос Выкл"}
+            className={`p-1.5 rounded-md border transition-colors ${
+              voiceEnabled
+                ? "bg-sky-500/15 border-sky-500/35 text-sky-300"
+                : "bg-[#12151C] border-[#1F2430] text-slate-500 hover:text-slate-300"
+            }`}
+          >
+            {voiceEnabled ? (
+              <Volume2 className="w-3.5 h-3.5" />
+            ) : (
+              <VolumeX className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            title="Настройки Джарвиса (Gemini API Key)"
+            className="p-1.5 rounded-md bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-400 hover:text-sky-300 transition-colors"
+          >
+            <Settings2 className="w-3.5 h-3.5" />
+          </button>
+
+          {jarvisMessages.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void clearJarvisHistory()}
+              title="Очистить историю диалога"
+              className="p-1.5 rounded-md bg-[#12151C] hover:bg-rose-500/15 border border-[#1F2430] text-slate-400 hover:text-rose-400 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={toggleJarvisFullscreen}
+            title={
+              isFullscreen
+                ? "Свернуть в панель (Cmd/Ctrl+J)"
+                : "Пульт Джарвиса во весь экран (Cmd/Ctrl+J)"
+            }
+            className="p-1.5 rounded-md bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-400 hover:text-sky-300 transition-colors"
+          >
+            {isFullscreen ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {!isFullscreen && (
+            <button
+              type="button"
+              onClick={() => setJarvisPanelMode("collapsed")}
+              title="Свернуть панель"
+              className="p-1.5 rounded-md bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-400 hover:text-slate-200 transition-colors"
+            >
+              <PanelRightClose className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Neural Core + Conversation Area */}
+      <div
+        className={`flex-1 min-h-0 flex ${
+          isFullscreen ? "flex-col lg:flex-row max-w-6xl w-full mx-auto" : "flex-col"
+        }`}
+      >
+        {/* Holographic Core Orb */}
+        <div
+          className={`flex flex-col items-center justify-center border-[#1F2430] ${
+            isFullscreen
+              ? "lg:w-96 py-8 px-6 border-b lg:border-b-0 lg:border-r"
+              : "py-3 px-4 border-b bg-[#0B0D10]/60"
+          }`}
+        >
+          <JarvisCore
+            state={coreState}
+            audioLevel={voice.audioLevel}
+            size={isFullscreen ? 240 : 148}
+            onClick={voice.startListening}
+          />
+
+          {voice.interimTranscript && (
+            <p className="mt-2 px-3 py-1 rounded-md bg-cyan-500/10 border border-cyan-500/30 text-[11px] text-cyan-200 text-center max-w-full truncate">
+              «{voice.interimTranscript}»
+            </p>
+          )}
+
+          {voice.isSpeaking && (
+            <button
+              type="button"
+              onClick={voice.stopSpeaking}
+              className="mt-2 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[10px] bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25"
+            >
+              <Square className="w-2.5 h-2.5" />
+              Остановить речь
+            </button>
+          )}
+        </div>
+
+        {/* Messages + Input */}
+        <div className="flex-1 min-h-0 flex flex-col">
+          <div className="flex-1 overflow-y-auto p-4 space-y-3">
+            {jarvisMessages.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center px-3 py-6 space-y-3">
+                <p className="text-xs text-slate-400 leading-relaxed max-w-xs">
+                  Готов к работе. Спросите меня о проектах, попросите открыть
+                  папку в VS Code / Cursor, создать заметку или передать файл
+                  на второй ПК.
+                </p>
+                <div className="flex flex-wrap justify-center gap-1.5">
+                  {QUICK_PROMPTS.map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() =>
+                        void handleSubmitPrompt(q, voice.speak)
+                      }
+                      className="px-2.5 py-1 rounded-lg text-[11px] bg-[#12151C] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 transition-colors"
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              jarvisMessages.map((msg) => {
+                const isUser = msg.role === "user";
+                return (
+                  <div
+                    key={msg.id}
+                    className={`flex flex-col ${
+                      isUser ? "items-end" : "items-start"
+                    }`}
+                  >
+                    <div
+                      className={`max-w-[90%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words ${
+                        isUser
+                          ? "bg-sky-500/15 border border-sky-500/35 text-slate-100"
+                          : "bg-[#12151C] border border-[#1F2430] text-slate-200"
+                      }`}
+                    >
+                      {msg.content}
+
+                      {msg.tool_calls.length > 0 && (
+                        <div className="mt-2 pt-2 border-t border-[#1F2430] space-y-1">
+                          {msg.tool_calls.map((tc, idx) => (
+                            <div
+                              key={`${tc.name}-${idx}`}
+                              className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400"
+                            >
+                              {tc.ok ? (
+                                <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                              ) : (
+                                <XCircle className="w-3 h-3 text-rose-400 shrink-0" />
+                              )}
+                              <Wrench className="w-2.5 h-2.5 text-sky-400 shrink-0" />
+                              <span className="text-sky-300">{tc.name}:</span>
+                              <span className="truncate">{tc.resultSummary}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+
+            {jarvisThinking && (
+              <div className="flex items-start">
+                <div className="rounded-xl px-3.5 py-2 bg-[#12151C] border border-[#1F2430] text-xs text-sky-300 animate-pulse">
+                  Анализирую и выполняю команду...
+                </div>
+              </div>
+            )}
+            <div ref={messagesEndRef} />
+          </div>
+
+          {/* Input Bar */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSubmitPrompt(input, voice.speak);
+            }}
+            className="p-3 border-t border-[#1F2430] bg-[#0B0D10]/80 flex items-center gap-2"
+          >
+            <button
+              type="button"
+              onClick={voice.startListening}
+              title={
+                voice.speechSupported
+                  ? voice.isListening
+                    ? "Остановить запись"
+                    : "Голосовой ввод"
+                  : "Web Speech API недоступен — используйте текст"
+              }
+              className={`p-2 rounded-lg border shrink-0 transition-all ${
+                voice.isListening
+                  ? "bg-cyan-500/20 border-cyan-400 text-cyan-300 shadow-[0_0_16px_rgba(34,211,238,0.3)]"
+                  : "bg-[#12151C] hover:bg-[#171B24] border-[#1F2430] text-slate-300 hover:text-sky-300"
+              }`}
+            >
+              {voice.isListening ? (
+                <Square className="w-4 h-4" />
+              ) : (
+                <Mic className="w-4 h-4" />
+              )}
+            </button>
+
+            <input
+              ref={inputRef}
+              type="text"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              disabled={jarvisThinking}
+              placeholder="Команда Джарвису..."
+              className="flex-1 min-w-0 rounded-lg bg-[#12151C] border border-[#1F2430] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-sky-500/60"
+            />
+
+            <button
+              type="submit"
+              disabled={!input.trim() || jarvisThinking}
+              className="p-2 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
+              title="Отправить"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </form>
+        </div>
+      </div>
+
+      {settingsOpen && (
+        <JarvisSettingsModal onClose={() => setSettingsOpen(false)} />
+      )}
+    </aside>
+  );
+}

@@ -7,6 +7,7 @@ use tauri::Manager;
 
 use commands::device::get_device_info;
 use commands::fs_ops::{inspect_path, open_in_editor, open_in_system, open_in_terminal};
+use commands::jarvis::{create_note_file, jarvis_gemini_generate};
 use db::{get_db_url, get_default_transfer_dir};
 use network::client::{
     connect_peer_manual, copy_to_clipboard, fetch_peer_remote_tree, get_network_settings,
@@ -57,6 +58,8 @@ pub fn run() {
             copy_to_clipboard,
             transfer_to_peer,
             pull_from_peer,
+            create_note_file,
+            jarvis_gemini_generate,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

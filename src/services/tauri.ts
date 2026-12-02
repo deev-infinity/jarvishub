@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  CreatedNoteResult,
   DeviceInfo,
   DiscoveredPeer,
   EditorType,
@@ -154,5 +155,24 @@ export async function pullFromPeer(
     itemType,
     localTargetDir,
     localNodeId,
+  });
+}
+
+export async function createNoteFile(
+  title: string,
+  content: string
+): Promise<CreatedNoteResult> {
+  return invoke<CreatedNoteResult>("create_note_file", { title, content });
+}
+
+export async function jarvisGeminiGenerate(
+  apiKey: string,
+  model: string,
+  payload: unknown
+): Promise<unknown> {
+  return invoke<unknown>("jarvis_gemini_generate", {
+    apiKey,
+    model,
+    payload,
   });
 }

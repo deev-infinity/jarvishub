@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import {
+  clearJarvisMessages,
   createNode,
   deleteItem,
   deleteNode,
@@ -7,12 +8,15 @@ import {
   fetchAllItems,
   fetchAllNodes,
   fetchAllPeers,
+  fetchJarvisMessages,
   fetchRemoteCachedItems,
   initDatabase,
   insertItem,
+  insertJarvisMessage,
   renameNode,
   updateItemMeta,
 } from "../services/database";
+import { runJarvisAgentTurn } from "../services/jarvisAgent";
 import {
   connectPeerManual,
   getDeviceInfo,
@@ -29,6 +33,7 @@ import type {
   DiscoveredPeer,
   ItemRecord,
   ItemType,
+  JarvisMessageRecord,
   NetworkSettings,
   NodeRecord,
   PathInspection,
@@ -39,6 +44,8 @@ import type {
   TransferProgressEvent,
   ViewMode,
 } from "../types";
+
+export type JarvisPanelMode = "dock" | "collapsed" | "fullscreen";
 
 interface JarvisState {
   deviceInfo: DeviceInfo | null;
@@ -58,6 +65,10 @@ interface JarvisState {
   discoveredPeers: DiscoveredPeer[];
   networkSettings: NetworkSettings | null;
   activeTransfer: TransferProgressEvent | null;
+
+  jarvisMessages: JarvisMessageRecord[];
+  jarvisPanelMode: JarvisPanelMode;
+  jarvisThinking: boolean;
 
   toasts: ToastMessage[];
   isLoading: boolean;
@@ -108,6 +119,11 @@ interface JarvisState {
   sendClipboard: (peerId: number) => Promise<void>;
   setActiveTransfer: (evt: TransferProgressEvent | null) => void;
 
+  setJarvisPanelMode: (mode: JarvisPanelMode) => void;
+  toggleJarvisFullscreen: () => void;
+  sendJarvisPrompt: (text: string) => Promise<string | null>;
+  clearJarvisHistory: () => Promise<void>;
+
   pushToast: (toast: Omit<ToastMessage, "id">) => void;
   dismissToast: (id: string) => void;
 }
@@ -143,6 +159,10 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   networkSettings: null,
   activeTransfer: null,
 
+  jarvisMessages: [],
+  jarvisPanelMode: "dock",
+  jarvisThinking: false,
+
   toasts: [],
   isLoading: false,
   isInitialized: false,
@@ -172,13 +192,14 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         initDatabase(),
       ]);
 
-      const [nodes, items, peers, networkSettings, discoveredPeers] =
+      const [nodes, items, peers, networkSettings, discoveredPeers, jarvisMessages] =
         await Promise.all([
           fetchAllNodes(),
           fetchAllItems(),
           fetchAllPeers(),
           getNetworkSettings(),
           listDiscoveredPeers(),
+          fetchJarvisMessages(),
         ]);
 
       const rootIds = nodes
@@ -203,6 +224,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         remoteItems,
         discoveredPeers,
         networkSettings,
+        jarvisMessages,
         expandedNodeIds: rootIds,
         selectedNodeId: initialSelected,
         isInitialized: true,
@@ -646,4 +668,56 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   },
 
   setActiveTransfer: (evt) => set({ activeTransfer: evt }),
+
+  setJarvisPanelMode: (mode) => set({ jarvisPanelMode: mode }),
+
+  toggleJarvisFullscreen: () =>
+    set((state) => ({
+      jarvisPanelMode:
+        state.jarvisPanelMode === "fullscreen" ? "dock" : "fullscreen",
+    })),
+
+  sendJarvisPrompt: async (text) => {
+    const clean = text.trim();
+    if (!clean || get().jarvisThinking) return null;
+
+    set({ jarvisThinking: true });
+    try {
+      const historyBefore = get().jarvisMessages;
+      await insertJarvisMessage("user", clean);
+      const afterUser = await fetchJarvisMessages();
+      set({ jarvisMessages: afterUser });
+
+      const result = await runJarvisAgentTurn(clean, historyBefore);
+      await insertJarvisMessage("assistant", result.replyText, result.toolCalls);
+      const afterAssistant = await fetchJarvisMessages();
+      set({ jarvisMessages: afterAssistant, jarvisThinking: false });
+      return result.replyText;
+    } catch (err) {
+      set({ jarvisThinking: false });
+      get().pushToast({
+        type: "error",
+        title: "Ошибка Джарвиса",
+        description: extractErrorMessage(err),
+      });
+      return null;
+    }
+  },
+
+  clearJarvisHistory: async () => {
+    try {
+      await clearJarvisMessages();
+      set({ jarvisMessages: [] });
+      get().pushToast({
+        type: "info",
+        title: "История диалога с Джарвисом очищена",
+      });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Не удалось очистить историю",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
 }));

@@ -16,6 +16,7 @@ import { RemoteItemCard } from "./components/RemoteItemCard";
 import { Sidebar } from "./components/Sidebar";
 import { ToastContainer } from "./components/ToastContainer";
 import { Toolbar } from "./components/Toolbar";
+import { JarvisPanel } from "./components/jarvis/JarvisPanel";
 import { copyToClipboard } from "./services/tauri";
 import { useJarvisStore } from "./store/useJarvisStore";
 import type {
@@ -551,6 +552,7 @@ export function App() {
       )}
 
       <ToastContainer />
+      <JarvisPanel />
     </div>
   );
 }

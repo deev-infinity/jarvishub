@@ -146,5 +146,21 @@ pub fn migrations() -> Vec<Migration> {
         "#,
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 3,
+            description: "create_jarvis_messages_table",
+            sql: r#"
+            CREATE TABLE IF NOT EXISTS jarvis_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+                content TEXT NOT NULL,
+                tool_calls_json TEXT NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_jarvis_messages_created_at ON jarvis_messages(created_at);
+        "#,
+            kind: MigrationKind::Up,
+        },
     ]
 }

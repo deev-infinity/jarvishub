@@ -160,3 +160,25 @@ export interface ToastMessage {
   description?: string;
   action?: ToastAction;
 }
+
+export type JarvisCoreState = "idle" | "listening" | "thinking" | "speaking";
+
+export interface JarvisToolCallLog {
+  name: string;
+  args: Record<string, unknown>;
+  resultSummary: string;
+  ok: boolean;
+}
+
+export interface JarvisMessageRecord {
+  id: number;
+  role: "user" | "assistant" | "system";
+  content: string;
+  tool_calls: JarvisToolCallLog[];
+  created_at: string;
+}
+
+export interface CreatedNoteResult {
+  filePath: string;
+  fileName: string;
+}

@@ -2,6 +2,8 @@ import Database from "@tauri-apps/plugin-sql";
 import type {
   ItemRecord,
   ItemType,
+  JarvisMessageRecord,
+  JarvisToolCallLog,
   NodeRecord,
   PeerRecord,
   RemoteCachedItem,
@@ -318,4 +320,59 @@ export async function getSetting(key: string): Promise<string | null> {
     [key]
   );
   return rows[0]?.value ?? null;
+}
+
+interface RawJarvisMessageRow {
+  id: number;
+  role: "user" | "assistant" | "system";
+  content: string;
+  tool_calls_json: string | null;
+  created_at: string;
+}
+
+export async function fetchJarvisMessages(): Promise<JarvisMessageRecord[]> {
+  const db = await getDb();
+  const rows = await db.select<RawJarvisMessageRow[]>(
+    "SELECT id, role, content, tool_calls_json, created_at FROM jarvis_messages ORDER BY id ASC LIMIT 200"
+  );
+  return rows.map((row) => {
+    let toolCalls: JarvisToolCallLog[] = [];
+    if (row.tool_calls_json) {
+      try {
+        const parsed = JSON.parse(row.tool_calls_json);
+        if (Array.isArray(parsed)) toolCalls = parsed;
+      } catch {
+        toolCalls = [];
+      }
+    }
+    return {
+      id: row.id,
+      role: row.role,
+      content: row.content,
+      tool_calls: toolCalls,
+      created_at: row.created_at,
+    };
+  });
+}
+
+export async function insertJarvisMessage(
+  role: "user" | "assistant" | "system",
+  content: string,
+  toolCalls: JarvisToolCallLog[] = []
+): Promise<number> {
+  const db = await getDb();
+  const res = await db.execute(
+    "INSERT INTO jarvis_messages (role, content, tool_calls_json) VALUES ($1, $2, $3)",
+    [
+      role,
+      content,
+      toolCalls.length > 0 ? JSON.stringify(toolCalls) : null,
+    ]
+  );
+  return res.lastInsertId ?? 0;
+}
+
+export async function clearJarvisMessages(): Promise<void> {
+  const db = await getDb();
+  await db.execute("DELETE FROM jarvis_messages");
 }
