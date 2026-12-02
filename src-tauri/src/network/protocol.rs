@@ -330,7 +330,7 @@ mod tests {
                 node_id: 1,
                 node_path: "IT".to_string(),
                 name: "jarvishub".to_string(),
-                physical_path: "/Users/adyl/jarvishub".to_string(),
+                physical_path: "/workspace/jarvishub".to_string(),
                 item_type: "folder".to_string(),
                 device_name: "MacBook-Pro".to_string(),
                 size_bytes: None,

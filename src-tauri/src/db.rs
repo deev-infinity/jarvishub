@@ -8,7 +8,6 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_sql::{Migration, MigrationKind};
 
 const DB_FILENAME: &str = "jarvishub.db";
-pub const DEFAULT_PAIRING_SECRET: &str = "jarvis-mesh-2026";
 
 /// Ensures the OS-native `app_data_dir` exists and returns the path to `jarvishub.db`.
 pub fn resolve_db_path(app: &AppHandle) -> Result<PathBuf, String> {

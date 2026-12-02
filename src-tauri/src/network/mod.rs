@@ -7,12 +7,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use rand::RngCore;
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{broadcast, RwLock};
 
 use crate::commands::device::get_device_info;
-use crate::db::{open_sqlite_pool, DEFAULT_PAIRING_SECRET};
+use crate::db::open_sqlite_pool;
 use protocol::{DEFAULT_SERVER_PORT, DiscoveredPeer};
 
 pub struct NetworkState {
@@ -62,16 +63,50 @@ impl NetworkState {
     }
 }
 
-pub async fn load_pairing_secret_from_db(pool: &SqlitePool) -> String {
+/// Generates a 128-bit cryptographically secure pairing secret (`jh-<32 hex chars>`).
+pub fn generate_pairing_secret() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    format!("jh-{}", hex::encode(bytes))
+}
+
+/// Loads `pairing_secret` from `app_settings`, or generates and persists a random CSPRNG secret on first run.
+pub async fn load_or_create_pairing_secret(pool: &SqlitePool) -> String {
+    let _ = sqlx::query(
+        "CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    )
+    .execute(pool)
+    .await;
+
     let row: Result<Option<(String,)>, _> = sqlx::query_as(
         "SELECT value FROM app_settings WHERE key = 'pairing_secret' LIMIT 1",
     )
     .fetch_optional(pool)
     .await;
 
-    match row {
+    if let Ok(Some((secret,))) = row {
+        if !secret.trim().is_empty() {
+            return secret;
+        }
+    }
+
+    let generated = generate_pairing_secret();
+    let _ = sqlx::query(
+        "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('pairing_secret', ?1)",
+    )
+    .bind(&generated)
+    .execute(pool)
+    .await;
+
+    let recheck: Result<Option<(String,)>, _> = sqlx::query_as(
+        "SELECT value FROM app_settings WHERE key = 'pairing_secret' LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await;
+
+    match recheck {
         Ok(Some((secret,))) if !secret.trim().is_empty() => secret,
-        _ => DEFAULT_PAIRING_SECRET.to_string(),
+        _ => generated,
     }
 }
 
@@ -80,7 +115,7 @@ pub async fn init_and_start_network(
     db_path: PathBuf,
 ) -> Result<Arc<NetworkState>, String> {
     let db_pool = open_sqlite_pool(&db_path).await?;
-    let pairing_secret = load_pairing_secret_from_db(&db_pool).await;
+    let pairing_secret = load_or_create_pairing_secret(&db_pool).await;
     let state = Arc::new(
         NetworkState::new(
             db_pool,
@@ -125,5 +160,37 @@ pub fn local_device_ping(port: u16, requires_pairing: bool) -> protocol::PingRes
         port,
         version: protocol::API_VERSION.to_string(),
         requires_pairing,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::open_sqlite_pool;
+
+    #[test]
+    fn generated_pairing_secrets_are_unique_and_hex_formatted() {
+        let s1 = generate_pairing_secret();
+        let s2 = generate_pairing_secret();
+        assert!(s1.starts_with("jh-"));
+        assert_eq!(s1.len(), 35);
+        assert_ne!(s1, s2);
+    }
+
+    #[tokio::test]
+    async fn pairing_secret_persists_in_app_settings_on_first_run() {
+        let db_path = std::env::temp_dir().join(format!(
+            "jarvis_secret_test_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let pool = open_sqlite_pool(&db_path).await.unwrap();
+
+        let first = load_or_create_pairing_secret(&pool).await;
+        let second = load_or_create_pairing_secret(&pool).await;
+        assert!(first.starts_with("jh-"));
+        assert_eq!(first, second);
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

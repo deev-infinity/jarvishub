@@ -45,10 +45,10 @@ export function PeerNetworkModal({ onClose }: { onClose: () => void }) {
   const [ip, setIp] = useState("");
   const [port, setPort] = useState("47821");
   const [peerSecret, setPeerSecret] = useState(
-    networkSettings?.pairingSecret ?? "jarvis-mesh-2026"
+    networkSettings?.pairingSecret ?? ""
   );
   const [localSecret, setLocalSecret] = useState(
-    networkSettings?.pairingSecret ?? "jarvis-mesh-2026"
+    networkSettings?.pairingSecret ?? ""
   );
   const [localTransferDir, setLocalTransferDir] = useState(
     networkSettings?.defaultTransferDir ?? ""
@@ -140,7 +140,7 @@ export function PeerNetworkModal({ onClose }: { onClose: () => void }) {
                   type="text"
                   value={localSecret}
                   onChange={(e) => setLocalSecret(e.target.value)}
-                  placeholder="jarvis-mesh-2026"
+                  placeholder="Автоматический ключ"
                   className="w-full rounded-lg bg-[#12151C] border border-[#1F2430] px-3 py-1.5 text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/60"
                 />
               </div>
