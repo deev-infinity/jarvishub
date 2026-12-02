@@ -242,3 +242,44 @@ export interface PendingFileEditRequest {
   mode: "append" | "replace";
   content: string;
 }
+
+export type ProjectStatus = "idea" | "development" | "mvp" | "production";
+
+export interface ProjectTask {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
+export interface ProjectRecord {
+  id: number;
+  title: string;
+  description: string;
+  status: ProjectStatus;
+  stack: string;
+  localPath?: string | null;
+  nodeId?: number | null;
+  githubUrl?: string | null;
+  deployUrl?: string | null;
+  devCommand?: string | null;
+  tasks: ProjectTask[];
+  priority: number;
+  updatedAt: string;
+}
+
+export interface UpsertProjectInput {
+  id?: number | null;
+  title: string;
+  description?: string;
+  status?: ProjectStatus;
+  stack?: string;
+  localPath?: string | null;
+  nodeId?: number | null;
+  githubUrl?: string | null;
+  deployUrl?: string | null;
+  devCommand?: string | null;
+  tasks?: ProjectTask[];
+  priority?: number;
+}
+
+export type MainSectionView = "explorer" | "projects";

@@ -13,9 +13,11 @@ import type {
   NetworkSettings,
   PathInspection,
   PeerRecord,
+  ProjectRecord,
   RemoteTreeResponse,
   SessionControlResult,
   TransferResult,
+  UpsertProjectInput,
 } from "../types";
 
 export async function getDeviceInfo(): Promise<DeviceInfo> {
@@ -299,4 +301,32 @@ export async function readActiveBrowserTab(): Promise<BrowserTabContent> {
 
 export async function readLocalClipboard(): Promise<string> {
   return invoke<string>("read_local_clipboard");
+}
+
+export async function listProjects(): Promise<ProjectRecord[]> {
+  return invoke<ProjectRecord[]>("list_projects");
+}
+
+export async function upsertProject(
+  project: UpsertProjectInput
+): Promise<ProjectRecord> {
+  return invoke<ProjectRecord>("upsert_project", { project });
+}
+
+export async function deleteProject(id: number): Promise<void> {
+  return invoke<void>("delete_project", { id });
+}
+
+export async function toggleProjectTask(
+  projectId: number,
+  taskId: string
+): Promise<ProjectRecord> {
+  return invoke<ProjectRecord>("toggle_project_task", { projectId, taskId });
+}
+
+export async function runProjectDevServer(
+  localPath: string,
+  devCommand: string
+): Promise<string> {
+  return invoke<string>("run_project_dev_server", { localPath, devCommand });
 }

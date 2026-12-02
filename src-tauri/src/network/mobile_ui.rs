@@ -162,6 +162,7 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
 
   <nav id="adminTabs" class="tabs hidden">
     <button data-tab="jarvis" class="active">Джарвис</button>
+    <button data-tab="projects">Проекты</button>
     <button data-tab="files">Файлы</button>
     <button data-tab="remote">Пульт ПК</button>
   </nav>
@@ -186,6 +187,7 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
     let remoteCache = [];
     let hardwareStats = null;
     let accessProfiles = [];
+    let projectsList = [];
     let jarvisCoreMode = "idle";
     let jarvisChat = [];
     let selectedGuestNode = null;
@@ -282,10 +284,11 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
 
     async function refreshAdminData() {
       try {
-        const [peersRes, statsRes, profilesRes] = await Promise.all([
+        const [peersRes, statsRes, profilesRes, projectsRes] = await Promise.all([
           api("/api/peers"),
           api("/api/stats"),
           api("/api/profiles"),
+          api("/api/projects"),
         ]);
         peersList = peersRes.peers || [];
         if (!selectedPeerId && peersList.length > 0) selectedPeerId = peersList[0].id;
@@ -295,6 +298,7 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
         }
         hardwareStats = statsRes;
         accessProfiles = profilesRes.profiles || [];
+        projectsList = projectsRes.projects || [];
       } catch {}
     }
 
@@ -418,6 +422,85 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
           rec.onerror = () => { jarvisCoreMode = "idle"; };
           rec.start();
         };
+        return;
+      }
+
+      if (activeTab === "projects") {
+        const statusLabels = { idea: "Идея", development: "В разработке", mvp: "MVP", production: "Продакшн" };
+        root.innerHTML = `
+          <div class="card">
+            <div class="row" style="margin-bottom:8px;">
+              <strong>CRM Проектов (${projectsList.length})</strong>
+              <button id="refreshProjectsBtn" class="pill">Обновить</button>
+            </div>
+            <div style="display:flex;gap:8px;margin-bottom:4px;">
+              <input id="newProjTitle" class="input" placeholder="Новый проект..." />
+              <button id="addProjBtn" class="btn btn-primary">+</button>
+            </div>
+          </div>
+          ${projectsList.map((p) => {
+            const tasks = p.tasks || [];
+            const doneCount = tasks.filter((t) => t.done).length;
+            return `
+              <div class="card">
+                <div class="row">
+                  <div>
+                    <div style="font-size:14px;font-weight:700;">${escapeHtml(p.title)}</div>
+                    <div class="muted">${escapeHtml(p.stack || "Стек не указан")}</div>
+                  </div>
+                  <span class="badge">${statusLabels[p.status] || p.status}</span>
+                </div>
+                ${p.description ? `<div class="muted" style="margin-top:6px;">${escapeHtml(p.description)}</div>` : ""}
+                <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">
+                  ${p.githubUrl ? `<a href="${escapeHtml(p.githubUrl)}" target="_blank" class="pill">GitHub</a>` : ""}
+                  ${p.deployUrl ? `<a href="${escapeHtml(p.deployUrl)}" target="_blank" class="pill">Сайт</a>` : ""}
+                </div>
+                ${tasks.length > 0 ? `
+                  <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px;">
+                    <div class="muted" style="margin-bottom:6px;">Задачи: ${doneCount}/${tasks.length}</div>
+                    ${tasks.map((t) => `
+                      <label style="display:flex;align-items:center;gap:8px;padding:3px 0;font-size:13px;cursor:pointer;">
+                        <input type="checkbox" class="taskChk" data-pid="${p.id}" data-tid="${escapeHtml(t.id)}" ${t.done ? "checked" : ""} />
+                        <span style="${t.done ? "text-decoration:line-through;color:var(--muted);" : ""}">${escapeHtml(t.text)}</span>
+                      </label>
+                    `).join("")}
+                  </div>
+                ` : ""}
+              </div>
+            `;
+          }).join("") || '<div class="card muted">Проектов пока нет</div>'}
+        `;
+
+        document.getElementById("refreshProjectsBtn").onclick = async () => {
+          await refreshAdminData();
+          renderAdminTab();
+        };
+        document.getElementById("addProjBtn").onclick = async () => {
+          const title = document.getElementById("newProjTitle").value.trim();
+          if (!title) return;
+          try {
+            await api("/api/projects", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ title, status: "idea" }),
+            });
+            await refreshAdminData();
+            renderAdminTab();
+          } catch (e) { showToast(e.message); }
+        };
+        document.querySelectorAll(".taskChk").forEach((chk) => {
+          chk.onchange = async () => {
+            try {
+              await api("/api/projects", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ projectId: Number(chk.dataset.pid), toggleTaskId: chk.dataset.tid }),
+              });
+              await refreshAdminData();
+              renderAdminTab();
+            } catch (e) { showToast(e.message); }
+          };
+        });
         return;
       }
 

@@ -20,17 +20,21 @@ import { runJarvisAgentTurn } from "../services/jarvisAgent";
 import {
   connectPeerManual,
   controlPeerSession,
+  deleteProject,
   getDeviceInfo,
   getHardwareStats,
   getNetworkSettings,
   inspectPath,
   listAccessProfiles,
   listDiscoveredPeers,
+  listProjects,
   notifyPeersTreeChanged,
   sendClipboardToPeer,
   syncPeer,
+  toggleProjectTask,
   updateNetworkSettings,
   updatePeerMac,
+  upsertProject,
   wakePeer,
 } from "../services/tauri";
 import type {
@@ -41,15 +45,18 @@ import type {
   ItemRecord,
   ItemType,
   JarvisMessageRecord,
+  MainSectionView,
   NetworkSettings,
   NodeRecord,
   PathInspection,
   PeerRecord,
   PendingFileEditRequest,
+  ProjectRecord,
   RemoteCachedItem,
   SourceViewMode,
   ToastMessage,
   TransferProgressEvent,
+  UpsertProjectInput,
   ViewMode,
 } from "../types";
 
@@ -82,6 +89,8 @@ interface JarvisState {
   accessProfiles: AccessProfile[];
   pendingFileEdit: PendingFileEditRequest | null;
   pendingFileEditResolver: ((confirmed: boolean) => void) | null;
+  mainView: MainSectionView;
+  projects: ProjectRecord[];
 
   toasts: ToastMessage[];
   isLoading: boolean;
@@ -151,6 +160,12 @@ interface JarvisState {
   ) => Promise<boolean>;
   resolveFileEditConfirmation: (confirmed: boolean) => void;
 
+  setMainView: (view: MainSectionView) => void;
+  refreshProjects: () => Promise<void>;
+  saveProject: (input: UpsertProjectInput) => Promise<ProjectRecord | null>;
+  removeProject: (id: number) => Promise<void>;
+  toggleTaskInProject: (projectId: number, taskId: string) => Promise<void>;
+
   pushToast: (toast: Omit<ToastMessage, "id">) => void;
   dismissToast: (id: string) => void;
 }
@@ -194,6 +209,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   accessProfiles: [],
   pendingFileEdit: null,
   pendingFileEditResolver: null,
+  mainView: "explorer",
+  projects: [],
 
   toasts: [],
   isLoading: false,
@@ -233,6 +250,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         jarvisMessages,
         hardwareStats,
         accessProfiles,
+        projects,
       ] = await Promise.all([
         fetchAllNodes(),
         fetchAllItems(),
@@ -242,6 +260,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         fetchJarvisMessages(),
         getHardwareStats().catch(() => null),
         listAccessProfiles().catch(() => []),
+        listProjects().catch(() => []),
       ]);
 
       const rootIds = nodes
@@ -269,6 +288,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         jarvisMessages,
         hardwareStats,
         accessProfiles,
+        projects,
         expandedNodeIds: rootIds,
         selectedNodeId: initialSelected,
         isInitialized: true,
@@ -856,6 +876,67 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
     });
     if (resolver) {
       resolver(confirmed);
+    }
+  },
+
+  setMainView: (view) => set({ mainView: view }),
+
+  refreshProjects: async () => {
+    try {
+      const projects = await listProjects();
+      set({ projects });
+    } catch {
+      // ignore
+    }
+  },
+
+  saveProject: async (input) => {
+    try {
+      const saved = await upsertProject(input);
+      await get().refreshProjects();
+      get().pushToast({
+        type: "success",
+        title: input.id ? "Проект обновлён" : "Проект создан",
+        description: saved.title,
+      });
+      return saved;
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Не удалось сохранить проект",
+        description: extractErrorMessage(err),
+      });
+      return null;
+    }
+  },
+
+  removeProject: async (id) => {
+    try {
+      await deleteProject(id);
+      await get().refreshProjects();
+      get().pushToast({
+        type: "info",
+        title: "Проект удалён из CRM",
+      });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Ошибка удаления проекта",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  toggleTaskInProject: async (projectId, taskId) => {
+    try {
+      await toggleProjectTask(projectId, taskId);
+      await get().refreshProjects();
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Ошибка обновления задачи",
+        description: extractErrorMessage(err),
+      });
     }
   },
 }));

@@ -183,5 +183,29 @@ pub fn migrations() -> Vec<Migration> {
         "#,
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 5,
+            description: "create_projects_crm_table",
+            sql: r#"
+            CREATE TABLE IF NOT EXISTS projects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'idea' CHECK (status IN ('idea', 'development', 'mvp', 'production')),
+                stack TEXT NOT NULL DEFAULT '',
+                local_path TEXT NULL,
+                node_id INTEGER NULL REFERENCES nodes(id) ON DELETE SET NULL,
+                github_url TEXT NULL,
+                deploy_url TEXT NULL,
+                dev_command TEXT NULL,
+                tasks_json TEXT NOT NULL DEFAULT '[]',
+                priority INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_projects_status ON projects(status);
+        "#,
+            kind: MigrationKind::Up,
+        },
     ]
 }

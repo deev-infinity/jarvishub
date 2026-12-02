@@ -14,6 +14,7 @@ import { ItemCard } from "./components/ItemCard";
 import { MobileAccessModal } from "./components/MobileAccessModal";
 import { EditItemModal } from "./components/Modals";
 import { PeerNetworkModal, TransferModal } from "./components/NetworkModals";
+import { ProjectsBoard } from "./components/ProjectsBoard";
 import { RemoteItemCard } from "./components/RemoteItemCard";
 import { Sidebar } from "./components/Sidebar";
 import { ToastContainer } from "./components/ToastContainer";
@@ -43,6 +44,7 @@ export function App() {
     selectedTag,
     viewMode,
     sourceViewMode,
+    mainView,
     isLoading,
     initialize,
     attachPaths,
@@ -51,6 +53,7 @@ export function App() {
     refreshPeersAndCache,
     refreshHardwareStats,
     refreshAccessProfiles,
+    refreshProjects,
     upsertDiscoveredPeer,
     setActiveTransfer,
     pushToast,
@@ -145,6 +148,12 @@ export function App() {
             void refreshAccessProfiles();
           })
         );
+
+        unlisteners.push(
+          await listen("projects-updated", () => {
+            void refreshProjects();
+          })
+        );
       } catch {
         // Ignore outside Tauri runtime
       }
@@ -162,6 +171,7 @@ export function App() {
     refreshAccessProfiles,
     refreshLocalItems,
     refreshPeersAndCache,
+    refreshProjects,
     setActiveTransfer,
     upsertDiscoveredPeer,
   ]);
@@ -474,60 +484,66 @@ export function App() {
       />
 
       <main className="relative flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-        <Toolbar availableTags={availableTags} visibleCount={visibleCount} />
+        {mainView === "projects" ? (
+          <ProjectsBoard />
+        ) : (
+          <>
+            <Toolbar availableTags={availableTags} visibleCount={visibleCount} />
 
-        <div className="flex-1 overflow-y-auto p-6">
-          {isLoading ? (
-            <div className="h-full flex flex-col items-center justify-center text-slate-400 gap-3">
-              <Loader2 className="w-7 h-7 text-sky-400 animate-spin" />
-              <p className="text-xs">Инициализация базы данных JarvisHub...</p>
-            </div>
-          ) : sourceViewMode === "local" ? (
-            renderLocalSection(false)
-          ) : sourceViewMode === "remote" ? (
-            renderRemoteSection(false)
-          ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 h-full">
-              <section className="flex flex-col rounded-xl bg-[#0E1116]/60 border border-[#1F2430] p-4 min-h-0">
-                <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#1F2430]">
-                  <div className="flex items-center gap-2">
-                    <Laptop className="w-4 h-4 text-sky-400" />
-                    <span className="text-xs font-semibold text-slate-200">
-                      {deviceInfo?.hostname ?? "Этот ПК"} (Local)
-                    </span>
-                  </div>
-                  <span className="text-[11px] font-mono text-slate-500">
-                    {filteredLocalItems.length}
-                  </span>
+            <div className="flex-1 overflow-y-auto p-6">
+              {isLoading ? (
+                <div className="h-full flex flex-col items-center justify-center text-slate-400 gap-3">
+                  <Loader2 className="w-7 h-7 text-sky-400 animate-spin" />
+                  <p className="text-xs">Инициализация базы данных JarvisHub...</p>
                 </div>
-                <div className="flex-1 overflow-y-auto pr-1">
-                  {renderLocalSection(true)}
-                </div>
-              </section>
+              ) : sourceViewMode === "local" ? (
+                renderLocalSection(false)
+              ) : sourceViewMode === "remote" ? (
+                renderRemoteSection(false)
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 h-full">
+                  <section className="flex flex-col rounded-xl bg-[#0E1116]/60 border border-[#1F2430] p-4 min-h-0">
+                    <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#1F2430]">
+                      <div className="flex items-center gap-2">
+                        <Laptop className="w-4 h-4 text-sky-400" />
+                        <span className="text-xs font-semibold text-slate-200">
+                          {deviceInfo?.hostname ?? "Этот ПК"} (Local)
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-mono text-slate-500">
+                        {filteredLocalItems.length}
+                      </span>
+                    </div>
+                    <div className="flex-1 overflow-y-auto pr-1">
+                      {renderLocalSection(true)}
+                    </div>
+                  </section>
 
-              <section className="flex flex-col rounded-xl bg-[#0E1116]/60 border border-[#1F2430] p-4 min-h-0">
-                <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#1F2430]">
-                  <div className="flex items-center gap-2">
-                    <MonitorSmartphone className="w-4 h-4 text-cyan-400" />
-                    <span className="text-xs font-semibold text-slate-200">
-                      {activePeer
-                        ? `${activePeer.device_name} (${
-                            activePeer.status === "online" ? "Online" : "Кэш"
-                          })`
-                        : "Второй ПК"}
-                    </span>
-                  </div>
-                  <span className="text-[11px] font-mono text-slate-500">
-                    {filteredRemoteItems.length}
-                  </span>
+                  <section className="flex flex-col rounded-xl bg-[#0E1116]/60 border border-[#1F2430] p-4 min-h-0">
+                    <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#1F2430]">
+                      <div className="flex items-center gap-2">
+                        <MonitorSmartphone className="w-4 h-4 text-cyan-400" />
+                        <span className="text-xs font-semibold text-slate-200">
+                          {activePeer
+                            ? `${activePeer.device_name} (${
+                                activePeer.status === "online" ? "Online" : "Кэш"
+                              })`
+                            : "Второй ПК"}
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-mono text-slate-500">
+                        {filteredRemoteItems.length}
+                      </span>
+                    </div>
+                    <div className="flex-1 overflow-y-auto pr-1">
+                      {renderRemoteSection(true)}
+                    </div>
+                  </section>
                 </div>
-                <div className="flex-1 overflow-y-auto pr-1">
-                  {renderRemoteSection(true)}
-                </div>
-              </section>
+              )}
             </div>
-          )}
-        </div>
+          </>
+        )}
 
         {/* Drag-and-Drop Overlay */}
         {isDraggingOver && (

@@ -1,5 +1,10 @@
 import { useJarvisStore } from "../store/useJarvisStore";
-import type { JarvisMessageRecord, JarvisToolCallLog } from "../types";
+import type {
+  JarvisMessageRecord,
+  JarvisToolCallLog,
+  ProjectRecord,
+  ProjectStatus,
+} from "../types";
 import { getSetting, insertItem } from "./database";
 import {
   assistantCreateFile,
@@ -18,6 +23,7 @@ import {
   openUrl,
   readActiveBrowserTab,
   readLocalClipboard,
+  runProjectDevServer,
   sendClipboardToPeer,
   transferToPeer,
   wakePeer,
@@ -329,6 +335,94 @@ const TOOL_DECLARATIONS = [
       required: ["text"],
     },
   },
+  {
+    name: "create_or_update_project",
+    description:
+      "Создать новый проект или обновить существующий проект на CRM-доске JarvisHub (статус, стек, путь, GitHub, деплой, dev-команда, приоритет).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        title: {
+          type: "STRING",
+          description: "Название проекта (например, Viva Globe Studio).",
+        },
+        status: {
+          type: "STRING",
+          enum: ["idea", "development", "mvp", "production"],
+          description: "Статус проекта: idea, development, mvp или production.",
+        },
+        description: {
+          type: "STRING",
+          description: "Краткое описание проекта.",
+        },
+        stack: {
+          type: "STRING",
+          description: "Стек технологий (например, Next.js, TypeScript, Tailwind).",
+        },
+        local_path: {
+          type: "STRING",
+          description: "Локальный путь к папке проекта.",
+        },
+        github_url: {
+          type: "STRING",
+          description: "Ссылка на GitHub-репозиторий.",
+        },
+        deploy_url: {
+          type: "STRING",
+          description: "Ссылка на продакшн/превью сайт.",
+        },
+        dev_command: {
+          type: "STRING",
+          description: "Команда запуска dev-сервера (например, npm run dev).",
+        },
+        priority: {
+          type: "INTEGER",
+          description: "Приоритет проекта от 1 до 5.",
+        },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "add_project_task",
+    description:
+      "Добавить новую задачу в чек-лист существующего проекта на CRM-доске JarvisHub.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        project_title_or_id: {
+          type: "STRING",
+          description: "Название (или часть названия) либо числовой ID проекта.",
+        },
+        task_text: {
+          type: "STRING",
+          description: "Текст новой задачи в чек-лист.",
+        },
+      },
+      required: ["project_title_or_id", "task_text"],
+    },
+  },
+  {
+    name: "open_project_workspace",
+    description:
+      "Открыть рабочее окружение проекта с CRM-доски: в Cursor, VS Code, терминале, запустить dev-сервер или открыть GitHub/сайт.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        project_title_or_id: {
+          type: "STRING",
+          description: "Название (или часть названия) либо числовой ID проекта.",
+        },
+        target: {
+          type: "STRING",
+          enum: ["cursor", "vscode", "terminal", "dev", "github", "deploy", "system"],
+          description:
+            "Где открыть проект: cursor, vscode, terminal, dev (запустить dev-сервер), github, deploy или system.",
+        },
+      },
+      required: ["project_title_or_id", "target"],
+    },
+  },
 ];
 
 function buildSystemInstruction(): string {
@@ -381,13 +475,26 @@ function buildSystemInstruction(): string {
       tags: r.tags,
       path: r.physical_path,
     })),
+    projects: state.projects.map((p) => ({
+      id: p.id,
+      title: p.title,
+      status: p.status,
+      stack: p.stack,
+      localPath: p.localPath ?? null,
+      githubUrl: p.githubUrl ?? null,
+      deployUrl: p.deployUrl ?? null,
+      devCommand: p.devCommand ?? null,
+      openTasks: p.tasks.filter((t) => !t.done).map((t) => t.text),
+      doneTasksCount: p.tasks.filter((t) => t.done).length,
+      totalTasksCount: p.tasks.length,
+    })),
   };
 
   return [
-    "Ты — J.A.R.V.I.S. (Джарвис), интеллектуальный ассистент десктопного файлового хаба JarvisHub.",
+    "Ты — J.A.R.V.I.S. (Джарвис), интеллектуальный ассистент десктопного файлового хаба и CRM проектов JarvisHub.",
     "Отвечай кратко, точно, по-деловому и с лёгкой харизмой высокотехнологичного ИИ-ассистента на языке пользователя (русский или английский).",
-    "Если пользователь просит найти, открыть, создать заметку/задачу, перенести файл на второй ПК, отправить текст в буфер или показать статус — обязательно используй соответствующие инструменты (function calls).",
-    "Никогда не выдумывай ID элементов или пути — бери их только из контекста ниже или результата search_items.",
+    "Если пользователь просит найти, открыть, создать заметку/задачу, управлять проектом CRM (создать проект, обновить статус, добавить задачу, открыть проект в Cursor/VS Code/терминале/dev-сервере), перенести файл на второй ПК, отправить текст в буфер или показать статус — обязательно используй соответствующие инструменты (function calls).",
+    "Никогда не выдумывай ID элементов, ID проектов или пути — бери их только из контекста ниже или результата search_items.",
     `Актуальный контекст системы:\n${JSON.stringify(contextSnapshot)}`,
   ].join("\n\n");
 }
@@ -868,6 +975,213 @@ async function executeTool(
         };
       }
 
+      case "create_or_update_project": {
+        const title = String(args.title ?? "").trim();
+        if (!title) {
+          throw new Error("Не указано название проекта.");
+        }
+        const existing = store.projects.find(
+          (p) => p.title.toLowerCase() === title.toLowerCase()
+        );
+        const validStatuses: ProjectStatus[] = [
+          "idea",
+          "development",
+          "mvp",
+          "production",
+        ];
+        const rawStatus = String(args.status ?? "").toLowerCase() as ProjectStatus;
+        const status: ProjectStatus = validStatuses.includes(rawStatus)
+          ? rawStatus
+          : existing?.status ?? "idea";
+
+        const priorityRaw = args.priority !== undefined ? Number(args.priority) : undefined;
+        const priority =
+          priorityRaw && Number.isFinite(priorityRaw)
+            ? Math.min(5, Math.max(1, Math.round(priorityRaw)))
+            : existing?.priority ?? 3;
+
+        const saved = await store.saveProject({
+          id: existing?.id ?? null,
+          title: existing?.title ?? title,
+          description:
+            args.description !== undefined
+              ? String(args.description)
+              : existing?.description ?? "",
+          status,
+          stack:
+            args.stack !== undefined
+              ? String(args.stack)
+              : existing?.stack ?? "",
+          localPath:
+            args.local_path !== undefined
+              ? String(args.local_path).trim() || null
+              : existing?.localPath ?? null,
+          nodeId: existing?.nodeId ?? null,
+          githubUrl:
+            args.github_url !== undefined
+              ? String(args.github_url).trim() || null
+              : existing?.githubUrl ?? null,
+          deployUrl:
+            args.deploy_url !== undefined
+              ? String(args.deploy_url).trim() || null
+              : existing?.deployUrl ?? null,
+          devCommand:
+            args.dev_command !== undefined
+              ? String(args.dev_command).trim() || null
+              : existing?.devCommand ?? null,
+          tasks: existing?.tasks ?? [],
+          priority,
+        });
+
+        if (!saved) {
+          throw new Error("Не удалось сохранить проект.");
+        }
+
+        return {
+          output: { ok: true, project: saved, updated: Boolean(existing) },
+          log: {
+            name,
+            args: { title: saved.title, status: saved.status },
+            resultSummary: `${existing ? "Обновлён" : "Создан"} проект «${saved.title}» (${saved.status})`,
+            ok: true,
+          },
+        };
+      }
+
+      case "add_project_task": {
+        const refRaw = String(args.project_title_or_id ?? "").trim();
+        const taskText = String(args.task_text ?? "").trim();
+        if (!taskText) {
+          throw new Error("Текст задачи не может быть пустым.");
+        }
+        const project = findProjectByTitleOrId(refRaw);
+        if (!project) {
+          throw new Error(`Проект «${refRaw}» не найден в CRM.`);
+        }
+
+        const nextTasks = [
+          ...project.tasks,
+          {
+            id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            text: taskText,
+            done: false,
+          },
+        ];
+
+        const saved = await store.saveProject({
+          id: project.id,
+          title: project.title,
+          description: project.description,
+          status: project.status,
+          stack: project.stack,
+          localPath: project.localPath ?? null,
+          nodeId: project.nodeId ?? null,
+          githubUrl: project.githubUrl ?? null,
+          deployUrl: project.deployUrl ?? null,
+          devCommand: project.devCommand ?? null,
+          tasks: nextTasks,
+          priority: project.priority,
+        });
+
+        if (!saved) {
+          throw new Error("Не удалось добавить задачу в проект.");
+        }
+
+        return {
+          output: { ok: true, projectId: saved.id, title: saved.title, totalTasks: saved.tasks.length },
+          log: {
+            name,
+            args: { project: saved.title, task: taskText },
+            resultSummary: `Задача добавлена в «${saved.title}»: ${taskText}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "open_project_workspace": {
+        const refRaw = String(args.project_title_or_id ?? "").trim();
+        const target = String(args.target ?? "cursor").toLowerCase();
+        const project = findProjectByTitleOrId(refRaw);
+        if (!project) {
+          throw new Error(`Проект «${refRaw}» не найден в CRM.`);
+        }
+
+        if (target === "github") {
+          if (!project.githubUrl) {
+            throw new Error(`У проекта «${project.title}» не указана ссылка GitHub.`);
+          }
+          const opened = await openUrl(project.githubUrl);
+          return {
+            output: { ok: true, project: project.title, target, url: opened },
+            log: {
+              name,
+              args: { project: project.title, target },
+              resultSummary: `Открыт GitHub проекта «${project.title}»`,
+              ok: true,
+            },
+          };
+        }
+
+        if (target === "deploy") {
+          if (!project.deployUrl) {
+            throw new Error(`У проекта «${project.title}» не указан URL сайта.`);
+          }
+          const opened = await openUrl(project.deployUrl);
+          return {
+            output: { ok: true, project: project.title, target, url: opened },
+            log: {
+              name,
+              args: { project: project.title, target },
+              resultSummary: `Открыт сайт проекта «${project.title}»`,
+              ok: true,
+            },
+          };
+        }
+
+        if (!project.localPath) {
+          throw new Error(`У проекта «${project.title}» не задана локальная папка.`);
+        }
+
+        if (target === "dev") {
+          const cmd = project.devCommand?.trim() || "npm run dev";
+          const msg = await runProjectDevServer(project.localPath, cmd);
+          return {
+            output: { ok: true, project: project.title, target, message: msg },
+            log: {
+              name,
+              args: { project: project.title, target, cmd },
+              resultSummary: msg,
+              ok: true,
+            },
+          };
+        }
+
+        if (target === "cursor") {
+          await openInEditor(project.localPath, "cursor");
+        } else if (target === "vscode") {
+          await openInEditor(project.localPath, "code");
+        } else if (target === "terminal") {
+          await openInTerminal(project.localPath);
+        } else {
+          await openInSystem(project.localPath);
+        }
+
+        return {
+          output: {
+            ok: true,
+            project: project.title,
+            target,
+            localPath: project.localPath,
+          },
+          log: {
+            name,
+            args: { project: project.title, target },
+            resultSummary: `Проект «${project.title}» открыт (${target})`,
+            ok: true,
+          },
+        };
+      }
+
       default:
         throw new Error(`Неизвестный инструмент: ${name}`);
     }
@@ -883,6 +1197,22 @@ async function executeTool(
       },
     };
   }
+}
+
+function findProjectByTitleOrId(raw: string): ProjectRecord | undefined {
+  const store = useJarvisStore.getState();
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const id = Number(trimmed);
+    const byId = store.projects.find((p) => p.id === id);
+    if (byId) return byId;
+  }
+  const lower = trimmed.toLowerCase();
+  return (
+    store.projects.find((p) => p.title.toLowerCase() === lower) ??
+    store.projects.find((p) => p.title.toLowerCase().includes(lower))
+  );
 }
 
 function resolvePathOrItemId(raw: string): string {
@@ -971,6 +1301,113 @@ async function runOfflineCommand(userText: string): Promise<AgentTurnResult> {
 
     return {
       replyText: lines.join("\n\n"),
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
+  // 2.5 CRM Projects commands (before generic open/note matchers)
+  const createProjectMatch = trimmed.match(
+    /^(?:создай\s+проект|новый\s+проект|create\s+project)[:\s]+(.+)$/i
+  );
+  if (createProjectMatch) {
+    const rawBody = createProjectMatch[1].trim();
+    const parts = rawBody.split("|").map((p) => p.trim());
+    let titlePart = parts[0] ?? "";
+    const stack = parts[1] ?? "";
+    const description = parts.slice(2).join(" | ");
+
+    let status: ProjectStatus = "idea";
+    if (/\b(?:production|продакшн|прод)\b/i.test(titlePart)) {
+      status = "production";
+      titlePart = titlePart.replace(/,?\s*\b(?:статус\s+)?(?:production|продакшн|прод)\b/gi, "").trim();
+    } else if (/\bmvp\b/i.test(titlePart)) {
+      status = "mvp";
+      titlePart = titlePart.replace(/,?\s*\b(?:статус\s+)?mvp\b/gi, "").trim();
+    } else if (/\b(?:development|в\s+разработке|разработка)\b/i.test(titlePart)) {
+      status = "development";
+      titlePart = titlePart
+        .replace(/,?\s*\b(?:статус\s+)?(?:development|в\s+разработке|разработка)\b/gi, "")
+        .trim();
+    } else if (/\b(?:idea|идея)\b/i.test(titlePart)) {
+      status = "idea";
+      titlePart = titlePart.replace(/,?\s*\b(?:статус\s+)?(?:idea|идея)\b/gi, "").trim();
+    }
+
+    const { output, log } = await executeTool("create_or_update_project", {
+      title: titlePart,
+      status,
+      stack,
+      description,
+    });
+    return {
+      replyText: output.ok
+        ? `Проект «${titlePart}» сохранён в CRM со статусом «${status}».`
+        : `Не удалось сохранить проект: ${String(output.error ?? "")}`,
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
+  const addTaskMatch = trimmed.match(
+    /^(?:добавь\s+задачу\s+(?:в|для)\s+проект[а]?|задача\s+в\s+проект[а]?)\s+(.+?)\s*[:|]\s*(.+)$/i
+  );
+  if (addTaskMatch) {
+    const projectRef = addTaskMatch[1].trim();
+    const taskText = addTaskMatch[2].trim();
+    const { output, log } = await executeTool("add_project_task", {
+      project_title_or_id: projectRef,
+      task_text: taskText,
+    });
+    return {
+      replyText: output.ok
+        ? `Задача «${taskText}» добавлена в проект «${String(output.title ?? projectRef)}».`
+        : `Не удалось добавить задачу: ${String(output.error ?? "")}`,
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
+  const openProjectMatch = trimmed.match(
+    /^(?:открой|открыть|запусти|open)\s+проект\s+(.+)$/i
+  );
+  if (openProjectMatch) {
+    let targetRaw = openProjectMatch[1].trim();
+    let target: "cursor" | "vscode" | "terminal" | "dev" | "github" | "deploy" | "system" =
+      "cursor";
+
+    if (/\b(?:в|in)\s+(?:cursor|курсор[е]?)\b/i.test(targetRaw)) {
+      target = "cursor";
+      targetRaw = targetRaw.replace(/\b(?:в|in)\s+(?:cursor|курсор[е]?)\b/gi, "").trim();
+    } else if (/\b(?:в|in)\s+(?:vscode|vs\s*code|коде)\b/i.test(targetRaw)) {
+      target = "vscode";
+      targetRaw = targetRaw.replace(/\b(?:в|in)\s+(?:vscode|vs\s*code|коде)\b/gi, "").trim();
+    } else if (/\b(?:в|in)\s+(?:терминале|терминал|terminal)\b/i.test(targetRaw)) {
+      target = "terminal";
+      targetRaw = targetRaw
+        .replace(/\b(?:в|in)\s+(?:терминале|терминал|terminal)\b/gi, "")
+        .trim();
+    } else if (/\b(?:dev|деве|dev-сервер|сервер)\b/i.test(targetRaw)) {
+      target = "dev";
+      targetRaw = targetRaw
+        .replace(/\b(?:dev|деве|dev-сервер|сервер)\b/gi, "")
+        .trim();
+    } else if (/\b(?:github|гитхаб)\b/i.test(targetRaw)) {
+      target = "github";
+      targetRaw = targetRaw.replace(/\b(?:github|гитхаб)\b/gi, "").trim();
+    } else if (/\b(?:сайт|deploy|деплой)\b/i.test(targetRaw)) {
+      target = "deploy";
+      targetRaw = targetRaw.replace(/\b(?:сайт|deploy|деплой)\b/gi, "").trim();
+    }
+
+    const { output, log } = await executeTool("open_project_workspace", {
+      project_title_or_id: targetRaw,
+      target,
+    });
+    return {
+      replyText: output.ok
+        ? `Готово: проект «${String(output.project ?? targetRaw)}» (${target}).`
+        : `Не удалось открыть проект: ${String(output.error ?? "")}`,
       toolCalls: [log],
       usedOfflineFallback: true,
     };
@@ -1226,6 +1663,9 @@ async function runOfflineCommand(userText: string): Promise<AgentTurnResult> {
       "• «запусти <программа>» (например: «запусти курсор»)\n" +
       "• «открой ссылку https://...» / «прочитай вкладку»\n" +
       "• «создай файл имя.txt | текст» / «прочитай файл <имя>»\n" +
+      "• «создай проект <название> [в разработке|mvp|продакшн] | <стек>»\n" +
+      "• «добавь задачу в проект <название>: <текст>»\n" +
+      "• «открой проект <название> [в курсоре | в vscode | в терминале | dev]»\n" +
       "• «найди <название или тег>»\n" +
       "• «открой <имя> [в cursor | в vscode | в терминале]»\n" +
       "• «заметка: <заголовок> | <текст>»\n" +

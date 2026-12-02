@@ -20,6 +20,10 @@ use walkdir::WalkDir;
 
 use crate::commands::device::get_device_info;
 use crate::commands::jarvis::jarvis_gemini_generate;
+use crate::commands::projects::{
+    list_projects_from_pool, toggle_project_task_in_pool, upsert_project_in_pool,
+    UpsertProjectInput,
+};
 use crate::db::default_transfer_dir;
 use crate::system::session::{execute_session_control, SessionControlRequest};
 use crate::system::wol::send_magic_packet;
@@ -55,6 +59,18 @@ struct MobileJarvisRequest {
     prompt: String,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProjectsPostBody {
+    ToggleTask {
+        #[serde(rename = "projectId")]
+        project_id: i64,
+        #[serde(rename = "toggleTaskId")]
+        toggle_task_id: String,
+    },
+    Upsert(UpsertProjectInput),
+}
+
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ErrorBody { error: msg.into() })).into_response()
 }
@@ -73,6 +89,7 @@ pub fn build_router(state: Arc<NetworkState>) -> Router {
         .route("/api/session/control", post(handle_session_control))
         .route("/api/profiles", get(handle_list_profiles))
         .route("/api/profiles/{id}/toggle", post(handle_toggle_profile))
+        .route("/api/projects", get(handle_get_projects).post(handle_post_projects))
         .route("/api/jarvis/chat", post(handle_mobile_jarvis_chat))
         .route("/api/files/{id}/stream", get(handle_file_stream))
         .route("/api/transfer/upload", post(handle_upload))
@@ -468,6 +485,54 @@ async fn handle_toggle_profile(
 
     state.emit_event("profiles-updated", profile_id);
     Json(serde_json::json!({ "ok": true, "isActive": body.is_active })).into_response()
+}
+
+async fn handle_get_projects(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    match list_projects_from_pool(&state.db_pool).await {
+        Ok(projects) => Json(serde_json::json!({ "projects": projects })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn handle_post_projects(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(body): Json<ProjectsPostBody>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let result = match body {
+        ProjectsPostBody::ToggleTask {
+            project_id,
+            toggle_task_id,
+        } => toggle_project_task_in_pool(&state.db_pool, project_id, &toggle_task_id).await,
+        ProjectsPostBody::Upsert(input) => upsert_project_in_pool(&state.db_pool, input).await,
+    };
+
+    match result {
+        Ok(project) => {
+            state.emit_event("projects-updated", project.id);
+            Json(serde_json::json!({ "ok": true, "project": project })).into_response()
+        }
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
 }
 
 async fn handle_mobile_jarvis_chat(
@@ -1268,6 +1333,13 @@ mod tests {
         .await
         .unwrap();
 
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idea', stack TEXT NOT NULL DEFAULT '', local_path TEXT NULL, node_id INTEGER NULL, github_url TEXT NULL, deploy_url TEXT NULL, dev_command TEXT NULL, tasks_json TEXT NOT NULL DEFAULT '[]', priority INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL DEFAULT '')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
         sqlx::query("INSERT INTO nodes (id, parent_id, title, icon, sort_order) VALUES (1, NULL, 'IT', 'cpu', 0), (2, 1, 'Проекты', 'folder-git-2', 0), (3, NULL, 'Медиа', 'film', 1)")
             .execute(&pool)
             .await
@@ -1530,5 +1602,76 @@ mod tests {
         assert_eq!(parse_byte_range("bytes=0-500", 100).unwrap(), (0, 99));
         assert!(parse_byte_range("bytes=100-110", 100).is_err());
         assert!(parse_byte_range("bytes=20-10", 100).is_err());
+    }
+
+    #[tokio::test]
+    async fn rbac_projects_routes_allow_admin_and_forbid_guest() {
+        let (state, db_path) = setup_test_state().await;
+        let app = build_router(state);
+
+        let guest_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/projects")
+                    .header("authorization", "Bearer jhm-guest-mock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_get.status(), StatusCode::FORBIDDEN);
+
+        let guest_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projects")
+                    .header("authorization", "Bearer jhm-guest-mock")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_post.status(), StatusCode::FORBIDDEN);
+
+        let admin_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projects")
+                    .header("authorization", "Bearer jhm-admin-mock")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"title":"311 Radar","status":"mvp","stack":"React, Rust"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_post.status(), StatusCode::OK);
+
+        let admin_get = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/projects")
+                    .header("authorization", "Bearer jhm-admin-mock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_get.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(admin_get.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(val["projects"][0]["title"], "311 Radar");
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

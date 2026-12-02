@@ -3,7 +3,9 @@ import {
   ChevronDown,
   ChevronRight,
   ClipboardPaste,
+  FolderOpen,
   FolderPlus,
+  Kanban,
   Laptop,
   Lock,
   Pencil,
@@ -61,14 +63,17 @@ export function Sidebar({
     deviceInfo,
     nodes,
     items,
+    projects,
     peers,
     activePeerId,
     remoteItems,
     selectedNodeId,
     expandedNodeIds,
     searchQuery,
+    mainView,
     selectNode,
     selectPeer,
+    setMainView,
     toggleExpandNode,
     setSearchQuery,
     addNode,
@@ -124,6 +129,7 @@ export function Sidebar({
         <div
           style={{ paddingLeft: `${8 + depth * 14}px` }}
           onClick={() => {
+            if (mainView !== "explorer") setMainView("explorer");
             if (searchQuery.trim()) setSearchQuery("");
             selectNode(node.id);
           }}
@@ -268,6 +274,34 @@ export function Sidebar({
               </span>
             </div>
           </div>
+        </div>
+
+        {/* Primary Section Navigation */}
+        <div className="grid grid-cols-2 gap-1.5 mt-3">
+          <button
+            type="button"
+            onClick={() => setMainView("explorer")}
+            className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-[11px] font-medium border transition-colors ${
+              mainView === "explorer"
+                ? "bg-sky-500/15 border-sky-500/35 text-sky-300"
+                : "bg-[#12151C] border-[#1F2430] text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            Проводник
+          </button>
+          <button
+            type="button"
+            onClick={() => setMainView("projects")}
+            className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-[11px] font-medium border transition-colors ${
+              mainView === "projects"
+                ? "bg-sky-500/15 border-sky-500/35 text-sky-300"
+                : "bg-[#12151C] border-[#1F2430] text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Kanban className="w-3.5 h-3.5" />
+            CRM ({projects.length})
+          </button>
         </div>
 
         {/* Network Devices (P2P Mesh) */}

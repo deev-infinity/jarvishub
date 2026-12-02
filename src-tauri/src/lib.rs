@@ -14,6 +14,9 @@ use commands::device::get_device_info;
 use commands::files::{assistant_create_file, assistant_edit_file, assistant_read_file};
 use commands::fs_ops::{inspect_path, open_in_editor, open_in_system, open_in_terminal};
 use commands::jarvis::{create_note_file, jarvis_gemini_generate};
+use commands::projects::{
+    delete_project, list_projects, run_project_dev_server, toggle_project_task, upsert_project,
+};
 use db::{get_db_url, get_default_transfer_dir};
 use network::client::{
     connect_peer_manual, control_local_session, control_peer_session, copy_to_clipboard,
@@ -92,6 +95,11 @@ pub fn run() {
             open_url,
             read_active_browser_tab,
             read_local_clipboard,
+            list_projects,
+            upsert_project,
+            delete_project,
+            toggle_project_task,
+            run_project_dev_server,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
