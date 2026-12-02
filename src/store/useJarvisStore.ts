@@ -3,21 +3,40 @@ import {
   createNode,
   deleteItem,
   deleteNode,
+  deletePeer,
   fetchAllItems,
   fetchAllNodes,
+  fetchAllPeers,
+  fetchRemoteCachedItems,
   initDatabase,
   insertItem,
   renameNode,
   updateItemMeta,
 } from "../services/database";
-import { getDeviceInfo, inspectPath } from "../services/tauri";
+import {
+  connectPeerManual,
+  getDeviceInfo,
+  getNetworkSettings,
+  inspectPath,
+  listDiscoveredPeers,
+  notifyPeersTreeChanged,
+  sendClipboardToPeer,
+  syncPeer,
+  updateNetworkSettings,
+} from "../services/tauri";
 import type {
   DeviceInfo,
+  DiscoveredPeer,
   ItemRecord,
   ItemType,
+  NetworkSettings,
   NodeRecord,
   PathInspection,
+  PeerRecord,
+  RemoteCachedItem,
+  SourceViewMode,
   ToastMessage,
+  TransferProgressEvent,
   ViewMode,
 } from "../types";
 
@@ -31,6 +50,15 @@ interface JarvisState {
   searchQuery: string;
   selectedTag: string | null;
   viewMode: ViewMode;
+  sourceViewMode: SourceViewMode;
+
+  peers: PeerRecord[];
+  activePeerId: number | null;
+  remoteItems: RemoteCachedItem[];
+  discoveredPeers: DiscoveredPeer[];
+  networkSettings: NetworkSettings | null;
+  activeTransfer: TransferProgressEvent | null;
+
   toasts: ToastMessage[];
   isLoading: boolean;
   isInitialized: boolean;
@@ -41,6 +69,7 @@ interface JarvisState {
   setSearchQuery: (query: string) => void;
   setSelectedTag: (tag: string | null) => void;
   setViewMode: (mode: ViewMode) => void;
+  setSourceViewMode: (mode: SourceViewMode) => void;
 
   addNode: (
     parentId: number | null,
@@ -58,7 +87,26 @@ interface JarvisState {
     isPinned: boolean
   ) => Promise<void>;
   unlinkItemById: (id: number) => Promise<void>;
+  refreshLocalItems: () => Promise<void>;
   refreshPathInspections: (paths?: string[]) => Promise<void>;
+
+  selectPeer: (peerId: number | null) => Promise<void>;
+  refreshPeersAndCache: () => Promise<void>;
+  refreshDiscoveredPeers: () => Promise<void>;
+  upsertDiscoveredPeer: (peer: DiscoveredPeer) => void;
+  connectPeer: (
+    ip: string,
+    port: number | null,
+    pairingSecret: string
+  ) => Promise<PeerRecord | null>;
+  syncActivePeer: (peerId?: number) => Promise<void>;
+  removePeerById: (peerId: number) => Promise<void>;
+  saveNetworkSettings: (
+    pairingSecret: string,
+    defaultTransferDir: string
+  ) => Promise<void>;
+  sendClipboard: (peerId: number) => Promise<void>;
+  setActiveTransfer: (evt: TransferProgressEvent | null) => void;
 
   pushToast: (toast: Omit<ToastMessage, "id">) => void;
   dismissToast: (id: string) => void;
@@ -86,6 +134,15 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   searchQuery: "",
   selectedTag: null,
   viewMode: "grid",
+  sourceViewMode: "local",
+
+  peers: [],
+  activePeerId: null,
+  remoteItems: [],
+  discoveredPeers: [],
+  networkSettings: null,
+  activeTransfer: null,
+
   toasts: [],
   isLoading: false,
   isInitialized: false,
@@ -97,7 +154,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
     }));
     setTimeout(() => {
       get().dismissToast(id);
-    }, 4500);
+    }, 5500);
   },
 
   dismissToast: (id) => {
@@ -115,10 +172,14 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         initDatabase(),
       ]);
 
-      const [nodes, items] = await Promise.all([
-        fetchAllNodes(),
-        fetchAllItems(),
-      ]);
+      const [nodes, items, peers, networkSettings, discoveredPeers] =
+        await Promise.all([
+          fetchAllNodes(),
+          fetchAllItems(),
+          fetchAllPeers(),
+          getNetworkSettings(),
+          listDiscoveredPeers(),
+        ]);
 
       const rootIds = nodes
         .filter((n) => n.parent_id === null)
@@ -127,10 +188,21 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       const firstSubsection = nodes.find((n) => n.parent_id !== null);
       const initialSelected = firstSubsection?.id ?? nodes[0]?.id ?? null;
 
+      const initialPeerId = peers[0]?.id ?? null;
+      const remoteItems =
+        initialPeerId !== null
+          ? await fetchRemoteCachedItems(initialPeerId)
+          : [];
+
       set({
         deviceInfo,
         nodes,
         items,
+        peers,
+        activePeerId: initialPeerId,
+        remoteItems,
+        discoveredPeers,
+        networkSettings,
         expandedNodeIds: rootIds,
         selectedNodeId: initialSelected,
         isInitialized: true,
@@ -140,6 +212,12 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       const uniquePaths = Array.from(new Set(items.map((i) => i.physical_path)));
       if (uniquePaths.length > 0) {
         void get().refreshPathInspections(uniquePaths);
+      }
+
+      if (initialPeerId !== null) {
+        void syncPeer(initialPeerId)
+          .then(() => get().refreshPeersAndCache())
+          .catch(() => get().refreshPeersAndCache());
       }
     } catch (err) {
       set({ isLoading: false });
@@ -169,6 +247,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   setSearchQuery: (query) => set({ searchQuery: query }),
   setSelectedTag: (tag) => set({ selectedTag: tag }),
   setViewMode: (mode) => set({ viewMode: mode }),
+  setSourceViewMode: (mode) => set({ sourceViewMode: mode }),
 
   addNode: async (parentId, title, icon = "folder") => {
     const cleanTitle = title.trim();
@@ -192,6 +271,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
             ? [...state.expandedNodeIds, parentId]
             : state.expandedNodeIds,
       }));
+      void notifyPeersTreeChanged();
       get().pushToast({
         type: "success",
         title: parentId === null ? "Раздел создан" : "Подраздел создан",
@@ -213,6 +293,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       await renameNode(id, cleanTitle);
       const nodes = await fetchAllNodes();
       set({ nodes });
+      void notifyPeersTreeChanged();
       get().pushToast({
         type: "success",
         title: "Раздел переименован",
@@ -244,6 +325,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
             : nodes[0]?.id ?? null,
         };
       });
+      void notifyPeersTreeChanged();
       get().pushToast({
         type: "info",
         title: "Раздел удалён",
@@ -314,6 +396,9 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
 
     const items = await fetchAllItems();
     set({ items });
+    if (addedCount > 0) {
+      void notifyPeersTreeChanged();
+    }
 
     if (addedCount > 0) {
       get().pushToast({
@@ -339,6 +424,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       await updateItemMeta(id, tags, notes, isPinned);
       const items = await fetchAllItems();
       set({ items });
+      void notifyPeersTreeChanged();
       get().pushToast({
         type: "success",
         title: "Изменения сохранены",
@@ -357,6 +443,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       await deleteItem(id);
       const items = await fetchAllItems();
       set({ items });
+      void notifyPeersTreeChanged();
       get().pushToast({
         type: "info",
         title: "Элемент откреплён",
@@ -368,6 +455,19 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         title: "Не удалось открепить элемент",
         description: extractErrorMessage(err),
       });
+    }
+  },
+
+  refreshLocalItems: async () => {
+    try {
+      const items = await fetchAllItems();
+      set({ items });
+      const uniquePaths = Array.from(new Set(items.map((i) => i.physical_path)));
+      if (uniquePaths.length > 0) {
+        void get().refreshPathInspections(uniquePaths);
+      }
+    } catch {
+      // ignore background refresh error
     }
   },
 
@@ -392,4 +492,158 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
 
     set({ inspections: nextInspections });
   },
+
+  selectPeer: async (peerId) => {
+    set({ activePeerId: peerId });
+    if (peerId === null) {
+      set({ remoteItems: [] });
+      return;
+    }
+    const remoteItems = await fetchRemoteCachedItems(peerId);
+    set({ remoteItems });
+  },
+
+  refreshPeersAndCache: async () => {
+    try {
+      const peers = await fetchAllPeers();
+      const currentActive = get().activePeerId;
+      const nextActive =
+        currentActive !== null && peers.some((p) => p.id === currentActive)
+          ? currentActive
+          : peers[0]?.id ?? null;
+
+      const remoteItems =
+        nextActive !== null ? await fetchRemoteCachedItems(nextActive) : [];
+
+      set({
+        peers,
+        activePeerId: nextActive,
+        remoteItems,
+      });
+    } catch {
+      // ignore
+    }
+  },
+
+  refreshDiscoveredPeers: async () => {
+    try {
+      const discoveredPeers = await listDiscoveredPeers();
+      set({ discoveredPeers });
+    } catch {
+      // ignore
+    }
+  },
+
+  upsertDiscoveredPeer: (peer) => {
+    set((state) => {
+      const filtered = state.discoveredPeers.filter(
+        (p) => !(p.ip === peer.ip && p.port === peer.port)
+      );
+      return { discoveredPeers: [peer, ...filtered] };
+    });
+  },
+
+  connectPeer: async (ip, port, pairingSecret) => {
+    try {
+      const peer = await connectPeerManual(ip, port, pairingSecret);
+      const peers = await fetchAllPeers();
+      const remoteItems = await fetchRemoteCachedItems(peer.id);
+      set({
+        peers,
+        activePeerId: peer.id,
+        remoteItems,
+      });
+      get().pushToast({
+        type: "success",
+        title: `Подключено: ${peer.device_name}`,
+        description: `${peer.last_ip}:${peer.port} • Кэш синхронизирован`,
+      });
+      return peer;
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Не удалось подключиться к устройству",
+        description: extractErrorMessage(err),
+      });
+      return null;
+    }
+  },
+
+  syncActivePeer: async (peerId) => {
+    const targetId = peerId ?? get().activePeerId;
+    if (targetId === null) return;
+    try {
+      const updated = await syncPeer(targetId);
+      await get().refreshPeersAndCache();
+      get().pushToast({
+        type: "success",
+        title: `Синхронизировано: ${updated.device_name}`,
+        description: "Кэш структуры удалённого ПК обновлён.",
+      });
+    } catch (err) {
+      await get().refreshPeersAndCache();
+      get().pushToast({
+        type: "warning",
+        title: "Устройство Offline",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  removePeerById: async (peerId) => {
+    try {
+      await deletePeer(peerId);
+      await get().refreshPeersAndCache();
+      get().pushToast({
+        type: "info",
+        title: "Устройство удалено из сети",
+      });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Ошибка удаления устройства",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  saveNetworkSettings: async (pairingSecret, defaultTransferDir) => {
+    try {
+      const updated = await updateNetworkSettings(
+        pairingSecret,
+        defaultTransferDir
+      );
+      set({ networkSettings: updated });
+      get().pushToast({
+        type: "success",
+        title: "Настройки сети сохранены",
+      });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Ошибка сохранения настроек",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  sendClipboard: async (peerId) => {
+    try {
+      const chars = await sendClipboardToPeer(peerId);
+      const target = get().peers.find((p) => p.id === peerId);
+      get().pushToast({
+        type: "success",
+        title: "Буфер обмена отправлен",
+        description: `${target?.device_name ?? "Второй ПК"} (${chars} симв.)`,
+      });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Не удалось отправить буфер обмена",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  setActiveTransfer: (evt) => set({ activeTransfer: evt }),
 }));

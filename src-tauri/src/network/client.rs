@@ -1,0 +1,994 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::State;
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
+use walkdir::WalkDir;
+
+use crate::commands::device::get_device_info;
+use crate::db::default_transfer_dir;
+
+use super::protocol::{
+    compute_sha256_file, decode_header_value, encode_header_value, sanitize_relative_path,
+    verify_sha256, ClipboardRequest, DeviceTreeResponse, DiscoveredPeer, FolderManifestResponse,
+    PingResponse, PullRequest, TransferProgressEvent, UploadAckResponse,
+};
+use super::NetworkState;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerSummary {
+    pub id: i64,
+    pub device_name: String,
+    pub os: String,
+    pub last_ip: String,
+    pub port: u16,
+    pub pairing_secret: String,
+    pub status: String,
+    pub last_seen_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkSettingsDto {
+    pub pairing_secret: String,
+    pub default_transfer_dir: String,
+    pub server_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferResultDto {
+    pub files_transferred: usize,
+    pub total_bytes: u64,
+    pub target_dir: String,
+}
+
+fn http_client() -> Client {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+/// Periodically pings registered peers and refreshes cache when a peer comes online.
+pub async fn run_peer_monitor_loop(state: Arc<NetworkState>) {
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    loop {
+        let peers: Vec<(i64, String, i64, String, String)> = sqlx::query_as(
+            "SELECT id, last_ip, port, pairing_secret, status FROM peers ORDER BY id ASC",
+        )
+        .fetch_all(&state.db_pool)
+        .await
+        .unwrap_or_default();
+
+        for (peer_id, ip, port, secret, prev_status) in peers {
+            let effective_secret = if secret.trim().is_empty() {
+                state.get_pairing_secret().await
+            } else {
+                secret
+            };
+
+            match ping_and_sync_peer(&state, peer_id, &ip, port as u16, &effective_secret).await {
+                Ok(_) => {
+                    if prev_status != "online" {
+                        state.emit_event("peers-updated", peer_id);
+                    }
+                }
+                Err(_) => {
+                    let _ = sqlx::query("UPDATE peers SET status = 'offline' WHERE id = ?1")
+                        .bind(peer_id)
+                        .execute(&state.db_pool)
+                        .await;
+                    if prev_status != "offline" {
+                        state.emit_event("peers-updated", peer_id);
+                    }
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
+async fn ping_and_sync_peer(
+    state: &NetworkState,
+    peer_id: i64,
+    ip: &str,
+    port: u16,
+    secret: &str,
+) -> Result<DeviceTreeResponse, String> {
+    let client = http_client();
+    let ping_url = format!("http://{}:{}/api/ping", ip, port);
+    let ping_resp = client
+        .get(&ping_url)
+        .send()
+        .await
+        .map_err(|e| format!("Пир {}:{} недоступен: {}", ip, port, e))?;
+
+    if !ping_resp.status().is_success() {
+        return Err(format!("Ошибка /api/ping: {}", ping_resp.status()));
+    }
+
+    let ping: PingResponse = ping_resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ /api/ping: {}", e))?;
+
+    let tree_url = format!("http://{}:{}/api/tree", ip, port);
+    let tree_resp = client
+        .get(&tree_url)
+        .header("x-jarvis-secret", secret)
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка запроса /api/tree: {}", e))?;
+
+    if tree_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Неверный Pairing-ключ для удалённого устройства".to_string());
+    }
+    if !tree_resp.status().is_success() {
+        return Err(format!("Ошибка /api/tree: {}", tree_resp.status()));
+    }
+
+    let tree: DeviceTreeResponse = tree_resp
+        .json()
+        .await
+        .map_err(|e| format!("Ошибка разбора /api/tree: {}", e))?;
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE peers SET device_name = ?1, os = ?2, status = 'online', last_seen_at = ?3 WHERE id = ?4",
+    )
+    .bind(&ping.hostname)
+    .bind(&ping.os)
+    .bind(&now)
+    .bind(peer_id)
+    .execute(&state.db_pool)
+    .await
+    .map_err(|e| format!("Ошибка обновления статуса пира: {}", e))?;
+
+    replace_remote_cache(state, peer_id, &tree).await?;
+    state.emit_event("remote-cache-updated", peer_id);
+
+    Ok(tree)
+}
+
+async fn replace_remote_cache(
+    state: &NetworkState,
+    peer_id: i64,
+    tree: &DeviceTreeResponse,
+) -> Result<(), String> {
+    let mut tx = state
+        .db_pool
+        .begin()
+        .await
+        .map_err(|e| format!("Ошибка транзакции кэша: {}", e))?;
+
+    sqlx::query("DELETE FROM remote_items_cache WHERE peer_id = ?1")
+        .bind(peer_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("Ошибка очистки кэша пира: {}", e))?;
+
+    for item in &tree.items {
+        let tags_json = serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".to_string());
+        sqlx::query(
+            "INSERT INTO remote_items_cache (
+                peer_id, remote_item_id, node_path, name, physical_path, item_type, size_bytes, tags, notes, synced_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .bind(peer_id)
+        .bind(item.id)
+        .bind(&item.node_path)
+        .bind(&item.name)
+        .bind(&item.physical_path)
+        .bind(&item.item_type)
+        .bind(item.size_bytes.map(|s| s as i64))
+        .bind(&tags_json)
+        .bind(&item.notes)
+        .bind(&tree.synced_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("Ошибка записи кэша элемента: {}", e))?;
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| format!("Ошибка сохранения транзакции кэша: {}", e))?;
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_network_settings(
+    state: State<'_, Arc<NetworkState>>,
+) -> Result<NetworkSettingsDto, String> {
+    let pairing_secret = state.get_pairing_secret().await;
+
+    let transfer_dir_row: Option<(String,)> = sqlx::query_as(
+        "SELECT value FROM app_settings WHERE key = 'default_transfer_dir' LIMIT 1",
+    )
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten();
+
+    let default_dir = transfer_dir_row
+        .map(|(v,)| v)
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| default_transfer_dir().to_string_lossy().to_string());
+
+    Ok(NetworkSettingsDto {
+        pairing_secret,
+        default_transfer_dir: default_dir,
+        server_port: state.port,
+    })
+}
+
+#[tauri::command]
+pub async fn update_network_settings(
+    state: State<'_, Arc<NetworkState>>,
+    pairing_secret: String,
+    default_transfer_dir_val: String,
+) -> Result<NetworkSettingsDto, String> {
+    let clean_secret = pairing_secret.trim().to_string();
+    let clean_dir = if default_transfer_dir_val.trim().is_empty() {
+        default_transfer_dir().to_string_lossy().to_string()
+    } else {
+        default_transfer_dir_val.trim().to_string()
+    };
+
+    sqlx::query(
+        "INSERT INTO app_settings (key, value) VALUES ('pairing_secret', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(&clean_secret)
+    .execute(&state.db_pool)
+    .await
+    .map_err(|e| format!("Не удалось сохранить pairing_secret: {}", e))?;
+
+    sqlx::query(
+        "INSERT INTO app_settings (key, value) VALUES ('default_transfer_dir', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(&clean_dir)
+    .execute(&state.db_pool)
+    .await
+    .map_err(|e| format!("Не удалось сохранить папку по умолчанию: {}", e))?;
+
+    state.set_pairing_secret(clean_secret.clone()).await;
+
+    Ok(NetworkSettingsDto {
+        pairing_secret: clean_secret,
+        default_transfer_dir: clean_dir,
+        server_port: state.port,
+    })
+}
+
+#[tauri::command]
+pub async fn list_discovered_peers(
+    state: State<'_, Arc<NetworkState>>,
+) -> Result<Vec<DiscoveredPeer>, String> {
+    let map = state.discovered_peers.read().await;
+    Ok(map.values().cloned().collect())
+}
+
+#[tauri::command]
+pub async fn connect_peer_manual(
+    state: State<'_, Arc<NetworkState>>,
+    ip: String,
+    port: Option<u16>,
+    pairing_secret: String,
+) -> Result<PeerSummary, String> {
+    let clean_ip = ip.trim().to_string();
+    if clean_ip.is_empty() {
+        return Err("Укажите IP-адрес второго устройства".to_string());
+    }
+    let target_port = port.unwrap_or(state.port);
+    let clean_secret = if pairing_secret.trim().is_empty() {
+        state.get_pairing_secret().await
+    } else {
+        pairing_secret.trim().to_string()
+    };
+
+    let client = http_client();
+    let ping_url = format!("http://{}:{}/api/ping", clean_ip, target_port);
+    let ping_resp = client
+        .get(&ping_url)
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось подключиться к {}:{}: {}", clean_ip, target_port, e))?;
+
+    if !ping_resp.status().is_success() {
+        return Err(format!("Удалённый узел вернул статус {}", ping_resp.status()));
+    }
+
+    let ping: PingResponse = ping_resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ /api/ping: {}", e))?;
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO peers (device_name, os, last_ip, port, pairing_secret, status, last_seen_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'online', ?6)
+         ON CONFLICT(last_ip, port) DO UPDATE SET
+           device_name = excluded.device_name,
+           os = excluded.os,
+           pairing_secret = excluded.pairing_secret,
+           status = 'online',
+           last_seen_at = excluded.last_seen_at",
+    )
+    .bind(&ping.hostname)
+    .bind(&ping.os)
+    .bind(&clean_ip)
+    .bind(target_port as i64)
+    .bind(&clean_secret)
+    .bind(&now)
+    .execute(&state.db_pool)
+    .await
+    .map_err(|e| format!("Не удалось сохранить пир в БД: {}", e))?;
+
+    let (peer_id,): (i64,) = sqlx::query_as(
+        "SELECT id FROM peers WHERE last_ip = ?1 AND port = ?2 LIMIT 1",
+    )
+    .bind(&clean_ip)
+    .bind(target_port as i64)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|e| format!("Не удалось прочитать сохранённый пир: {}", e))?;
+
+    ping_and_sync_peer(&state, peer_id, &clean_ip, target_port, &clean_secret).await?;
+    state.emit_event("peers-updated", peer_id);
+
+    Ok(PeerSummary {
+        id: peer_id,
+        device_name: ping.hostname,
+        os: ping.os,
+        last_ip: clean_ip,
+        port: target_port,
+        pairing_secret: clean_secret,
+        status: "online".to_string(),
+        last_seen_at: now,
+    })
+}
+
+#[tauri::command]
+pub async fn sync_peer(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: i64,
+) -> Result<PeerSummary, String> {
+    let row: (String, String, String, i64, String, String) = sqlx::query_as(
+        "SELECT device_name, os, last_ip, port, pairing_secret, last_seen_at FROM peers WHERE id = ?1",
+    )
+    .bind(peer_id)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|_| "Устройство не найдено в базе".to_string())?;
+
+    let (device_name, os, ip, port, secret, _last_seen_at) = row;
+    let effective_secret = if secret.trim().is_empty() {
+        state.get_pairing_secret().await
+    } else {
+        secret
+    };
+
+    match ping_and_sync_peer(&state, peer_id, &ip, port as u16, &effective_secret).await {
+        Ok(tree) => {
+            state.emit_event("peers-updated", peer_id);
+            Ok(PeerSummary {
+                id: peer_id,
+                device_name: tree.device.hostname,
+                os: tree.device.os,
+                last_ip: ip,
+                port: port as u16,
+                pairing_secret: effective_secret,
+                status: "online".to_string(),
+                last_seen_at: Utc::now().to_rfc3339(),
+            })
+        }
+        Err(err) => {
+            let _ = sqlx::query("UPDATE peers SET status = 'offline' WHERE id = ?1")
+                .bind(peer_id)
+                .execute(&state.db_pool)
+                .await;
+            state.emit_event("peers-updated", peer_id);
+            Err(format!(
+                "{} ({}) перешёл в Offline (доступен локальный кэш): {}",
+                device_name, os, err
+            ))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn fetch_peer_remote_tree(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: i64,
+) -> Result<DeviceTreeResponse, String> {
+    let (ip, port, secret): (String, i64, String) = sqlx::query_as(
+        "SELECT last_ip, port, pairing_secret FROM peers WHERE id = ?1",
+    )
+    .bind(peer_id)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|_| "Устройство не найдено".to_string())?;
+
+    let effective_secret = if secret.trim().is_empty() {
+        state.get_pairing_secret().await
+    } else {
+        secret
+    };
+
+    ping_and_sync_peer(&state, peer_id, &ip, port as u16, &effective_secret).await
+}
+
+#[tauri::command]
+pub async fn notify_peers_tree_changed(
+    state: State<'_, Arc<NetworkState>>,
+) -> Result<(), String> {
+    state.broadcast_ws("tree_changed");
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_clipboard_to_peer(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: i64,
+    custom_text: Option<String>,
+) -> Result<usize, String> {
+    let text = match custom_text {
+        Some(t) if !t.is_empty() => t,
+        _ => tokio::task::spawn_blocking(|| {
+            let mut cb = arboard::Clipboard::new()
+                .map_err(|e| format!("Не удалось открыть буфер обмена: {}", e))?;
+            cb.get_text()
+                .map_err(|e| format!("В буфере обмена нет текста: {}", e))
+        })
+        .await
+        .map_err(|e| format!("Ошибка потока буфера обмена: {}", e))??,
+    };
+
+    if text.trim().is_empty() {
+        return Err("Буфер обмена пуст".to_string());
+    }
+
+    let (ip, port, secret): (String, i64, String) = sqlx::query_as(
+        "SELECT last_ip, port, pairing_secret FROM peers WHERE id = ?1",
+    )
+    .bind(peer_id)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|_| "Целевой ПК не найден".to_string())?;
+
+    let effective_secret = if secret.trim().is_empty() {
+        state.get_pairing_secret().await
+    } else {
+        secret
+    };
+
+    let sender = get_device_info()
+        .map(|d| d.hostname)
+        .unwrap_or_else(|_| "JarvisHub".to_string());
+
+    let url = format!("http://{}:{}/api/clipboard", ip, port);
+    let resp = http_client()
+        .post(&url)
+        .header("x-jarvis-secret", &effective_secret)
+        .json(&ClipboardRequest {
+            text: text.clone(),
+            sender_hostname: Some(sender),
+        })
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось отправить буфер обмена: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Удалённый ПК отклонил буфер ({})", resp.status()));
+    }
+
+    Ok(text.chars().count())
+}
+
+#[tauri::command]
+pub async fn copy_to_clipboard(text: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let mut cb = arboard::Clipboard::new()
+            .map_err(|e| format!("Не удалось открыть буфер обмена: {}", e))?;
+        cb.set_text(text)
+            .map_err(|e| format!("Не удалось записать в буфер обмена: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока буфера обмена: {}", e))?
+}
+
+#[tauri::command]
+pub async fn transfer_to_peer(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: i64,
+    local_path: String,
+    target_dir: String,
+    target_node_id: Option<i64>,
+) -> Result<TransferResultDto, String> {
+    let source = PathBuf::from(local_path.trim());
+    if !source.exists() {
+        return Err(format!("Локальный путь не найден: {}", local_path));
+    }
+
+    let (ip, port, secret): (String, i64, String) = sqlx::query_as(
+        "SELECT last_ip, port, pairing_secret FROM peers WHERE id = ?1",
+    )
+    .bind(peer_id)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|_| "Устройство назначения не найдено".to_string())?;
+
+    let effective_secret = if secret.trim().is_empty() {
+        state.get_pairing_secret().await
+    } else {
+        secret
+    };
+
+    let root_name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("transfer")
+        .to_string();
+
+    let is_folder = source.is_dir();
+    let mut files_to_send: Vec<(PathBuf, String, u64)> = Vec::new();
+
+    if is_folder {
+        for entry in WalkDir::new(&source).follow_links(false) {
+            let entry = entry.map_err(|e| format!("Ошибка обхода папки: {}", e))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let abs = entry.path().to_path_buf();
+            let rel = abs
+                .strip_prefix(&source)
+                .map_err(|e| format!("Ошибка пути: {}", e))?;
+            let rel_str = Path::new(&root_name)
+                .join(rel)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            files_to_send.push((abs, rel_str, size));
+        }
+        if files_to_send.is_empty() {
+            return Err("Выбранная папка не содержит файлов для переноса".to_string());
+        }
+    } else {
+        let size = std::fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
+        files_to_send.push((source.clone(), root_name.clone(), size));
+    }
+
+    let total_bytes: u64 = files_to_send.iter().map(|(_, _, sz)| *sz).sum();
+    let files_total = files_to_send.len();
+    let transfer_id = format!("tx-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0));
+    let started_at = Instant::now();
+    let mut bytes_transferred: u64 = 0;
+
+    let upload_url = format!("http://{}:{}/api/transfer/upload", ip, port);
+    let client = http_client();
+
+    for (idx, (abs_path, rel_path, file_size)) in files_to_send.iter().enumerate() {
+        let (sha256, _) = compute_sha256_file(abs_path)?;
+        let file = tokio::fs::File::open(abs_path)
+            .await
+            .map_err(|e| format!("Не удалось открыть '{}': {}", abs_path.display(), e))?;
+
+        let stream = ReaderStream::new(file);
+        let body = reqwest::Body::wrap_stream(stream);
+
+        let mut req = client
+            .post(&upload_url)
+            .header("x-jarvis-secret", &effective_secret)
+            .header("x-jarvis-relative-path", encode_header_value(rel_path))
+            .header("x-jarvis-target-dir", encode_header_value(&target_dir))
+            .header("x-jarvis-sha256", &sha256)
+            .header("x-jarvis-size", file_size.to_string());
+
+        let is_last = idx + 1 == files_total;
+        if is_last {
+            if let Some(node_id) = target_node_id {
+                req = req.header("x-jarvis-node-id", node_id.to_string());
+                if is_folder {
+                    req = req
+                        .header("x-jarvis-attach-rel", encode_header_value(&root_name))
+                        .header("x-jarvis-attach-type", "folder");
+                }
+            }
+        }
+
+        let resp = req
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка передачи '{}': {}", rel_path, e))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            state.emit_event(
+                "transfer-progress",
+                TransferProgressEvent {
+                    transfer_id: transfer_id.clone(),
+                    direction: "upload".to_string(),
+                    item_name: root_name.clone(),
+                    current_file: rel_path.clone(),
+                    files_done: idx,
+                    files_total,
+                    bytes_transferred,
+                    total_bytes,
+                    speed_mbps: 0.0,
+                    percent: compute_percent(bytes_transferred, total_bytes),
+                    status: "error".to_string(),
+                    message: Some(format!("HTTP {}: {}", status, err_text)),
+                },
+            );
+            return Err(format!("Удалённый ПК вернул ошибку {}: {}", status, err_text));
+        }
+
+        let _ack: UploadAckResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("Ошибка подтверждения приёма: {}", e))?;
+
+        bytes_transferred += *file_size;
+        let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+        let speed_mbps = (bytes_transferred as f64 / (1024.0 * 1024.0)) / elapsed;
+
+        state.emit_event(
+            "transfer-progress",
+            TransferProgressEvent {
+                transfer_id: transfer_id.clone(),
+                direction: "upload".to_string(),
+                item_name: root_name.clone(),
+                current_file: rel_path.clone(),
+                files_done: idx + 1,
+                files_total,
+                bytes_transferred,
+                total_bytes,
+                speed_mbps,
+                percent: if is_last {
+                    100.0
+                } else {
+                    compute_percent(bytes_transferred, total_bytes)
+                },
+                status: if is_last { "completed" } else { "in_progress" }.to_string(),
+                message: None,
+            },
+        );
+    }
+
+    let _ = ping_and_sync_peer(&state, peer_id, &ip, port as u16, &effective_secret).await;
+
+    Ok(TransferResultDto {
+        files_transferred: files_total,
+        total_bytes,
+        target_dir,
+    })
+}
+
+#[tauri::command]
+pub async fn pull_from_peer(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: i64,
+    remote_path: String,
+    item_type: String,
+    local_target_dir: String,
+    local_node_id: Option<i64>,
+) -> Result<TransferResultDto, String> {
+    let (ip, port, secret): (String, i64, String) = sqlx::query_as(
+        "SELECT last_ip, port, pairing_secret FROM peers WHERE id = ?1",
+    )
+    .bind(peer_id)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|_| "Удалённый ПК не найден".to_string())?;
+
+    let effective_secret = if secret.trim().is_empty() {
+        state.get_pairing_secret().await
+    } else {
+        secret
+    };
+
+    let dest_root = if local_target_dir.trim().is_empty() {
+        default_transfer_dir()
+    } else {
+        PathBuf::from(local_target_dir.trim())
+    };
+    tokio::fs::create_dir_all(&dest_root)
+        .await
+        .map_err(|e| format!("Не удалось создать папку назначения: {}", e))?;
+
+    let client = http_client();
+    let pull_url = format!("http://{}:{}/api/transfer/pull", ip, port);
+    let transfer_id = format!("tx-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0));
+    let started_at = Instant::now();
+
+    if item_type == "folder" {
+        let manifest_resp = client
+            .post(&pull_url)
+            .header("x-jarvis-secret", &effective_secret)
+            .json(&PullRequest {
+                remote_path: remote_path.clone(),
+                mode: Some("manifest".to_string()),
+            })
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка запроса списка файлов папки: {}", e))?;
+
+        if !manifest_resp.status().is_success() {
+            return Err(format!("Ошибка удалённого ПК: {}", manifest_resp.status()));
+        }
+
+        let manifest: FolderManifestResponse = manifest_resp
+            .json()
+            .await
+            .map_err(|e| format!("Ошибка разбора манифеста папки: {}", e))?;
+
+        if manifest.files.is_empty() {
+            return Err("Удалённая папка не содержит файлов".to_string());
+        }
+
+        let total_bytes = manifest.total_bytes;
+        let files_total = manifest.files.len();
+        let mut bytes_transferred = 0u64;
+
+        for (idx, entry) in manifest.files.iter().enumerate() {
+            let clean_rel = sanitize_relative_path(&entry.relative_path)?;
+            let inner_rel = clean_rel
+                .strip_prefix(&manifest.root_name)
+                .unwrap_or(&clean_rel);
+            let file_remote = format!(
+                "{}/{}",
+                remote_path.trim_end_matches(['/', '\\']),
+                inner_rel.to_string_lossy().replace('\\', "/")
+            );
+            let local_dest = dest_root.join(&clean_rel);
+
+            download_single_file(
+                &client,
+                &pull_url,
+                &effective_secret,
+                &file_remote,
+                &local_dest,
+                Some(&entry.sha256),
+            )
+            .await?;
+
+            bytes_transferred += entry.size_bytes;
+            let is_last = idx + 1 == files_total;
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+            let speed_mbps = (bytes_transferred as f64 / (1024.0 * 1024.0)) / elapsed;
+
+            state.emit_event(
+                "transfer-progress",
+                TransferProgressEvent {
+                    transfer_id: transfer_id.clone(),
+                    direction: "download".to_string(),
+                    item_name: manifest.root_name.clone(),
+                    current_file: entry.relative_path.clone(),
+                    files_done: idx + 1,
+                    files_total,
+                    bytes_transferred,
+                    total_bytes,
+                    speed_mbps,
+                    percent: if is_last {
+                        100.0
+                    } else {
+                        compute_percent(bytes_transferred, total_bytes)
+                    },
+                    status: if is_last { "completed" } else { "in_progress" }.to_string(),
+                    message: None,
+                },
+            );
+        }
+
+        let folder_dest = dest_root.join(&manifest.root_name);
+        if let Some(node_id) = local_node_id {
+            attach_local_item(&state, node_id, &manifest.root_name, &folder_dest, "folder").await;
+        }
+
+        return Ok(TransferResultDto {
+            files_transferred: files_total,
+            total_bytes,
+            target_dir: dest_root.to_string_lossy().to_string(),
+        });
+    }
+
+    let file_name = remote_path
+        .replace('\\', "/")
+        .split('/')
+        .last()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("downloaded_file")
+        .to_string();
+    let local_dest = dest_root.join(&file_name);
+
+    let (actual_name, size_bytes) = download_single_file(
+        &client,
+        &pull_url,
+        &effective_secret,
+        &remote_path,
+        &local_dest,
+        None,
+    )
+    .await?;
+
+    let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+    let speed_mbps = (size_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+
+    state.emit_event(
+        "transfer-progress",
+        TransferProgressEvent {
+            transfer_id,
+            direction: "download".to_string(),
+            item_name: actual_name.clone(),
+            current_file: actual_name.clone(),
+            files_done: 1,
+            files_total: 1,
+            bytes_transferred: size_bytes,
+            total_bytes: size_bytes,
+            speed_mbps,
+            percent: 100.0,
+            status: "completed".to_string(),
+            message: None,
+        },
+    );
+
+    if let Some(node_id) = local_node_id {
+        attach_local_item(&state, node_id, &actual_name, &local_dest, "file").await;
+    }
+
+    Ok(TransferResultDto {
+        files_transferred: 1,
+        total_bytes: size_bytes,
+        target_dir: dest_root.to_string_lossy().to_string(),
+    })
+}
+
+async fn download_single_file(
+    client: &Client,
+    pull_url: &str,
+    secret: &str,
+    remote_path: &str,
+    local_dest: &Path,
+    expected_sha: Option<&str>,
+) -> Result<(String, u64), String> {
+    let resp = client
+        .post(pull_url)
+        .header("x-jarvis-secret", secret)
+        .json(&PullRequest {
+            remote_path: remote_path.to_string(),
+            mode: Some("file".to_string()),
+        })
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка скачивания '{}': {}", remote_path, e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Удалённый ПК вернул {}: {}", status, text));
+    }
+
+    let header_sha = resp
+        .headers()
+        .get("x-jarvis-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .or_else(|| expected_sha.map(|s| s.to_string()));
+
+    let header_name = resp
+        .headers()
+        .get("x-jarvis-name")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| decode_header_value(s).ok())
+        .unwrap_or_else(|| {
+            local_dest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string()
+        });
+
+    if let Some(parent) = local_dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("Не удалось создать папку '{}': {}", parent.display(), e))?;
+    }
+
+    let part_path = local_dest.with_extension("jarvispart");
+    let mut file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|e| format!("Ошибка создания файла '{}': {}", part_path.display(), e))?;
+
+    let mut hasher = Sha256::new();
+    let mut total_bytes = 0u64;
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("Ошибка потока скачивания: {}", e))?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("Ошибка записи скачанного файла: {}", e))?;
+        hasher.update(&chunk);
+        total_bytes += chunk.len() as u64;
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| format!("Ошибка сброса файла: {}", e))?;
+    drop(file);
+
+    let actual_sha = hex::encode(hasher.finalize());
+    if let Some(ref exp) = header_sha {
+        if !verify_sha256(exp, &actual_sha) {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err("SHA-256 скачанного файла не совпал с источником".to_string());
+        }
+    }
+
+    tokio::fs::rename(&part_path, local_dest)
+        .await
+        .map_err(|e| format!("Ошибка сохранения файла: {}", e))?;
+
+    Ok((header_name, total_bytes))
+}
+
+async fn attach_local_item(
+    state: &NetworkState,
+    node_id: i64,
+    name: &str,
+    path: &Path,
+    item_type: &str,
+) {
+    let path_str = path.to_string_lossy().to_string();
+    let exists: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM items WHERE node_id = ?1 AND physical_path = ?2 LIMIT 1",
+    )
+    .bind(node_id)
+    .bind(&path_str)
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten();
+
+    if exists.is_some() {
+        return;
+    }
+
+    let hostname = get_device_info()
+        .map(|d| d.hostname)
+        .unwrap_or_else(|_| "Local-Device".to_string());
+
+    let _ = sqlx::query(
+        "INSERT INTO items (node_id, name, physical_path, item_type, device_name, tags, notes, is_pinned) VALUES (?1, ?2, ?3, ?4, ?5, '[\"transfer\"]', 'Скачано с удалённого ПК', 0)",
+    )
+    .bind(node_id)
+    .bind(name)
+    .bind(&path_str)
+    .bind(item_type)
+    .bind(&hostname)
+    .execute(&state.db_pool)
+    .await;
+
+    state.emit_event("local-items-updated", path_str);
+}
+
+fn compute_percent(done: u64, total: u64) -> f64 {
+    if total == 0 {
+        100.0
+    } else {
+        ((done as f64 / total as f64) * 100.0).min(100.0)
+    }
+}

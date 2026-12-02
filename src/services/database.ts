@@ -1,5 +1,11 @@
 import Database from "@tauri-apps/plugin-sql";
-import type { ItemRecord, ItemType, NodeRecord } from "../types";
+import type {
+  ItemRecord,
+  ItemType,
+  NodeRecord,
+  PeerRecord,
+  RemoteCachedItem,
+} from "../types";
 import { getDbUrl } from "./tauri";
 
 interface RawItemRow {
@@ -13,6 +19,20 @@ interface RawItemRow {
   notes: string;
   is_pinned: number;
   added_at: string;
+}
+
+interface RawRemoteCachedRow {
+  id: number;
+  peer_id: number;
+  remote_item_id: number;
+  node_path: string;
+  name: string;
+  physical_path: string;
+  item_type: ItemType;
+  size_bytes: number | null;
+  tags: string;
+  notes: string;
+  synced_at: string;
 }
 
 interface SeedRootSpec {
@@ -149,7 +169,11 @@ export async function deleteNode(id: number): Promise<void> {
   while (added) {
     added = false;
     for (const node of allNodes) {
-      if (node.parent_id !== null && toDelete.has(node.parent_id) && !toDelete.has(node.id)) {
+      if (
+        node.parent_id !== null &&
+        toDelete.has(node.parent_id) &&
+        !toDelete.has(node.id)
+      ) {
         toDelete.add(node.id);
         added = true;
       }
@@ -162,20 +186,22 @@ export async function deleteNode(id: number): Promise<void> {
   await db.execute("DELETE FROM nodes WHERE id = $1", [id]);
 }
 
-function parseRawItem(row: RawItemRow): ItemRecord {
-  let parsedTags: string[] = [];
+function parseTagsJson(tagsRaw: string): string[] {
   try {
-    const raw = JSON.parse(row.tags);
+    const raw = JSON.parse(tagsRaw);
     if (Array.isArray(raw)) {
-      parsedTags = raw.filter((t): t is string => typeof t === "string");
+      return raw.filter((t): t is string => typeof t === "string");
     }
   } catch {
-    parsedTags = [];
+    // ignore invalid json
   }
+  return [];
+}
 
+function parseRawItem(row: RawItemRow): ItemRecord {
   return {
     ...row,
-    tags: parsedTags,
+    tags: parseTagsJson(row.tags),
     is_pinned: Boolean(row.is_pinned),
   };
 }
@@ -245,4 +271,51 @@ export async function updateItemMeta(
 export async function deleteItem(id: number): Promise<void> {
   const db = await getDb();
   await db.execute("DELETE FROM items WHERE id = $1", [id]);
+}
+
+export async function fetchAllPeers(): Promise<PeerRecord[]> {
+  const db = await getDb();
+  return db.select<PeerRecord[]>(
+    "SELECT id, device_name, os, last_ip, port, pairing_secret, status, last_seen_at FROM peers ORDER BY id ASC"
+  );
+}
+
+export async function deletePeer(peerId: number): Promise<void> {
+  const db = await getDb();
+  await db.execute("PRAGMA foreign_keys = ON;");
+  await db.execute("DELETE FROM remote_items_cache WHERE peer_id = $1", [
+    peerId,
+  ]);
+  await db.execute("DELETE FROM peers WHERE id = $1", [peerId]);
+}
+
+export async function fetchRemoteCachedItems(
+  peerId: number
+): Promise<RemoteCachedItem[]> {
+  const db = await getDb();
+  const rows = await db.select<RawRemoteCachedRow[]>(
+    "SELECT id, peer_id, remote_item_id, node_path, name, physical_path, item_type, size_bytes, tags, notes, synced_at FROM remote_items_cache WHERE peer_id = $1 ORDER BY node_path ASC, name ASC",
+    [peerId]
+  );
+  return rows.map((row) => ({
+    ...row,
+    tags: parseTagsJson(row.tags),
+  }));
+}
+
+export async function saveSetting(key: string, value: string): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [key, value]
+  );
+}
+
+export async function getSetting(key: string): Promise<string | null> {
+  const db = await getDb();
+  const rows = await db.select<Array<{ value: string }>>(
+    "SELECT value FROM app_settings WHERE key = $1 LIMIT 1",
+    [key]
+  );
+  return rows[0]?.value ?? null;
 }

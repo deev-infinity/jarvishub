@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Pencil,
   Pin,
+  Send,
   Sparkles,
   Terminal,
   Unlink,
@@ -20,6 +21,7 @@ interface ItemCardProps {
   viewMode: ViewMode;
   sectionLabel?: string;
   onEdit: (item: ItemRecord) => void;
+  onTransfer?: (item: ItemRecord) => void;
 }
 
 function formatBytes(bytes: number | null | undefined): string | null {
@@ -41,8 +43,14 @@ export function ItemCard({
   viewMode,
   sectionLabel,
   onEdit,
+  onTransfer,
 }: ItemCardProps) {
-  const { pushToast, setSelectedTag, unlinkItemById } = useJarvisStore();
+  const { peers, activePeerId, pushToast, setSelectedTag, unlinkItemById } =
+    useJarvisStore();
+
+  const activePeer =
+    peers.find((p) => p.id === activePeerId) ?? peers[0] ?? null;
+  const peerOnline = activePeer?.status === "online";
 
   const isMissing = inspection?.status === "missing";
   const formattedSize = formatBytes(inspection?.sizeBytes);
@@ -83,88 +91,109 @@ export function ItemCard({
   };
 
   const actionButtons = (
-    <div className="flex items-center justify-between gap-2 flex-wrap">
-      <div className="flex items-center gap-1 flex-wrap">
-        <button
-          type="button"
-          onClick={() =>
-            void runAction(
-              () => openInSystem(item.physical_path),
-              "Ошибка открытия в системе"
-            )
-          }
-          title="Открыть в системе"
-          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#171B24] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 transition-colors"
-        >
-          <ExternalLink className="w-3 h-3" />
-          <span className={viewMode === "list" ? "hidden xl:inline" : ""}>
-            Открыть
-          </span>
-        </button>
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-1 flex-wrap">
+          <button
+            type="button"
+            onClick={() =>
+              void runAction(
+                () => openInSystem(item.physical_path),
+                "Ошибка открытия в системе"
+              )
+            }
+            title="Открыть в системе"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#171B24] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 transition-colors"
+          >
+            <ExternalLink className="w-3 h-3" />
+            <span className={viewMode === "list" ? "hidden xl:inline" : ""}>
+              Открыть
+            </span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => handleEditor("code")}
-          title="Открыть в VS Code"
-          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#171B24] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 transition-colors"
-        >
-          <Code2 className="w-3 h-3 text-sky-400" />
-          <span>VS Code</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => handleEditor("code")}
+            title="Открыть в VS Code"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#171B24] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 transition-colors"
+          >
+            <Code2 className="w-3 h-3 text-sky-400" />
+            <span>VS Code</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => handleEditor("cursor")}
-          title="Открыть в Cursor"
-          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#171B24] hover:bg-cyan-500/15 border border-[#1F2430] hover:border-cyan-500/40 text-slate-300 hover:text-cyan-300 transition-colors"
-        >
-          <Sparkles className="w-3 h-3 text-cyan-400" />
-          <span>Cursor</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => handleEditor("cursor")}
+            title="Открыть в Cursor"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#171B24] hover:bg-cyan-500/15 border border-[#1F2430] hover:border-cyan-500/40 text-slate-300 hover:text-cyan-300 transition-colors"
+          >
+            <Sparkles className="w-3 h-3 text-cyan-400" />
+            <span>Cursor</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() =>
+              void runAction(
+                () => openInTerminal(item.physical_path),
+                "Не удалось открыть терминал"
+              )
+            }
+            title="Открыть терминал здесь"
+            className="p-1.5 rounded-md bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-slate-400 hover:text-slate-100 transition-colors"
+          >
+            <Terminal className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleCopyPath}
+            title="Копировать путь"
+            className="p-1.5 rounded-md bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-slate-400 hover:text-slate-100 transition-colors"
+          >
+            <Copy className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onEdit(item)}
+            title="Редактировать теги и заметку"
+            className="p-1.5 rounded-md bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-slate-400 hover:text-sky-300 transition-colors"
+          >
+            <Pencil className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void unlinkItemById(item.id)}
+            title="Открепить из раздела (файл на диске сохранится)"
+            className="p-1.5 rounded-md bg-[#171B24] hover:bg-rose-500/15 border border-[#1F2430] hover:border-rose-500/30 text-slate-400 hover:text-rose-400 transition-colors"
+          >
+            <Unlink className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
-      <div className="flex items-center gap-1">
+      {activePeer && onTransfer && (
         <button
           type="button"
-          onClick={() =>
-            void runAction(
-              () => openInTerminal(item.physical_path),
-              "Не удалось открыть терминал"
-            )
+          disabled={!peerOnline || isMissing}
+          onClick={() => onTransfer(item)}
+          title={
+            !peerOnline
+              ? `${activePeer.device_name} сейчас Offline`
+              : isMissing
+              ? "Файл отсутствует на диске"
+              : `Перенести по локальной сети на ${activePeer.device_name}`
           }
-          title="Открыть терминал здесь"
-          className="p-1.5 rounded-md bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-slate-400 hover:text-slate-100 transition-colors"
+          className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium bg-[#0B0D10] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
         >
-          <Terminal className="w-3.5 h-3.5" />
+          <Send className="w-3 h-3 text-sky-400" />
+          <span>Перенести на {activePeer.device_name}</span>
         </button>
-
-        <button
-          type="button"
-          onClick={handleCopyPath}
-          title="Копировать путь"
-          className="p-1.5 rounded-md bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-slate-400 hover:text-slate-100 transition-colors"
-        >
-          <Copy className="w-3.5 h-3.5" />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onEdit(item)}
-          title="Редактировать теги и заметку"
-          className="p-1.5 rounded-md bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-slate-400 hover:text-sky-300 transition-colors"
-        >
-          <Pencil className="w-3.5 h-3.5" />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => void unlinkItemById(item.id)}
-          title="Открепить из раздела (файл на диске сохранится)"
-          className="p-1.5 rounded-md bg-[#171B24] hover:bg-rose-500/15 border border-[#1F2430] hover:border-rose-500/30 text-slate-400 hover:text-rose-400 transition-colors"
-        >
-          <Unlink className="w-3.5 h-3.5" />
-        </button>
-      </div>
+      )}
     </div>
   );
 

@@ -1,6 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { DeviceInfo, EditorType, PathInspection } from "../types";
+import type {
+  DeviceInfo,
+  DiscoveredPeer,
+  EditorType,
+  NetworkSettings,
+  PathInspection,
+  PeerRecord,
+  RemoteTreeResponse,
+  TransferResult,
+} from "../types";
 
 export async function getDeviceInfo(): Promise<DeviceInfo> {
   return invoke<DeviceInfo>("get_device_info");
@@ -8,6 +17,10 @@ export async function getDeviceInfo(): Promise<DeviceInfo> {
 
 export async function getDbUrl(): Promise<string> {
   return invoke<string>("get_db_url");
+}
+
+export async function getDefaultTransferDir(): Promise<string> {
+  return invoke<string>("get_default_transfer_dir");
 }
 
 export async function inspectPath(path: string): Promise<PathInspection> {
@@ -47,4 +60,99 @@ export async function pickFolders(): Promise<string[]> {
   });
   if (!result) return [];
   return Array.isArray(result) ? result : [result];
+}
+
+export async function pickSingleFolder(title = "Выберите папку"): Promise<string | null> {
+  const result = await open({
+    multiple: false,
+    directory: true,
+    title,
+  });
+  if (!result || Array.isArray(result)) return null;
+  return result;
+}
+
+export async function getNetworkSettings(): Promise<NetworkSettings> {
+  return invoke<NetworkSettings>("get_network_settings");
+}
+
+export async function updateNetworkSettings(
+  pairingSecret: string,
+  defaultTransferDirVal: string
+): Promise<NetworkSettings> {
+  return invoke<NetworkSettings>("update_network_settings", {
+    pairingSecret,
+    defaultTransferDirVal,
+  });
+}
+
+export async function listDiscoveredPeers(): Promise<DiscoveredPeer[]> {
+  return invoke<DiscoveredPeer[]>("list_discovered_peers");
+}
+
+export async function connectPeerManual(
+  ip: string,
+  port: number | null,
+  pairingSecret: string
+): Promise<PeerRecord> {
+  return invoke<PeerRecord>("connect_peer_manual", {
+    ip,
+    port,
+    pairingSecret,
+  });
+}
+
+export async function syncPeer(peerId: number): Promise<PeerRecord> {
+  return invoke<PeerRecord>("sync_peer", { peerId });
+}
+
+export async function fetchPeerRemoteTree(
+  peerId: number
+): Promise<RemoteTreeResponse> {
+  return invoke<RemoteTreeResponse>("fetch_peer_remote_tree", { peerId });
+}
+
+export async function notifyPeersTreeChanged(): Promise<void> {
+  return invoke<void>("notify_peers_tree_changed");
+}
+
+export async function sendClipboardToPeer(
+  peerId: number,
+  customText?: string
+): Promise<number> {
+  return invoke<number>("send_clipboard_to_peer", { peerId, customText });
+}
+
+export async function copyToClipboard(text: string): Promise<void> {
+  return invoke<void>("copy_to_clipboard", { text });
+}
+
+export async function transferToPeer(
+  peerId: number,
+  localPath: string,
+  targetDir: string,
+  targetNodeId: number | null
+): Promise<TransferResult> {
+  return invoke<TransferResult>("transfer_to_peer", {
+    peerId,
+    localPath,
+    targetDir,
+    targetNodeId,
+  });
+}
+
+export async function pullFromPeer(
+  peerId: number,
+  remotePath: string,
+  itemType: "file" | "folder",
+  localTargetDir: string,
+  localNodeId: number | null
+): Promise<TransferResult> {
+  return invoke<TransferResult>("pull_from_peer", {
+    peerId,
+    remotePath,
+    itemType,
+    localTargetDir,
+    localNodeId,
+  });
 }

@@ -42,12 +42,121 @@ export interface ItemRecord {
   added_at: string;
 }
 
+export interface PeerRecord {
+  id: number;
+  device_name: string;
+  os: string;
+  last_ip: string;
+  port: number;
+  pairing_secret: string;
+  status: "online" | "offline";
+  last_seen_at: string;
+}
+
+export interface RemoteCachedItem {
+  id: number;
+  peer_id: number;
+  remote_item_id: number;
+  node_path: string;
+  name: string;
+  physical_path: string;
+  item_type: ItemType;
+  size_bytes: number | null;
+  tags: string[];
+  notes: string;
+  synced_at: string;
+}
+
+export interface DiscoveredPeer {
+  hostname: string;
+  os: string;
+  ip: string;
+  port: number;
+  lastSeenAt: string;
+}
+
+export interface NetworkSettings {
+  pairingSecret: string;
+  defaultTransferDir: string;
+  serverPort: number;
+}
+
+export interface RemoteTreeNode {
+  id: number;
+  parentId: number | null;
+  title: string;
+  icon: string;
+  sortOrder: number;
+  createdAt: string;
+}
+
+export interface RemoteTreeResponse {
+  device: {
+    hostname: string;
+    os: string;
+    ip: string;
+    port: number;
+    version: string;
+    requiresPairing: boolean;
+  };
+  nodes: RemoteTreeNode[];
+  items: Array<{
+    id: number;
+    nodeId: number;
+    nodePath: string;
+    name: string;
+    physicalPath: string;
+    itemType: ItemType;
+    deviceName: string;
+    sizeBytes: number | null;
+    tags: string[];
+    notes: string;
+    isPinned: boolean;
+    addedAt: string;
+  }>;
+  syncedAt: string;
+}
+
+export interface TransferProgressEvent {
+  transferId: string;
+  direction: "upload" | "download";
+  itemName: string;
+  currentFile: string;
+  filesDone: number;
+  filesTotal: number;
+  bytesTransferred: number;
+  totalBytes: number;
+  speedMbps: number;
+  percent: number;
+  status: "in_progress" | "completed" | "error";
+  message?: string | null;
+}
+
+export interface TransferResult {
+  filesTransferred: number;
+  totalBytes: number;
+  targetDir: string;
+}
+
+export interface ClipboardReceivedEvent {
+  text: string;
+  senderHostname: string;
+  receivedAt: string;
+}
+
 export type ViewMode = "grid" | "list";
+export type SourceViewMode = "local" | "remote" | "split";
 export type EditorType = "code" | "cursor";
+
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
 
 export interface ToastMessage {
   id: string;
   type: "success" | "error" | "info" | "warning";
   title: string;
   description?: string;
+  action?: ToastAction;
 }

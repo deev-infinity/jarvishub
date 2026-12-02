@@ -2,13 +2,19 @@ import { useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  ClipboardPaste,
   FolderPlus,
   Laptop,
   Pencil,
   Plus,
+  Radio,
+  RefreshCw,
   Search,
+  Settings2,
   Sparkles,
   Trash2,
+  Wifi,
+  WifiOff,
   X,
 } from "lucide-react";
 import { useJarvisStore } from "../store/useJarvisStore";
@@ -40,20 +46,30 @@ function collectSubtreeIds(node: NodeTree): number[] {
   return [node.id, ...node.children.flatMap(collectSubtreeIds)];
 }
 
-export function Sidebar() {
+export function Sidebar({
+  onOpenNetworkModal,
+}: {
+  onOpenNetworkModal: () => void;
+}) {
   const {
     deviceInfo,
     nodes,
     items,
+    peers,
+    activePeerId,
+    remoteItems,
     selectedNodeId,
     expandedNodeIds,
     searchQuery,
     selectNode,
+    selectPeer,
     toggleExpandNode,
     setSearchQuery,
     addNode,
     renameNodeById,
     removeNodeById,
+    syncActivePeer,
+    sendClipboard,
   } = useJarvisStore();
 
   const [nodeModal, setNodeModal] = useState<{
@@ -61,8 +77,11 @@ export function Sidebar() {
     node?: NodeRecord;
   } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<NodeTree | null>(null);
+  const [syncingPeer, setSyncingPeer] = useState(false);
 
   const tree = useMemo(() => buildTree(nodes), [nodes]);
+  const activePeer = peers.find((p) => p.id === activePeerId) ?? peers[0] ?? null;
+  const peerOnline = activePeer?.status === "online";
 
   const itemCountByNode = useMemo(() => {
     const counts = new Map<number, number>();
@@ -71,6 +90,16 @@ export function Sidebar() {
     }
     return counts;
   }, [items]);
+
+  const handleSyncPeer = async () => {
+    if (!activePeer || syncingPeer) return;
+    setSyncingPeer(true);
+    try {
+      await syncActivePeer(activePeer.id);
+    } finally {
+      setSyncingPeer(false);
+    }
+  };
 
   const renderNode = (node: NodeTree, depth = 0) => {
     const isExpanded = expandedNodeIds.includes(node.id);
@@ -118,7 +147,9 @@ export function Sidebar() {
 
           <span
             className={`shrink-0 ${
-              isSelected ? "text-sky-400" : "text-slate-400 group-hover:text-slate-200"
+              isSelected
+                ? "text-sky-400"
+                : "text-slate-400 group-hover:text-slate-200"
             }`}
           >
             <NodeIcon icon={node.icon} className="w-4 h-4" />
@@ -231,8 +262,117 @@ export function Sidebar() {
           </div>
         </div>
 
+        {/* Network Devices (P2P Mesh) */}
+        <div className="mt-3 rounded-lg bg-[#12151C] border border-[#1F2430] p-2.5 space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+              <Radio className="w-3 h-3 text-sky-400" />
+              Сеть устройств
+            </span>
+            <div className="flex items-center gap-1">
+              {activePeer && (
+                <button
+                  type="button"
+                  onClick={handleSyncPeer}
+                  title="Синхронизировать кэш"
+                  className="p-1 rounded hover:bg-[#171B24] text-slate-400 hover:text-sky-400 transition-colors"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${syncingPeer ? "animate-spin text-sky-400" : ""}`}
+                  />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenNetworkModal}
+                title="Настроить IP и Pairing-ключ"
+                className="p-1 rounded hover:bg-[#171B24] text-slate-400 hover:text-sky-300 transition-colors"
+              >
+                <Settings2 className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+
+          {activePeer ? (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                {peers.length > 1 ? (
+                  <select
+                    value={activePeer.id}
+                    onChange={(e) =>
+                      void selectPeer(Number.parseInt(e.target.value, 10))
+                    }
+                    className="flex-1 min-w-0 bg-[#0B0D10] border border-[#1F2430] rounded px-1.5 py-1 text-[11px] text-slate-200 focus:outline-none"
+                  >
+                    {peers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.device_name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span
+                      className={`h-2 w-2 rounded-full shrink-0 ${
+                        peerOnline ? "bg-emerald-400" : "bg-slate-500"
+                      }`}
+                    />
+                    <span className="text-[11px] font-medium text-slate-200 truncate">
+                      {activePeer.device_name}
+                    </span>
+                  </div>
+                )}
+
+                <span
+                  className={`inline-flex items-center gap-1 text-[10px] font-medium shrink-0 ${
+                    peerOnline ? "text-emerald-400" : "text-slate-500"
+                  }`}
+                >
+                  {peerOnline ? (
+                    <>
+                      <Wifi className="w-2.5 h-2.5" />
+                      Online
+                    </>
+                  ) : (
+                    <>
+                      <WifiOff className="w-2.5 h-2.5" />
+                      Offline (кэш: {remoteItems.length})
+                    </>
+                  )}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                disabled={!peerOnline}
+                onClick={() => void sendClipboard(activePeer.id)}
+                title={
+                  peerOnline
+                    ? `Отправить текст из буфера обмена на ${activePeer.device_name}`
+                    : "Устройство Offline"
+                }
+                className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium bg-[#0B0D10] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              >
+                <ClipboardPaste className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <span className="truncate">
+                  Буфер на {activePeer.device_name}
+                </span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenNetworkModal}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium bg-[#0B0D10] hover:bg-sky-500/15 border border-dashed border-[#2E3648] hover:border-sky-500/40 text-slate-400 hover:text-sky-300 transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Подключить второй ПК
+            </button>
+          )}
+        </div>
+
         {/* Global Search */}
-        <div className="relative mt-3.5">
+        <div className="relative mt-3">
           <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
@@ -293,7 +433,7 @@ export function Sidebar() {
 
       {/* Footer Info */}
       <div className="px-4 py-2.5 border-t border-[#1F2430] flex items-center justify-between text-[11px] text-slate-500">
-        <span>Всего привязано: {items.length}</span>
+        <span>Локально: {items.length}</span>
         {deviceInfo?.localIp && (
           <span className="font-mono text-[10px] text-slate-600">
             {deviceInfo.localIp}

@@ -1,10 +1,14 @@
 use std::fs;
 use std::path::PathBuf;
+use std::str::FromStr;
 
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::SqlitePool;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_sql::{Migration, MigrationKind};
 
 const DB_FILENAME: &str = "jarvishub.db";
+pub const DEFAULT_PAIRING_SECRET: &str = "jarvis-mesh-2026";
 
 /// Ensures the OS-native `app_data_dir` exists and returns the path to `jarvishub.db`.
 pub fn resolve_db_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -13,8 +17,13 @@ pub fn resolve_db_path(app: &AppHandle) -> Result<PathBuf, String> {
         .app_data_dir()
         .map_err(|e| format!("Не удалось определить app_data_dir: {}", e))?;
 
-    fs::create_dir_all(&data_dir)
-        .map_err(|e| format!("Не удалось создать директорию данных '{}': {}", data_dir.display(), e))?;
+    fs::create_dir_all(&data_dir).map_err(|e| {
+        format!(
+            "Не удалось создать директорию данных '{}': {}",
+            data_dir.display(),
+            e
+        )
+    })?;
 
     Ok(data_dir.join(DB_FILENAME))
 }
@@ -25,17 +34,47 @@ pub fn build_sqlite_url(app: &AppHandle) -> Result<String, String> {
     Ok(format!("sqlite:{}", db_path.to_string_lossy()))
 }
 
+/// Returns the default local transfer directory (`~/Desktop/JarvisTransfer` or Windows Desktop).
+pub fn default_transfer_dir() -> PathBuf {
+    let base = dirs::desktop_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("JarvisTransfer")
+}
+
+/// Opens a shared Tokio/SQLx SQLite pool with WAL mode and busy timeout for the Rust network layer.
+pub async fn open_sqlite_pool(db_path: &PathBuf) -> Result<SqlitePool, String> {
+    let opts = SqliteConnectOptions::from_str(&format!("sqlite:{}", db_path.to_string_lossy()))
+        .map_err(|e| format!("Некорректный путь к БД: {}", e))?
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(5));
+
+    SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect_with(opts)
+        .await
+        .map_err(|e| format!("Не удалось открыть SQLite pool: {}", e))
+}
+
 #[tauri::command]
 pub fn get_db_url(app: AppHandle) -> Result<String, String> {
     build_sqlite_url(&app)
 }
 
+#[tauri::command]
+pub fn get_default_transfer_dir() -> String {
+    default_transfer_dir().to_string_lossy().to_string()
+}
+
 /// Returns SQLite schema migrations for `jarvishub.db`.
 pub fn migrations() -> Vec<Migration> {
-    vec![Migration {
-        version: 1,
-        description: "create_nodes_and_items_tables",
-        sql: r#"
+    vec![
+        Migration {
+            version: 1,
+            description: "create_nodes_and_items_tables",
+            sql: r#"
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS nodes (
@@ -65,6 +104,48 @@ pub fn migrations() -> Vec<Migration> {
             CREATE INDEX IF NOT EXISTS idx_items_node_id ON items(node_id);
             CREATE INDEX IF NOT EXISTS idx_items_physical_path ON items(physical_path);
         "#,
-        kind: MigrationKind::Up,
-    }]
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 2,
+            description: "create_peers_and_remote_cache_tables",
+            sql: r#"
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS peers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_name TEXT NOT NULL,
+                os TEXT NOT NULL DEFAULT 'windows',
+                last_ip TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 47821,
+                pairing_secret TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'offline' CHECK (status IN ('online', 'offline')),
+                last_seen_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                UNIQUE(last_ip, port)
+            );
+
+            CREATE TABLE IF NOT EXISTS remote_items_cache (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                peer_id INTEGER NOT NULL REFERENCES peers(id) ON DELETE CASCADE,
+                remote_item_id INTEGER NOT NULL,
+                node_path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                physical_path TEXT NOT NULL,
+                item_type TEXT NOT NULL CHECK (item_type IN ('file', 'folder')),
+                size_bytes INTEGER NULL,
+                tags TEXT NOT NULL DEFAULT '[]',
+                notes TEXT NOT NULL DEFAULT '',
+                synced_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_remote_cache_peer_id ON remote_items_cache(peer_id);
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+        "#,
+            kind: MigrationKind::Up,
+        },
+    ]
 }

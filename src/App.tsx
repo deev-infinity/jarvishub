@@ -1,35 +1,150 @@
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { FileUp, FolderOpen, Loader2 } from "lucide-react";
+import {
+  FileUp,
+  FolderOpen,
+  Laptop,
+  Loader2,
+  MonitorSmartphone,
+  Plus,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { ItemCard } from "./components/ItemCard";
 import { EditItemModal } from "./components/Modals";
+import { PeerNetworkModal, TransferModal } from "./components/NetworkModals";
+import { RemoteItemCard } from "./components/RemoteItemCard";
 import { Sidebar } from "./components/Sidebar";
 import { ToastContainer } from "./components/ToastContainer";
 import { Toolbar } from "./components/Toolbar";
+import { copyToClipboard } from "./services/tauri";
 import { useJarvisStore } from "./store/useJarvisStore";
-import type { ItemRecord } from "./types";
+import type {
+  ClipboardReceivedEvent,
+  DiscoveredPeer,
+  ItemRecord,
+  RemoteCachedItem,
+  TransferProgressEvent,
+} from "./types";
 
 export function App() {
   const {
+    deviceInfo,
     nodes,
     items,
     inspections,
+    peers,
+    activePeerId,
+    remoteItems,
     selectedNodeId,
     searchQuery,
     selectedTag,
     viewMode,
+    sourceViewMode,
     isLoading,
     initialize,
     attachPaths,
     updateItemDetails,
+    refreshLocalItems,
+    refreshPeersAndCache,
+    upsertDiscoveredPeer,
+    setActiveTransfer,
+    pushToast,
   } = useJarvisStore();
 
   const [editingItem, setEditingItem] = useState<ItemRecord | null>(null);
+  const [networkModalOpen, setNetworkModalOpen] = useState(false);
+  const [transferModal, setTransferModal] = useState<{
+    mode: "upload" | "download";
+    localItem?: ItemRecord;
+    remoteItem?: RemoteCachedItem;
+  } | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
+
+  const activePeer =
+    peers.find((p) => p.id === activePeerId) ?? peers[0] ?? null;
 
   useEffect(() => {
     void initialize();
   }, [initialize]);
+
+  // Tauri event listeners for P2P mesh (clipboard, progress, peer status, remote cache)
+  useEffect(() => {
+    const unlisteners: Array<() => void> = [];
+
+    const setupEvents = async () => {
+      try {
+        unlisteners.push(
+          await listen<ClipboardReceivedEvent>("clipboard-received", (ev) => {
+            const { text, senderHostname } = ev.payload;
+            const preview =
+              text.length > 90 ? `${text.slice(0, 90)}...` : text;
+            pushToast({
+              type: "info",
+              title: `Буфер обмена от ${senderHostname}`,
+              description: preview,
+              action: {
+                label: "Скопировать",
+                onClick: () => {
+                  void copyToClipboard(text).then(() =>
+                    pushToast({
+                      type: "success",
+                      title: "Текст скопирован в буфер",
+                    })
+                  );
+                },
+              },
+            });
+          })
+        );
+
+        unlisteners.push(
+          await listen<TransferProgressEvent>("transfer-progress", (ev) => {
+            setActiveTransfer(ev.payload);
+          })
+        );
+
+        unlisteners.push(
+          await listen("peers-updated", () => {
+            void refreshPeersAndCache();
+          })
+        );
+
+        unlisteners.push(
+          await listen("remote-cache-updated", () => {
+            void refreshPeersAndCache();
+          })
+        );
+
+        unlisteners.push(
+          await listen("local-items-updated", () => {
+            void refreshLocalItems();
+          })
+        );
+
+        unlisteners.push(
+          await listen<DiscoveredPeer>("peer-discovered", (ev) => {
+            upsertDiscoveredPeer(ev.payload);
+          })
+        );
+      } catch {
+        // Ignore outside Tauri runtime
+      }
+    };
+
+    void setupEvents();
+
+    return () => {
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+    };
+  }, [
+    pushToast,
+    refreshLocalItems,
+    refreshPeersAndCache,
+    setActiveTransfer,
+    upsertDiscoveredPeer,
+  ]);
 
   // Native Tauri v2 Drag-and-Drop listener (Finder / Windows Explorer -> JarvisHub)
   useEffect(() => {
@@ -76,7 +191,7 @@ export function App() {
     return map;
   }, [nodes]);
 
-  const baseItems = useMemo(() => {
+  const baseLocalItems = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     if (query) {
       const cleanTagQuery = query.startsWith("#") ? query.slice(1) : query;
@@ -93,7 +208,6 @@ export function App() {
 
     if (selectedNodeId === null) return [];
 
-    // Include items from selected node and any direct subsections when a root node is selected
     const childIds = nodes
       .filter((n) => n.parent_id === selectedNodeId)
       .map((n) => n.id);
@@ -102,33 +216,242 @@ export function App() {
     return items.filter((item) => scopeIds.has(item.node_id));
   }, [items, nodes, searchQuery, selectedNodeId]);
 
+  const baseRemoteItems = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    if (query) {
+      const cleanTagQuery = query.startsWith("#") ? query.slice(1) : query;
+      return remoteItems.filter((item) => {
+        const matchName = item.name.toLowerCase().includes(query);
+        const matchPath = item.physical_path.toLowerCase().includes(query);
+        const matchNotes = item.notes.toLowerCase().includes(query);
+        const matchSection = item.node_path.toLowerCase().includes(query);
+        const matchTag = item.tags.some((t) =>
+          t.toLowerCase().includes(cleanTagQuery)
+        );
+        return (
+          matchName || matchPath || matchNotes || matchSection || matchTag
+        );
+      });
+    }
+
+    if (sourceViewMode === "split" && selectedNodeId !== null) {
+      const selectedTitle = nodeTitleMap.get(selectedNodeId)?.toLowerCase();
+      if (selectedTitle) {
+        const matching = remoteItems.filter((item) =>
+          item.node_path.toLowerCase().includes(selectedTitle)
+        );
+        if (matching.length > 0) return matching;
+      }
+    }
+
+    return remoteItems;
+  }, [remoteItems, searchQuery, sourceViewMode, selectedNodeId, nodeTitleMap]);
+
   const availableTags = useMemo(() => {
     const set = new Set<string>();
-    for (const item of baseItems) {
-      for (const tag of item.tags) {
-        set.add(tag);
+    if (sourceViewMode !== "remote") {
+      for (const item of baseLocalItems) {
+        for (const tag of item.tags) set.add(tag);
+      }
+    }
+    if (sourceViewMode !== "local") {
+      for (const item of baseRemoteItems) {
+        for (const tag of item.tags) set.add(tag);
       }
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [baseItems]);
+  }, [baseLocalItems, baseRemoteItems, sourceViewMode]);
 
-  const filteredItems = useMemo(() => {
-    if (!selectedTag) return baseItems;
-    return baseItems.filter((item) => item.tags.includes(selectedTag));
-  }, [baseItems, selectedTag]);
+  const filteredLocalItems = useMemo(() => {
+    if (!selectedTag) return baseLocalItems;
+    return baseLocalItems.filter((item) => item.tags.includes(selectedTag));
+  }, [baseLocalItems, selectedTag]);
+
+  const filteredRemoteItems = useMemo(() => {
+    if (!selectedTag) return baseRemoteItems;
+    return baseRemoteItems.filter((item) => item.tags.includes(selectedTag));
+  }, [baseRemoteItems, selectedTag]);
 
   const activeNodeTitle =
     selectedNodeId !== null ? nodeTitleMap.get(selectedNodeId) : undefined;
 
+  const visibleCount =
+    sourceViewMode === "local"
+      ? filteredLocalItems.length
+      : sourceViewMode === "remote"
+      ? filteredRemoteItems.length
+      : filteredLocalItems.length + filteredRemoteItems.length;
+
+  const renderLocalSection = (compactGrid = false) => {
+    if (filteredLocalItems.length === 0) {
+      return (
+        <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-6">
+          <div className="w-14 h-14 rounded-2xl bg-[#12151C] border border-[#1F2430] flex items-center justify-center text-sky-400/80 mb-3">
+            <FolderOpen className="w-6 h-6" />
+          </div>
+          <h2 className="text-sm font-semibold text-slate-200">
+            {searchQuery.trim()
+              ? "Ничего не найдено"
+              : selectedTag
+              ? `Нет элементов с тегом #${selectedTag}`
+              : "Раздел пока пуст"}
+          </h2>
+          <p className="mt-1 text-xs text-slate-500 max-w-sm leading-relaxed">
+            {searchQuery.trim()
+              ? "Попробуйте изменить запрос поиска или сбросить фильтры."
+              : "Перетащите файлы и папки в это окно или нажмите «Добавить файл» / «Добавить папку»."}
+          </p>
+        </div>
+      );
+    }
+
+    if (viewMode === "list") {
+      return (
+        <div className="space-y-2.5">
+          {filteredLocalItems.map((item) => (
+            <ItemCard
+              key={item.id}
+              item={item}
+              inspection={inspections[item.physical_path]}
+              viewMode="list"
+              sectionLabel={
+                searchQuery.trim() || item.node_id !== selectedNodeId
+                  ? nodeTitleMap.get(item.node_id)
+                  : undefined
+              }
+              onEdit={setEditingItem}
+              onTransfer={
+                activePeer
+                  ? (it) => setTransferModal({ mode: "upload", localItem: it })
+                  : undefined
+              }
+            />
+          ))}
+        </div>
+      );
+    }
+
+    return (
+      <div
+        className={`grid gap-4 ${
+          compactGrid
+            ? "grid-cols-1"
+            : "grid-cols-1 md:grid-cols-2 xl:grid-cols-3"
+        }`}
+      >
+        {filteredLocalItems.map((item) => (
+          <ItemCard
+            key={item.id}
+            item={item}
+            inspection={inspections[item.physical_path]}
+            viewMode="grid"
+            sectionLabel={
+              searchQuery.trim() || item.node_id !== selectedNodeId
+                ? nodeTitleMap.get(item.node_id)
+                : undefined
+            }
+            onEdit={setEditingItem}
+            onTransfer={
+              activePeer
+                ? (it) => setTransferModal({ mode: "upload", localItem: it })
+                : undefined
+            }
+          />
+        ))}
+      </div>
+    );
+  };
+
+  const renderRemoteSection = (compactGrid = false) => {
+    if (!activePeer) {
+      return (
+        <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-6">
+          <div className="w-14 h-14 rounded-2xl bg-[#12151C] border border-[#1F2430] flex items-center justify-center text-sky-400/80 mb-3">
+            <MonitorSmartphone className="w-6 h-6" />
+          </div>
+          <h2 className="text-sm font-semibold text-slate-200">
+            Второй ПК не подключён
+          </h2>
+          <p className="mt-1 text-xs text-slate-500 max-w-sm leading-relaxed">
+            Подключите второй компьютер по локальному IP или через автообнаружение, чтобы просматривать его файлы даже в Offline-кэше.
+          </p>
+          <button
+            type="button"
+            onClick={() => setNetworkModalOpen(true)}
+            className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 transition-colors"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Настроить сеть устройств
+          </button>
+        </div>
+      );
+    }
+
+    if (filteredRemoteItems.length === 0) {
+      return (
+        <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-6">
+          <div className="w-14 h-14 rounded-2xl bg-[#12151C] border border-[#1F2430] flex items-center justify-center text-slate-500 mb-3">
+            <MonitorSmartphone className="w-6 h-6" />
+          </div>
+          <h2 className="text-sm font-semibold text-slate-200">
+            В кэше {activePeer.device_name} пока пусто
+          </h2>
+          <p className="mt-1 text-xs text-slate-500 max-w-sm leading-relaxed">
+            Добавьте файлы на втором устройстве или нажмите кнопку обновления для синхронизации.
+          </p>
+        </div>
+      );
+    }
+
+    if (viewMode === "list") {
+      return (
+        <div className="space-y-2.5">
+          {filteredRemoteItems.map((item) => (
+            <RemoteItemCard
+              key={item.id}
+              item={item}
+              peerOnline={activePeer.status === "online"}
+              peerName={activePeer.device_name}
+              viewMode="list"
+              onDownload={(it) =>
+                setTransferModal({ mode: "download", remoteItem: it })
+              }
+            />
+          ))}
+        </div>
+      );
+    }
+
+    return (
+      <div
+        className={`grid gap-4 ${
+          compactGrid
+            ? "grid-cols-1"
+            : "grid-cols-1 md:grid-cols-2 xl:grid-cols-3"
+        }`}
+      >
+        {filteredRemoteItems.map((item) => (
+          <RemoteItemCard
+            key={item.id}
+            item={item}
+            peerOnline={activePeer.status === "online"}
+            peerName={activePeer.device_name}
+            viewMode="grid"
+            onDownload={(it) =>
+              setTransferModal({ mode: "download", remoteItem: it })
+            }
+          />
+        ))}
+      </div>
+    );
+  };
+
   return (
     <div className="flex h-screen w-screen bg-[#0B0D10] text-slate-100 overflow-hidden select-none">
-      <Sidebar />
+      <Sidebar onOpenNetworkModal={() => setNetworkModalOpen(true)} />
 
       <main className="relative flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-        <Toolbar
-          availableTags={availableTags}
-          visibleCount={filteredItems.length}
-        />
+        <Toolbar availableTags={availableTags} visibleCount={visibleCount} />
 
         <div className="flex-1 overflow-y-auto p-6">
           {isLoading ? (
@@ -136,57 +459,49 @@ export function App() {
               <Loader2 className="w-7 h-7 text-sky-400 animate-spin" />
               <p className="text-xs">Инициализация базы данных JarvisHub...</p>
             </div>
-          ) : filteredItems.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center text-center px-6">
-              <div className="w-16 h-16 rounded-2xl bg-[#12151C] border border-[#1F2430] flex items-center justify-center text-sky-400/80 mb-4 shadow-[0_0_30px_rgba(56,189,248,0.06)]">
-                <FolderOpen className="w-7 h-7" />
-              </div>
-              <h2 className="text-sm font-semibold text-slate-200">
-                {searchQuery.trim()
-                  ? "Ничего не найдено"
-                  : selectedTag
-                  ? `Нет элементов с тегом #${selectedTag}`
-                  : "Раздел пока пуст"}
-              </h2>
-              <p className="mt-1.5 text-xs text-slate-500 max-w-sm leading-relaxed">
-                {searchQuery.trim()
-                  ? "Попробуйте изменить запрос поиска или сбросить фильтры."
-                  : "Перетащите файлы и папки прямо из Finder / Проводника в это окно или нажмите «Добавить файл» / «Добавить папку»."}
-              </p>
-            </div>
-          ) : viewMode === "grid" ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-              {filteredItems.map((item) => (
-                <ItemCard
-                  key={item.id}
-                  item={item}
-                  inspection={inspections[item.physical_path]}
-                  viewMode="grid"
-                  sectionLabel={
-                    searchQuery.trim() || item.node_id !== selectedNodeId
-                      ? nodeTitleMap.get(item.node_id)
-                      : undefined
-                  }
-                  onEdit={setEditingItem}
-                />
-              ))}
-            </div>
+          ) : sourceViewMode === "local" ? (
+            renderLocalSection(false)
+          ) : sourceViewMode === "remote" ? (
+            renderRemoteSection(false)
           ) : (
-            <div className="space-y-2.5">
-              {filteredItems.map((item) => (
-                <ItemCard
-                  key={item.id}
-                  item={item}
-                  inspection={inspections[item.physical_path]}
-                  viewMode="list"
-                  sectionLabel={
-                    searchQuery.trim() || item.node_id !== selectedNodeId
-                      ? nodeTitleMap.get(item.node_id)
-                      : undefined
-                  }
-                  onEdit={setEditingItem}
-                />
-              ))}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 h-full">
+              <section className="flex flex-col rounded-xl bg-[#0E1116]/60 border border-[#1F2430] p-4 min-h-0">
+                <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#1F2430]">
+                  <div className="flex items-center gap-2">
+                    <Laptop className="w-4 h-4 text-sky-400" />
+                    <span className="text-xs font-semibold text-slate-200">
+                      {deviceInfo?.hostname ?? "Этот ПК"} (Local)
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-500">
+                    {filteredLocalItems.length}
+                  </span>
+                </div>
+                <div className="flex-1 overflow-y-auto pr-1">
+                  {renderLocalSection(true)}
+                </div>
+              </section>
+
+              <section className="flex flex-col rounded-xl bg-[#0E1116]/60 border border-[#1F2430] p-4 min-h-0">
+                <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#1F2430]">
+                  <div className="flex items-center gap-2">
+                    <MonitorSmartphone className="w-4 h-4 text-cyan-400" />
+                    <span className="text-xs font-semibold text-slate-200">
+                      {activePeer
+                        ? `${activePeer.device_name} (${
+                            activePeer.status === "online" ? "Online" : "Кэш"
+                          })`
+                        : "Второй ПК"}
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-500">
+                    {filteredRemoteItems.length}
+                  </span>
+                </div>
+                <div className="flex-1 overflow-y-auto pr-1">
+                  {renderRemoteSection(true)}
+                </div>
+              </section>
             </div>
           )}
         </div>
@@ -218,6 +533,20 @@ export function App() {
           onSave={async (tags, notes, isPinned) => {
             await updateItemDetails(editingItem.id, tags, notes, isPinned);
           }}
+        />
+      )}
+
+      {networkModalOpen && (
+        <PeerNetworkModal onClose={() => setNetworkModalOpen(false)} />
+      )}
+
+      {transferModal && activePeer && (
+        <TransferModal
+          mode={transferModal.mode}
+          peer={activePeer}
+          localItem={transferModal.localItem}
+          remoteItem={transferModal.remoteItem}
+          onClose={() => setTransferModal(null)}
         />
       )}
 

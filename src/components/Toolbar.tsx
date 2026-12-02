@@ -1,16 +1,19 @@
 import {
   ChevronRight,
+  Columns2,
   FilePlus2,
   FolderPlus,
+  Laptop,
   LayoutGrid,
   List,
+  MonitorSmartphone,
   RefreshCw,
   Tag,
 } from "lucide-react";
 import { useState } from "react";
 import { pickFiles, pickFolders } from "../services/tauri";
 import { useJarvisStore } from "../store/useJarvisStore";
-import type { NodeRecord } from "../types";
+import type { NodeRecord, SourceViewMode } from "../types";
 
 interface ToolbarProps {
   availableTags: string[];
@@ -20,20 +23,27 @@ interface ToolbarProps {
 export function Toolbar({ availableTags, visibleCount }: ToolbarProps) {
   const {
     nodes,
+    peers,
+    activePeerId,
     selectedNodeId,
     searchQuery,
     selectedTag,
     viewMode,
+    sourceViewMode,
     selectNode,
     setSearchQuery,
     setSelectedTag,
     setViewMode,
+    setSourceViewMode,
     attachPaths,
     refreshPathInspections,
+    syncActivePeer,
     pushToast,
   } = useJarvisStore();
 
   const [refreshing, setRefreshing] = useState(false);
+
+  const activePeer = peers.find((p) => p.id === activePeerId) ?? peers[0] ?? null;
 
   const breadcrumbs: NodeRecord[] = [];
   if (!searchQuery.trim() && selectedNodeId !== null) {
@@ -82,14 +92,40 @@ export function Toolbar({ availableTags, visibleCount }: ToolbarProps) {
     setRefreshing(true);
     try {
       await refreshPathInspections();
-      pushToast({
-        type: "info",
-        title: "Состояние путей обновлено",
-      });
+      if (activePeer && sourceViewMode !== "local") {
+        await syncActivePeer(activePeer.id);
+      } else {
+        pushToast({
+          type: "info",
+          title: "Состояние путей обновлено",
+        });
+      }
     } finally {
       setRefreshing(false);
     }
   };
+
+  const sourceModes: Array<{
+    id: SourceViewMode;
+    label: string;
+    icon: JSX.Element;
+  }> = [
+    {
+      id: "local",
+      label: "Этот ПК",
+      icon: <Laptop className="w-3.5 h-3.5" />,
+    },
+    {
+      id: "remote",
+      label: activePeer ? activePeer.device_name : "Второй ПК",
+      icon: <MonitorSmartphone className="w-3.5 h-3.5" />,
+    },
+    {
+      id: "split",
+      label: "Два экрана",
+      icon: <Columns2 className="w-3.5 h-3.5" />,
+    },
+  ];
 
   return (
     <header className="border-b border-[#1F2430] bg-[#0B0D10]/90 backdrop-blur-md px-6 py-3.5 space-y-3">
@@ -112,12 +148,28 @@ export function Toolbar({ availableTags, visibleCount }: ToolbarProps) {
                 Сбросить
               </button>
             </div>
+          ) : sourceViewMode === "remote" ? (
+            <div className="flex items-center gap-2 text-sm">
+              <span className="font-semibold text-slate-100">
+                {activePeer
+                  ? `${activePeer.device_name} (${
+                      activePeer.status === "online" ? "Live" : "Кэш"
+                    })`
+                  : "Второй ПК"}
+              </span>
+              <span className="text-xs font-mono text-slate-500">
+                ({visibleCount})
+              </span>
+            </div>
           ) : breadcrumbs.length > 0 ? (
             <nav className="flex items-center gap-1.5 text-sm min-w-0">
               {breadcrumbs.map((crumb, idx) => {
                 const isLast = idx === breadcrumbs.length - 1;
                 return (
-                  <div key={crumb.id} className="flex items-center gap-1.5 min-w-0">
+                  <div
+                    key={crumb.id}
+                    className="flex items-center gap-1.5 min-w-0"
+                  >
                     {idx > 0 && (
                       <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
                     )}
@@ -144,36 +196,63 @@ export function Toolbar({ availableTags, visibleCount }: ToolbarProps) {
           )}
         </div>
 
-        {/* Action Buttons */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleAddFiles}
-            disabled={selectedNodeId === null}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-          >
-            <FilePlus2 className="w-3.5 h-3.5" />
-            Добавить файл
-          </button>
+        {/* Source View Mode Switcher + Actions */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center rounded-lg bg-[#12151C] border border-[#1F2430] p-0.5">
+            {sourceModes.map((m) => {
+              const active = sourceViewMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setSourceViewMode(m.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                    active
+                      ? "bg-sky-500/15 text-sky-300 border border-sky-500/30"
+                      : "text-slate-400 hover:text-slate-200 border border-transparent"
+                  }`}
+                >
+                  {m.icon}
+                  <span className="max-w-[100px] truncate">{m.label}</span>
+                </button>
+              );
+            })}
+          </div>
 
-          <button
-            type="button"
-            onClick={handleAddFolders}
-            disabled={selectedNodeId === null}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] hover:border-sky-500/40 text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-          >
-            <FolderPlus className="w-3.5 h-3.5 text-sky-400" />
-            Добавить папку
-          </button>
+          {sourceViewMode !== "remote" && (
+            <>
+              <button
+                type="button"
+                onClick={handleAddFiles}
+                disabled={selectedNodeId === null}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              >
+                <FilePlus2 className="w-3.5 h-3.5" />
+                Добавить файл
+              </button>
+
+              <button
+                type="button"
+                onClick={handleAddFolders}
+                disabled={selectedNodeId === null}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] hover:border-sky-500/40 text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-sky-400" />
+                Добавить папку
+              </button>
+            </>
+          )}
 
           <button
             type="button"
             onClick={handleRefresh}
-            title="Проверить наличие файлов на диске"
+            title="Обновить состояние файлов и кэш сети"
             className="p-1.5 rounded-lg bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-400 hover:text-sky-400 transition-colors"
           >
             <RefreshCw
-              className={`w-3.5 h-3.5 ${refreshing ? "animate-spin text-sky-400" : ""}`}
+              className={`w-3.5 h-3.5 ${
+                refreshing ? "animate-spin text-sky-400" : ""
+              }`}
             />
           </button>
 
