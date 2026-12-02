@@ -278,7 +278,7 @@ export async function deleteItem(id: number): Promise<void> {
 export async function fetchAllPeers(): Promise<PeerRecord[]> {
   const db = await getDb();
   return db.select<PeerRecord[]>(
-    "SELECT id, device_name, os, last_ip, port, pairing_secret, status, last_seen_at FROM peers ORDER BY id ASC"
+    "SELECT id, device_name, os, last_ip, port, pairing_secret, status, last_seen_at, mac_address FROM peers ORDER BY id ASC"
   );
 }
 

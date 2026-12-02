@@ -1,14 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AccessProfile,
   CreatedNoteResult,
   DeviceInfo,
   DiscoveredPeer,
   EditorType,
+  HardwareStats,
   NetworkSettings,
   PathInspection,
   PeerRecord,
   RemoteTreeResponse,
+  SessionControlResult,
   TransferResult,
 } from "../types";
 
@@ -94,12 +97,14 @@ export async function listDiscoveredPeers(): Promise<DiscoveredPeer[]> {
 export async function connectPeerManual(
   ip: string,
   port: number | null,
-  pairingSecret: string
+  pairingSecret: string,
+  macAddress?: string
 ): Promise<PeerRecord> {
   return invoke<PeerRecord>("connect_peer_manual", {
     ip,
     port,
     pairingSecret,
+    macAddress: macAddress?.trim() || null,
   });
 }
 
@@ -175,4 +180,72 @@ export async function jarvisGeminiGenerate(
     model,
     payload,
   });
+}
+
+export async function updatePeerMac(
+  peerId: number,
+  macAddress: string
+): Promise<void> {
+  return invoke<void>("update_peer_mac", { peerId, macAddress });
+}
+
+export async function wakePeer(peerId: number): Promise<string> {
+  return invoke<string>("wake_peer", { peerId });
+}
+
+export async function controlLocalSession(
+  action: "lock" | "sleep" | "shutdown" | "unlock_kids",
+  durationMinutes?: number | null,
+  kidsUsername?: string
+): Promise<SessionControlResult> {
+  return invoke<SessionControlResult>("control_local_session", {
+    action,
+    durationMinutes: durationMinutes ?? null,
+    kidsUsername: kidsUsername ?? null,
+  });
+}
+
+export async function controlPeerSession(
+  peerId: number,
+  action: "lock" | "sleep" | "shutdown" | "unlock_kids",
+  durationMinutes?: number | null,
+  kidsUsername?: string
+): Promise<SessionControlResult> {
+  return invoke<SessionControlResult>("control_peer_session", {
+    peerId,
+    action,
+    durationMinutes: durationMinutes ?? null,
+    kidsUsername: kidsUsername ?? null,
+  });
+}
+
+export async function getHardwareStats(): Promise<HardwareStats> {
+  return invoke<HardwareStats>("get_hardware_stats");
+}
+
+export async function listAccessProfiles(): Promise<AccessProfile[]> {
+  return invoke<AccessProfile[]>("list_access_profiles");
+}
+
+export async function createAccessProfile(
+  name: string,
+  role: "admin" | "guest",
+  allowedNodeIds: number[]
+): Promise<AccessProfile> {
+  return invoke<AccessProfile>("create_access_profile", {
+    name,
+    role,
+    allowedNodeIds,
+  });
+}
+
+export async function toggleAccessProfile(
+  id: number,
+  isActive: boolean
+): Promise<void> {
+  return invoke<void>("toggle_access_profile", { id, isActive });
+}
+
+export async function deleteAccessProfile(id: number): Promise<void> {
+  return invoke<void>("delete_access_profile", { id });
 }

@@ -6,13 +6,16 @@ import {
   KeyRound,
   Laptop,
   Loader2,
+  Lock,
   Plus,
   Radio,
   RefreshCw,
   Trash2,
+  UserCheck,
   Wifi,
   WifiOff,
   X,
+  Zap,
 } from "lucide-react";
 import { getSetting, saveSetting } from "../services/database";
 import {
@@ -38,12 +41,17 @@ export function PeerNetworkModal({ onClose }: { onClose: () => void }) {
     connectPeer,
     syncActivePeer,
     removePeerById,
+    savePeerMac,
+    wakeActivePeer,
+    runPeerSessionAction,
     saveNetworkSettings,
     refreshDiscoveredPeers,
   } = useJarvisStore();
 
   const [ip, setIp] = useState("");
   const [port, setPort] = useState("47821");
+  const [macAddress, setMacAddress] = useState("");
+  const [macDrafts, setMacDrafts] = useState<Record<number, string>>({});
   const [peerSecret, setPeerSecret] = useState(
     networkSettings?.pairingSecret ?? ""
   );
@@ -76,9 +84,15 @@ export function PeerNetworkModal({ onClose }: { onClose: () => void }) {
     setConnecting(true);
     try {
       const parsedPort = Number.parseInt(port, 10) || 47821;
-      const peer = await connectPeer(ip.trim(), parsedPort, peerSecret);
+      const peer = await connectPeer(
+        ip.trim(),
+        parsedPort,
+        peerSecret,
+        macAddress.trim() || undefined
+      );
       if (peer) {
         setIp("");
+        setMacAddress("");
       }
     } finally {
       setConnecting(false);
@@ -236,7 +250,7 @@ export function PeerNetworkModal({ onClose }: { onClose: () => void }) {
               Подключить устройство по IP-адресу
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-              <div className="sm:col-span-5">
+              <div className="sm:col-span-4">
                 <label className="block text-[11px] text-slate-400 mb-1">
                   Локальный IP пира
                 </label>
@@ -259,15 +273,27 @@ export function PeerNetworkModal({ onClose }: { onClose: () => void }) {
                   className="w-full rounded-lg bg-[#12151C] border border-[#1F2430] px-2.5 py-1.5 text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/60"
                 />
               </div>
-              <div className="sm:col-span-5">
+              <div className="sm:col-span-3">
                 <label className="block text-[11px] text-slate-400 mb-1">
-                  Pairing-ключ второго ПК
+                  Pairing-ключ
                 </label>
                 <input
                   type="text"
                   value={peerSecret}
                   onChange={(e) => setPeerSecret(e.target.value)}
                   className="w-full rounded-lg bg-[#12151C] border border-[#1F2430] px-3 py-1.5 text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/60"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  MAC-адрес (WoL)
+                </label>
+                <input
+                  type="text"
+                  value={macAddress}
+                  onChange={(e) => setMacAddress(e.target.value)}
+                  placeholder="AA:BB:CC:DD:EE:FF"
+                  className="w-full rounded-lg bg-[#12151C] border border-[#1F2430] px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-sky-500/60"
                 />
               </div>
             </div>
@@ -300,56 +326,121 @@ export function PeerNetworkModal({ onClose }: { onClose: () => void }) {
               <div className="space-y-2">
                 {peers.map((peer) => {
                   const isOnline = peer.status === "online";
+                  const macDraft =
+                    macDrafts[peer.id] ?? peer.mac_address ?? "";
                   return (
                     <div
                       key={peer.id}
-                      className="flex items-center justify-between gap-3 rounded-lg bg-[#0B0D10] border border-[#1F2430] px-3.5 py-2.5"
+                      className="rounded-lg bg-[#0B0D10] border border-[#1F2430] px-3.5 py-2.5 space-y-2"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <Laptop className="w-4 h-4 text-slate-400 shrink-0" />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-semibold text-slate-100 truncate">
-                              {peer.device_name}
-                            </span>
-                            <span
-                              className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded ${
-                                isOnline
-                                  ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                                  : "bg-slate-800 text-slate-400 border border-slate-700"
-                              }`}
-                            >
-                              {isOnline ? (
-                                <Wifi className="w-2.5 h-2.5" />
-                              ) : (
-                                <WifiOff className="w-2.5 h-2.5" />
-                              )}
-                              {isOnline ? "Online" : "Offline (кэш)"}
-                            </span>
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <Laptop className="w-4 h-4 text-slate-400 shrink-0" />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-semibold text-slate-100 truncate">
+                                {peer.device_name}
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded ${
+                                  isOnline
+                                    ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                                    : "bg-slate-800 text-slate-400 border border-slate-700"
+                                }`}
+                              >
+                                {isOnline ? (
+                                  <Wifi className="w-2.5 h-2.5" />
+                                ) : (
+                                  <WifiOff className="w-2.5 h-2.5" />
+                                )}
+                                {isOnline ? "Online" : "Offline (кэш)"}
+                              </span>
+                            </div>
+                            <p className="text-[10px] font-mono text-slate-500 mt-0.5">
+                              {peer.last_ip}:{peer.port} • {peer.os}
+                            </p>
                           </div>
-                          <p className="text-[10px] font-mono text-slate-500 mt-0.5">
-                            {peer.last_ip}:{peer.port} • {peer.os}
-                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void wakeActivePeer(peer.id)}
+                            title="Включить ПК (Wake-on-LAN)"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[10px] font-medium text-emerald-300 transition-colors"
+                          >
+                            <Zap className="w-3 h-3" />
+                            WoL
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void syncActivePeer(peer.id)}
+                            title="Синхронизировать сейчас"
+                            className="p-1.5 rounded-md bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-300 hover:text-sky-400 transition-colors"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void removePeerById(peer.id)}
+                            title="Удалить пир"
+                            className="p-1.5 rounded-md bg-[#12151C] hover:bg-rose-500/15 border border-[#1F2430] text-slate-400 hover:text-rose-400 transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-2 flex-wrap pt-1 border-t border-[#1F2430]/70">
+                        <input
+                          type="text"
+                          value={macDraft}
+                          onChange={(e) =>
+                            setMacDrafts((prev) => ({
+                              ...prev,
+                              [peer.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="MAC-адрес (AA:BB:CC:DD:EE:FF)"
+                          className="flex-1 min-w-[170px] rounded bg-[#12151C] border border-[#1F2430] px-2 py-1 text-[11px] font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-sky-500/60"
+                        />
                         <button
                           type="button"
-                          onClick={() => void syncActivePeer(peer.id)}
-                          title="Синхронизировать сейчас"
-                          className="p-1.5 rounded-md bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-300 hover:text-sky-400 transition-colors"
+                          onClick={() =>
+                            void savePeerMac(peer.id, macDraft)
+                          }
+                          className="px-2.5 py-1 rounded bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-[10px] text-sky-300"
                         >
-                          <RefreshCw className="w-3.5 h-3.5" />
+                          Сохранить MAC
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => void removePeerById(peer.id)}
-                          title="Удалить пир"
-                          className="p-1.5 rounded-md bg-[#12151C] hover:bg-rose-500/15 border border-[#1F2430] text-slate-400 hover:text-rose-400 transition-colors"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {isOnline && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void runPeerSessionAction(
+                                  peer.id,
+                                  "unlock_kids",
+                                  60
+                                )
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-[10px] text-sky-300"
+                            >
+                              <UserCheck className="w-3 h-3" />
+                              Kids 60м
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void runPeerSessionAction(peer.id, "lock")
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-[10px] text-rose-300"
+                            >
+                              <Lock className="w-3 h-3" />
+                              Блок
+                            </button>
+                          </>
+                        )}
                       </div>
                     </div>
                   );

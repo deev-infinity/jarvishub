@@ -162,5 +162,26 @@ pub fn migrations() -> Vec<Migration> {
         "#,
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 4,
+            description: "add_peer_mac_and_access_profiles",
+            sql: r#"
+            ALTER TABLE peers ADD COLUMN mac_address TEXT NULL;
+
+            CREATE TABLE IF NOT EXISTS access_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('admin', 'guest')),
+                token TEXT NOT NULL UNIQUE,
+                allowed_node_ids_json TEXT NOT NULL DEFAULT '[]',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                last_used_at TEXT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_access_profiles_token ON access_profiles(token);
+        "#,
+            kind: MigrationKind::Up,
+        },
     ]
 }

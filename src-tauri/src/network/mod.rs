@@ -1,6 +1,8 @@
 pub mod client;
 pub mod discovery;
+pub mod mobile_ui;
 pub mod protocol;
+pub mod rbac;
 pub mod server;
 
 use std::collections::HashMap;
@@ -14,6 +16,7 @@ use tokio::sync::{broadcast, RwLock};
 
 use crate::commands::device::get_device_info;
 use crate::db::open_sqlite_pool;
+use crate::system::monitor::HardwareMonitor;
 use protocol::{DEFAULT_SERVER_PORT, DiscoveredPeer};
 
 pub struct NetworkState {
@@ -23,6 +26,7 @@ pub struct NetworkState {
     pub pairing_secret: RwLock<String>,
     pub discovered_peers: RwLock<HashMap<String, DiscoveredPeer>>,
     pub ws_tx: broadcast::Sender<String>,
+    pub hardware_monitor: Arc<HardwareMonitor>,
 }
 
 impl NetworkState {
@@ -40,6 +44,7 @@ impl NetworkState {
             pairing_secret: RwLock::new(pairing_secret),
             discovered_peers: RwLock::new(HashMap::new()),
             ws_tx,
+            hardware_monitor: Arc::new(HardwareMonitor::new()),
         }
     }
 
@@ -116,6 +121,8 @@ pub async fn init_and_start_network(
 ) -> Result<Arc<NetworkState>, String> {
     let db_pool = open_sqlite_pool(&db_path).await?;
     let pairing_secret = load_or_create_pairing_secret(&db_pool).await;
+    rbac::ensure_default_admin_profile(&db_pool).await;
+
     let state = Arc::new(
         NetworkState::new(
             db_pool,

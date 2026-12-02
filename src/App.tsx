@@ -9,7 +9,9 @@ import {
   Plus,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { HardwareStatusBar } from "./components/HardwareStatusBar";
 import { ItemCard } from "./components/ItemCard";
+import { MobileAccessModal } from "./components/MobileAccessModal";
 import { EditItemModal } from "./components/Modals";
 import { PeerNetworkModal, TransferModal } from "./components/NetworkModals";
 import { RemoteItemCard } from "./components/RemoteItemCard";
@@ -47,6 +49,8 @@ export function App() {
     updateItemDetails,
     refreshLocalItems,
     refreshPeersAndCache,
+    refreshHardwareStats,
+    refreshAccessProfiles,
     upsertDiscoveredPeer,
     setActiveTransfer,
     pushToast,
@@ -54,6 +58,7 @@ export function App() {
 
   const [editingItem, setEditingItem] = useState<ItemRecord | null>(null);
   const [networkModalOpen, setNetworkModalOpen] = useState(false);
+  const [mobileModalOpen, setMobileModalOpen] = useState(false);
   const [transferModal, setTransferModal] = useState<{
     mode: "upload" | "download";
     localItem?: ItemRecord;
@@ -67,6 +72,13 @@ export function App() {
   useEffect(() => {
     void initialize();
   }, [initialize]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void refreshHardwareStats();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [refreshHardwareStats]);
 
   // Tauri event listeners for P2P mesh (clipboard, progress, peer status, remote cache)
   useEffect(() => {
@@ -127,6 +139,12 @@ export function App() {
             upsertDiscoveredPeer(ev.payload);
           })
         );
+
+        unlisteners.push(
+          await listen("profiles-updated", () => {
+            void refreshAccessProfiles();
+          })
+        );
       } catch {
         // Ignore outside Tauri runtime
       }
@@ -141,6 +159,7 @@ export function App() {
     };
   }, [
     pushToast,
+    refreshAccessProfiles,
     refreshLocalItems,
     refreshPeersAndCache,
     setActiveTransfer,
@@ -449,7 +468,10 @@ export function App() {
 
   return (
     <div className="flex h-screen w-screen bg-[#0B0D10] text-slate-100 overflow-hidden select-none">
-      <Sidebar onOpenNetworkModal={() => setNetworkModalOpen(true)} />
+      <Sidebar
+        onOpenNetworkModal={() => setNetworkModalOpen(true)}
+        onOpenMobileAccessModal={() => setMobileModalOpen(true)}
+      />
 
       <main className="relative flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         <Toolbar availableTags={availableTags} visibleCount={visibleCount} />
@@ -525,6 +547,8 @@ export function App() {
             </div>
           </div>
         )}
+
+        <HardwareStatusBar onOpenMobileQr={() => setMobileModalOpen(true)} />
       </main>
 
       {editingItem && (
@@ -539,6 +563,10 @@ export function App() {
 
       {networkModalOpen && (
         <PeerNetworkModal onClose={() => setNetworkModalOpen(false)} />
+      )}
+
+      {mobileModalOpen && (
+        <MobileAccessModal onClose={() => setMobileModalOpen(false)} />
       )}
 
       {transferModal && activePeer && (

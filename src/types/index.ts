@@ -51,6 +51,7 @@ export interface PeerRecord {
   pairing_secret: string;
   status: "online" | "offline";
   last_seen_at: string;
+  mac_address?: string | null;
 }
 
 export interface RemoteCachedItem {
@@ -181,4 +182,34 @@ export interface JarvisMessageRecord {
 export interface CreatedNoteResult {
   filePath: string;
   fileName: string;
+}
+
+export interface HardwareStats {
+  cpuPercent: number;
+  ramUsedGb: number;
+  ramTotalGb: number;
+  diskFreeGb: number;
+  diskTotalGb: number;
+  batteryPercent: number | null;
+  isCharging: boolean | null;
+  hasBattery: boolean;
+  lowBatteryWarning: boolean;
+}
+
+export interface SessionControlResult {
+  ok: boolean;
+  action: string;
+  message: string;
+  lockAt?: string | null;
+}
+
+export interface AccessProfile {
+  id: number;
+  name: string;
+  role: "admin" | "guest";
+  token: string;
+  allowedNodeIdsJson: string;
+  isActive: boolean;
+  createdAt: string;
+  lastUsedAt?: string | null;
 }

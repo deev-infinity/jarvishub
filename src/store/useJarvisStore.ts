@@ -19,18 +19,25 @@ import {
 import { runJarvisAgentTurn } from "../services/jarvisAgent";
 import {
   connectPeerManual,
+  controlPeerSession,
   getDeviceInfo,
+  getHardwareStats,
   getNetworkSettings,
   inspectPath,
+  listAccessProfiles,
   listDiscoveredPeers,
   notifyPeersTreeChanged,
   sendClipboardToPeer,
   syncPeer,
   updateNetworkSettings,
+  updatePeerMac,
+  wakePeer,
 } from "../services/tauri";
 import type {
+  AccessProfile,
   DeviceInfo,
   DiscoveredPeer,
+  HardwareStats,
   ItemRecord,
   ItemType,
   JarvisMessageRecord,
@@ -70,6 +77,9 @@ interface JarvisState {
   jarvisPanelMode: JarvisPanelMode;
   jarvisThinking: boolean;
 
+  hardwareStats: HardwareStats | null;
+  accessProfiles: AccessProfile[];
+
   toasts: ToastMessage[];
   isLoading: boolean;
   isInitialized: boolean;
@@ -108,10 +118,20 @@ interface JarvisState {
   connectPeer: (
     ip: string,
     port: number | null,
-    pairingSecret: string
+    pairingSecret: string,
+    macAddress?: string
   ) => Promise<PeerRecord | null>;
   syncActivePeer: (peerId?: number) => Promise<void>;
   removePeerById: (peerId: number) => Promise<void>;
+  savePeerMac: (peerId: number, macAddress: string) => Promise<void>;
+  wakeActivePeer: (peerId?: number) => Promise<void>;
+  runPeerSessionAction: (
+    peerId: number,
+    action: "lock" | "sleep" | "shutdown" | "unlock_kids",
+    durationMinutes?: number | null
+  ) => Promise<void>;
+  refreshHardwareStats: () => Promise<void>;
+  refreshAccessProfiles: () => Promise<void>;
   saveNetworkSettings: (
     pairingSecret: string,
     defaultTransferDir: string
@@ -163,6 +183,9 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   jarvisPanelMode: "dock",
   jarvisThinking: false,
 
+  hardwareStats: null,
+  accessProfiles: [],
+
   toasts: [],
   isLoading: false,
   isInitialized: false,
@@ -192,15 +215,25 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         initDatabase(),
       ]);
 
-      const [nodes, items, peers, networkSettings, discoveredPeers, jarvisMessages] =
-        await Promise.all([
-          fetchAllNodes(),
-          fetchAllItems(),
-          fetchAllPeers(),
-          getNetworkSettings(),
-          listDiscoveredPeers(),
-          fetchJarvisMessages(),
-        ]);
+      const [
+        nodes,
+        items,
+        peers,
+        networkSettings,
+        discoveredPeers,
+        jarvisMessages,
+        hardwareStats,
+        accessProfiles,
+      ] = await Promise.all([
+        fetchAllNodes(),
+        fetchAllItems(),
+        fetchAllPeers(),
+        getNetworkSettings(),
+        listDiscoveredPeers(),
+        fetchJarvisMessages(),
+        getHardwareStats().catch(() => null),
+        listAccessProfiles().catch(() => []),
+      ]);
 
       const rootIds = nodes
         .filter((n) => n.parent_id === null)
@@ -225,6 +258,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         discoveredPeers,
         networkSettings,
         jarvisMessages,
+        hardwareStats,
+        accessProfiles,
         expandedNodeIds: rootIds,
         selectedNodeId: initialSelected,
         isInitialized: true,
@@ -565,9 +600,9 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
     });
   },
 
-  connectPeer: async (ip, port, pairingSecret) => {
+  connectPeer: async (ip, port, pairingSecret, macAddress) => {
     try {
-      const peer = await connectPeerManual(ip, port, pairingSecret);
+      const peer = await connectPeerManual(ip, port, pairingSecret, macAddress);
       const peers = await fetchAllPeers();
       const remoteItems = await fetchRemoteCachedItems(peer.id);
       set({
@@ -626,6 +661,77 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         title: "Ошибка удаления устройства",
         description: extractErrorMessage(err),
       });
+    }
+  },
+
+  savePeerMac: async (peerId, macAddress) => {
+    try {
+      await updatePeerMac(peerId, macAddress);
+      await get().refreshPeersAndCache();
+      get().pushToast({
+        type: "success",
+        title: "MAC-адрес обновлён",
+      });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Некорректный MAC-адрес",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  wakeActivePeer: async (peerId) => {
+    const targetId = peerId ?? get().activePeerId;
+    if (targetId === null) return;
+    try {
+      const msg = await wakePeer(targetId);
+      get().pushToast({
+        type: "success",
+        title: "Wake-on-LAN",
+        description: msg,
+      });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Ошибка Wake-on-LAN",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  runPeerSessionAction: async (peerId, action, durationMinutes = null) => {
+    try {
+      const res = await controlPeerSession(peerId, action, durationMinutes, "Kids");
+      get().pushToast({
+        type: "success",
+        title: "Команда сессии выполнена",
+        description: res.message,
+      });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Ошибка управления сессией",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  refreshHardwareStats: async () => {
+    try {
+      const hardwareStats = await getHardwareStats();
+      set({ hardwareStats });
+    } catch {
+      // ignore outside Tauri
+    }
+  },
+
+  refreshAccessProfiles: async () => {
+    try {
+      const accessProfiles = await listAccessProfiles();
+      set({ accessProfiles });
+    } catch {
+      // ignore
     }
   },
 

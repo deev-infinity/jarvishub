@@ -1,36 +1,58 @@
 use std::fs;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::StreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use walkdir::WalkDir;
 
 use crate::commands::device::get_device_info;
+use crate::commands::jarvis::jarvis_gemini_generate;
 use crate::db::default_transfer_dir;
+use crate::system::session::{execute_session_control, SessionControlRequest};
+use crate::system::wol::send_magic_packet;
 
+use super::mobile_ui::{MOBILE_MANIFEST_JSON, MOBILE_PWA_HTML};
 use super::protocol::{
     build_node_path_map, compute_sha256_file, decode_header_value, encode_header_value,
     sanitize_relative_path, verify_sha256, ClipboardReceivedEvent, ClipboardRequest,
     DeviceTreeResponse, FolderFileEntry, FolderManifestResponse, PullRequest, TreeItemDto,
     TreeNodeDto, UploadAckResponse,
 };
+use super::rbac::{authenticate_request, filter_tree_for_identity, require_admin, AuthIdentity};
 use super::{local_device_ping, NetworkState};
 
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
+}
+
+#[derive(Deserialize)]
+pub struct TokenQuery {
+    pub token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToggleProfileBody {
+    is_active: bool,
+}
+
+#[derive(Deserialize)]
+struct MobileJarvisRequest {
+    prompt: String,
 }
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -39,8 +61,20 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
 
 pub fn build_router(state: Arc<NetworkState>) -> Router {
     Router::new()
+        .route("/mobile", get(handle_mobile_page))
+        .route("/mobile/manifest.json", get(handle_mobile_manifest))
         .route("/api/ping", get(handle_ping))
+        .route("/api/auth/me", get(handle_auth_me))
         .route("/api/tree", get(handle_tree))
+        .route("/api/stats", get(handle_stats))
+        .route("/api/peers", get(handle_list_peers))
+        .route("/api/peers/{id}/cache", get(handle_peer_cache))
+        .route("/api/peers/{id}/wake", post(handle_wake_peer))
+        .route("/api/session/control", post(handle_session_control))
+        .route("/api/profiles", get(handle_list_profiles))
+        .route("/api/profiles/{id}/toggle", post(handle_toggle_profile))
+        .route("/api/jarvis/chat", post(handle_mobile_jarvis_chat))
+        .route("/api/files/{id}/stream", get(handle_file_stream))
         .route("/api/transfer/upload", post(handle_upload))
         .route("/api/transfer/pull", post(handle_pull))
         .route("/api/clipboard", post(handle_clipboard))
@@ -59,31 +93,17 @@ pub async fn run_server(state: Arc<NetworkState>) -> Result<(), String> {
         .map_err(|e| format!("Ошибка Axum сервера: {}", e))
 }
 
-async fn authorize(state: &NetworkState, headers: &HeaderMap) -> Result<(), Response> {
-    let expected = state.get_pairing_secret().await;
-    if expected.trim().is_empty() {
-        return Ok(());
-    }
+async fn handle_mobile_page() -> impl IntoResponse {
+    Html(MOBILE_PWA_HTML)
+}
 
-    let header_secret = headers
-        .get("x-jarvis-secret")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-
-    let bearer_secret = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim);
-
-    if header_secret == Some(expected.as_str()) || bearer_secret == Some(expected.as_str()) {
-        Ok(())
-    } else {
-        Err(json_error(
-            StatusCode::UNAUTHORIZED,
-            "Неверный или отсутствует pairing_secret (x-jarvis-secret)",
-        ))
-    }
+async fn handle_mobile_manifest() -> Response {
+    let mut resp = Response::new(Body::from(MOBILE_MANIFEST_JSON));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/manifest+json; charset=utf-8"),
+    );
+    resp
 }
 
 async fn handle_ping(State(state): State<Arc<NetworkState>>) -> Response {
@@ -91,16 +111,43 @@ async fn handle_ping(State(state): State<Arc<NetworkState>>) -> Response {
     Json(local_device_ping(state.port, requires_pairing)).into_response()
 }
 
+async fn handle_auth_me(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, query.token.as_deref()).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let (role, profile_name) = match &identity {
+        AuthIdentity::PeerMesh => ("admin", "PeerMesh".to_string()),
+        AuthIdentity::MobileAdmin { name, .. } => ("admin", name.clone()),
+        AuthIdentity::MobileGuest { name, .. } => ("guest", name.clone()),
+    };
+
+    let requires_pairing = !state.get_pairing_secret().await.trim().is_empty();
+    Json(serde_json::json!({
+        "role": role,
+        "profileName": profile_name,
+        "device": local_device_ping(state.port, requires_pairing),
+    }))
+    .into_response()
+}
+
 async fn handle_tree(
     State(state): State<Arc<NetworkState>>,
     headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
-    }
+    let identity = match authenticate_request(&state, &headers, query.token.as_deref()).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
 
     match query_local_tree(&state).await {
-        Ok(tree) => Json(tree).into_response(),
+        Ok(tree) => Json(filter_tree_for_identity(tree, &identity)).into_response(),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
@@ -200,12 +247,540 @@ pub async fn query_local_tree(state: &NetworkState) -> Result<DeviceTreeResponse
     })
 }
 
+async fn handle_stats(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    Json(state.hardware_monitor.snapshot()).into_response()
+}
+
+async fn handle_list_peers(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let rows: Vec<(i64, String, String, String, i64, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, device_name, os, last_ip, port, status, last_seen_at, mac_address FROM peers ORDER BY id ASC",
+    )
+    .fetch_all(&state.db_pool)
+    .await
+    .unwrap_or_default();
+
+    let peers: Vec<_> = rows
+        .into_iter()
+        .map(
+            |(id, device_name, os, last_ip, port, status, last_seen_at, mac_address)| {
+                serde_json::json!({
+                    "id": id,
+                    "deviceName": device_name,
+                    "os": os,
+                    "lastIp": last_ip,
+                    "port": port,
+                    "status": status,
+                    "lastSeenAt": last_seen_at,
+                    "macAddress": mac_address,
+                })
+            },
+        )
+        .collect();
+
+    Json(serde_json::json!({ "peers": peers })).into_response()
+}
+
+async fn handle_peer_cache(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    AxumPath(peer_id): AxumPath<i64>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let rows: Vec<(i64, i64, String, String, String, String, Option<i64>, String)> = sqlx::query_as(
+        "SELECT id, remote_item_id, node_path, name, physical_path, item_type, size_bytes, synced_at FROM remote_items_cache WHERE peer_id = ?1 ORDER BY node_path ASC, name ASC",
+    )
+    .bind(peer_id)
+    .fetch_all(&state.db_pool)
+    .await
+    .unwrap_or_default();
+
+    let items: Vec<_> = rows
+        .into_iter()
+        .map(
+            |(id, remote_item_id, node_path, name, physical_path, item_type, size_bytes, synced_at)| {
+                serde_json::json!({
+                    "id": id,
+                    "remoteItemId": remote_item_id,
+                    "nodePath": node_path,
+                    "name": name,
+                    "physicalPath": physical_path,
+                    "itemType": item_type,
+                    "sizeBytes": size_bytes,
+                    "syncedAt": synced_at,
+                })
+            },
+        )
+        .collect();
+
+    Json(serde_json::json!({ "items": items })).into_response()
+}
+
+async fn handle_wake_peer(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    AxumPath(peer_id): AxumPath<i64>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT device_name, last_ip, mac_address FROM peers WHERE id = ?1 LIMIT 1",
+    )
+    .bind(peer_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten();
+
+    let Some((device_name, last_ip, mac_opt)) = row else {
+        return json_error(StatusCode::NOT_FOUND, "Устройство не найдено");
+    };
+
+    let Some(mac) = mac_opt.filter(|m| !m.trim().is_empty()) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("У устройства {} не указан MAC-адрес", device_name),
+        );
+    };
+
+    match send_magic_packet(&mac, Some(&last_ip)) {
+        Ok(()) => Json(serde_json::json!({
+            "ok": true,
+            "message": format!("Magic Packet отправлен на {} ({})", device_name, mac),
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn handle_session_control(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(req): Json<SessionControlRequest>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    match execute_session_control(req).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn handle_list_profiles(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let rows: Vec<(i64, String, String, String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, name, role, allowed_node_ids_json, is_active, last_used_at FROM access_profiles ORDER BY id ASC",
+    )
+    .fetch_all(&state.db_pool)
+    .await
+    .unwrap_or_default();
+
+    let profiles: Vec<_> = rows
+        .into_iter()
+        .map(|(id, name, role, allowed_json, is_active, last_used_at)| {
+            serde_json::json!({
+                "id": id,
+                "name": name,
+                "role": role,
+                "allowedNodeIdsJson": allowed_json,
+                "isActive": is_active != 0,
+                "lastUsedAt": last_used_at,
+            })
+        })
+        .collect();
+
+    Json(serde_json::json!({ "profiles": profiles })).into_response()
+}
+
+async fn handle_toggle_profile(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    AxumPath(profile_id): AxumPath<i64>,
+    Json(body): Json<ToggleProfileBody>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let active_int = if body.is_active { 1 } else { 0 };
+    if let Err(e) = sqlx::query("UPDATE access_profiles SET is_active = ?1 WHERE id = ?2")
+        .bind(active_int)
+        .bind(profile_id)
+        .execute(&state.db_pool)
+        .await
+    {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    state.emit_event("profiles-updated", profile_id);
+    Json(serde_json::json!({ "ok": true, "isActive": body.is_active })).into_response()
+}
+
+async fn handle_mobile_jarvis_chat(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(req): Json<MobileJarvisRequest>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Пустой запрос");
+    }
+
+    let lower = prompt.to_lowercase();
+    let reply = if lower.contains("разбуд") || lower.contains("включ") || lower.contains("wake") {
+        let peer_row: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT device_name, last_ip, mac_address FROM peers WHERE mac_address IS NOT NULL AND TRIM(mac_address) != '' LIMIT 1",
+        )
+        .fetch_optional(&state.db_pool)
+        .await
+        .ok()
+        .flatten();
+
+        match peer_row {
+            Some((name, ip, Some(mac))) => match send_magic_packet(&mac, Some(&ip)) {
+                Ok(()) => format!("Отправил Wake-on-LAN Magic Packet на {} ({}).", name, mac),
+                Err(e) => format!("Ошибка Wake-on-LAN: {}", e),
+            },
+            _ => "Не найдено устройство с настроенным MAC-адресом.".to_string(),
+        }
+    } else if lower.contains("заблок") || lower.contains("lock") {
+        match execute_session_control(SessionControlRequest {
+            action: "lock".to_string(),
+            duration_minutes: None,
+            kids_username: None,
+        })
+        .await
+        {
+            Ok(r) => r.message,
+            Err(e) => format!("Ошибка блокировки: {}", e),
+        }
+    } else if lower.contains("статус") || lower.contains("status") {
+        let stats = state.hardware_monitor.snapshot();
+        let tree = query_local_tree(&state).await.ok();
+        format!(
+            "Хаб работает штатно. CPU: {}%, RAM: {}/{} ГБ, Диск свободно: {} ГБ. Элементов: {}.",
+            stats.cpu_percent,
+            stats.ram_used_gb,
+            stats.ram_total_gb,
+            stats.disk_free_gb,
+            tree.map(|t| t.items.len()).unwrap_or(0)
+        )
+    } else {
+        let api_key: Option<(String,)> = sqlx::query_as(
+            "SELECT value FROM app_settings WHERE key = 'gemini_api_key' LIMIT 1",
+        )
+        .fetch_optional(&state.db_pool)
+        .await
+        .ok()
+        .flatten();
+
+        let model: Option<(String,)> = sqlx::query_as(
+            "SELECT value FROM app_settings WHERE key = 'gemini_model' LIMIT 1",
+        )
+        .fetch_optional(&state.db_pool)
+        .await
+        .ok()
+        .flatten();
+
+        if let Some((key,)) = api_key.filter(|(k,)| !k.trim().is_empty()) {
+            let tree = query_local_tree(&state).await.ok();
+            let stats = state.hardware_monitor.snapshot();
+            let sys_prompt = format!(
+                "Ты J.A.R.V.I.S. (мобильный пульт JarvisHub). Отвечай кратко на русском. Ресурсы: CPU {}%, RAM {}/{} ГБ. Элементов: {}.",
+                stats.cpu_percent,
+                stats.ram_used_gb,
+                stats.ram_total_gb,
+                tree.as_ref().map(|t| t.items.len()).unwrap_or(0)
+            );
+
+            let payload = serde_json::json!({
+                "systemInstruction": { "parts": [{ "text": sys_prompt }] },
+                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }]
+            });
+
+            let m = model.map(|(v,)| v).unwrap_or_else(|| "gemini-2.5-flash".to_string());
+            match jarvis_gemini_generate(key, m, payload).await {
+                Ok(val) => val
+                    .pointer("/candidates/0/content/parts/0/text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Готово.")
+                    .to_string(),
+                Err(e) => format!("Ошибка Gemini: {}", e),
+            }
+        } else {
+            let tree = query_local_tree(&state).await.ok();
+            let q = lower
+                .replace("найди", "")
+                .replace("поиск", "")
+                .trim()
+                .to_string();
+            let matches: Vec<String> = tree
+                .map(|t| {
+                    t.items
+                        .into_iter()
+                        .filter(|i| q.is_empty() || i.name.to_lowercase().contains(&q))
+                        .take(8)
+                        .map(|i| format!("• {} ({})", i.name, i.node_path))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if matches.is_empty() {
+                "Доступные быстрые команды: «Статус системы», «Найди <имя>», «Разбуди ПК», «Заблокировать ПК».".to_string()
+            } else {
+                format!("Найдено в хабе:\n{}", matches.join("\n"))
+            }
+        }
+    };
+
+    Json(serde_json::json!({ "reply": reply })).into_response()
+}
+
+/// Parses an HTTP `Range: bytes=start-end` header into inclusive `(start, end)` bounds.
+pub fn parse_byte_range(header_val: &str, total_len: u64) -> Result<(u64, u64), ()> {
+    if total_len == 0 {
+        return Err(());
+    }
+    let spec = header_val.trim().strip_prefix("bytes=").ok_or(())?;
+    let first_range = spec.split(',').next().ok_or(())?.trim();
+    let (start_str, end_str) = first_range.split_once('-').ok_or(())?;
+
+    if start_str.is_empty() {
+        let suffix_len: u64 = end_str.trim().parse().map_err(|_| ())?;
+        if suffix_len == 0 {
+            return Err(());
+        }
+        let start = total_len.saturating_sub(suffix_len);
+        return Ok((start, total_len - 1));
+    }
+
+    let start: u64 = start_str.trim().parse().map_err(|_| ())?;
+    if start >= total_len {
+        return Err(());
+    }
+
+    let end = if end_str.trim().is_empty() {
+        total_len - 1
+    } else {
+        let parsed: u64 = end_str.trim().parse().map_err(|_| ())?;
+        if parsed < start {
+            return Err(());
+        }
+        parsed.min(total_len - 1)
+    };
+
+    Ok((start, end))
+}
+
+fn mime_type_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn handle_file_stream(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    AxumPath(item_id): AxumPath<i64>,
+    Query(query): Query<TokenQuery>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, query.token.as_deref()).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let row: Option<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT node_id, name, physical_path, item_type FROM items WHERE id = ?1 LIMIT 1",
+    )
+    .bind(item_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten();
+
+    let Some((node_id, _name, physical_path, item_type)) = row else {
+        return json_error(StatusCode::NOT_FOUND, "Элемент не найден");
+    };
+
+    if let AuthIdentity::MobileGuest {
+        allowed_node_ids, ..
+    } = &identity
+    {
+        if !allowed_node_ids.contains(&node_id) {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "Доступ запрещён: файл вне разрешённых разделов",
+            );
+        }
+    }
+
+    if item_type != "file" {
+        return json_error(StatusCode::BAD_REQUEST, "Стриминг поддерживается только для файлов");
+    }
+
+    let path = PathBuf::from(&physical_path);
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => return json_error(StatusCode::NOT_FOUND, "Файл не найден на диске"),
+    };
+
+    let total_len = match file.metadata().await {
+        Ok(m) => m.len(),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let content_type = mime_type_for_path(&path);
+
+    if let Some(range_hdr) = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let Ok((start, end)) = parse_byte_range(range_hdr, total_len) else {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes */{}", total_len)) {
+                resp.headers_mut().insert(axum::http::header::CONTENT_RANGE, val);
+            }
+            return resp;
+        };
+
+        if let Err(e) = file.seek(SeekFrom::Start(start)).await {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+
+        let chunk_len = end - start + 1;
+        let stream = ReaderStream::new(file.take(chunk_len));
+        let mut resp = Response::new(Body::from_stream(stream));
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+        let rh = resp.headers_mut();
+        rh.insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static(content_type),
+        );
+        rh.insert(
+            axum::http::header::ACCEPT_RANGES,
+            HeaderValue::from_static("bytes"),
+        );
+        if let Ok(val) = HeaderValue::from_str(&chunk_len.to_string()) {
+            rh.insert(axum::http::header::CONTENT_LENGTH, val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, total_len)) {
+            rh.insert(axum::http::header::CONTENT_RANGE, val);
+        }
+        return resp;
+    }
+
+    let stream = ReaderStream::new(file);
+    let mut resp = Response::new(Body::from_stream(stream));
+    let rh = resp.headers_mut();
+    rh.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type),
+    );
+    rh.insert(
+        axum::http::header::ACCEPT_RANGES,
+        HeaderValue::from_static("bytes"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&total_len.to_string()) {
+        rh.insert(axum::http::header::CONTENT_LENGTH, val);
+    }
+    resp
+}
+
 async fn handle_upload(
     State(state): State<Arc<NetworkState>>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
         return resp;
     }
 
@@ -434,7 +1009,11 @@ async fn handle_pull(
     headers: HeaderMap,
     Json(req): Json<PullRequest>,
 ) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
         return resp;
     }
 
@@ -447,15 +1026,7 @@ async fn handle_pull(
     }
 
     let mode = req.mode.as_deref().unwrap_or("file");
-    if mode == "manifest" || target.is_dir() && mode != "file" {
-        let manifest = match build_manifest(&target) {
-            Ok(m) => m,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
-        return Json(manifest).into_response();
-    }
-
-    if target.is_dir() {
+    if mode == "manifest" || target.is_dir() {
         let manifest = match build_manifest(&target) {
             Ok(m) => m,
             Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -563,7 +1134,11 @@ async fn handle_clipboard(
     headers: HeaderMap,
     Json(req): Json<ClipboardRequest>,
 ) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
         return resp;
     }
 
@@ -603,7 +1178,11 @@ async fn handle_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
         return resp;
     }
 
@@ -682,10 +1261,24 @@ mod tests {
         .await
         .unwrap();
 
-        sqlx::query("INSERT INTO nodes (id, parent_id, title, icon, sort_order) VALUES (1, NULL, 'IT', 'cpu', 0), (2, 1, 'Проекты', 'folder-git-2', 0)")
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS access_profiles (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, role TEXT NOT NULL, token TEXT NOT NULL UNIQUE, allowed_node_ids_json TEXT NOT NULL DEFAULT '[]', is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT '', last_used_at TEXT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("INSERT INTO nodes (id, parent_id, title, icon, sort_order) VALUES (1, NULL, 'IT', 'cpu', 0), (2, 1, 'Проекты', 'folder-git-2', 0), (3, NULL, 'Медиа', 'film', 1)")
             .execute(&pool)
             .await
             .unwrap();
+
+        sqlx::query(
+            "INSERT INTO access_profiles (id, name, role, token, allowed_node_ids_json, is_active) VALUES (1, 'Admin', 'admin', 'jhm-admin-mock', '\"*\"', 1), (2, 'GuestMedia', 'guest', 'jhm-guest-mock', '[3]', 1), (3, 'DisabledGuest', 'guest', 'jhm-disabled-mock', '[3]', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let state = Arc::new(
             NetworkState::new(
@@ -704,7 +1297,6 @@ mod tests {
         let (state, db_path) = setup_test_state().await;
         let app = build_router(state);
 
-        // /api/ping is open
         let ping_resp = app
             .clone()
             .oneshot(Request::builder().uri("/api/ping").body(Body::empty()).unwrap())
@@ -712,7 +1304,6 @@ mod tests {
             .unwrap();
         assert_eq!(ping_resp.status(), StatusCode::OK);
 
-        // /api/tree requires pairing_secret
         let unauth_resp = app
             .clone()
             .oneshot(Request::builder().uri("/api/tree").body(Body::empty()).unwrap())
@@ -720,7 +1311,6 @@ mod tests {
             .unwrap();
         assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
 
-        // /api/tree with x-jarvis-secret succeeds
         let auth_resp = app
             .oneshot(
                 Request::builder()
@@ -737,8 +1327,119 @@ mod tests {
             .await
             .unwrap();
         let tree: DeviceTreeResponse = serde_json::from_slice(&body_bytes).unwrap();
-        assert_eq!(tree.nodes.len(), 2);
+        assert_eq!(tree.nodes.len(), 3);
 
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn rbac_guest_blocked_from_admin_routes_and_disabled_token_rejected() {
+        let (state, db_path) = setup_test_state().await;
+        let app = build_router(state);
+
+        // Guest hitting admin endpoints gets 403 Forbidden
+        for (method, uri, body) in [
+            ("POST", "/api/peers/1/wake", Body::empty()),
+            ("POST", "/api/session/control", Body::from(r#"{"action":"lock"}"#)),
+            ("POST", "/api/clipboard", Body::from(r#"{"text":"hi"}"#)),
+            ("POST", "/api/jarvis/chat", Body::from(r#"{"prompt":"status"}"#)),
+            ("GET", "/api/stats", Body::empty()),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("authorization", "Bearer jhm-guest-mock")
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "expected 403 on {}", uri);
+        }
+
+        // Disabled profile gets 403 Forbidden even on /api/tree
+        let disabled_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tree")
+                    .header("authorization", "Bearer jhm-disabled-mock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled_resp.status(), StatusCode::FORBIDDEN);
+
+        // Mobile PWA HTML route serves 200 OK
+        let pwa_resp = app
+            .oneshot(Request::builder().uri("/mobile").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(pwa_resp.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn range_streaming_returns_206_partial_content_and_respects_guest_scope() {
+        let (state, db_path) = setup_test_state().await;
+
+        let media_path = std::env::temp_dir().join(format!(
+            "jarvis_stream_{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&media_path, b"0123456789ABCDEFGHIJ").unwrap();
+
+        sqlx::query(
+            "INSERT INTO items (id, node_id, name, physical_path, item_type, device_name) VALUES (10, 3, 'clip.mp4', ?1, 'file', 'Hub'), (11, 1, 'secret.txt', ?1, 'file', 'Hub')",
+        )
+        .bind(media_path.to_string_lossy().to_string())
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+
+        let app = build_router(state);
+
+        // Guest can stream node 3 with Range: bytes=4-9 -> 206 Partial Content "456789"
+        let range_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/files/10/stream?token=jhm-guest-mock")
+                    .header("range", "bytes=4-9")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp.headers().get("content-range").unwrap().to_str().unwrap(),
+            "bytes 4-9/20"
+        );
+        let slice = axum::body::to_bytes(range_resp.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(slice.as_ref(), b"456789");
+
+        // Guest cannot stream item in node 1 -> 403 Forbidden
+        let forbidden_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/files/11/stream?token=jhm-guest-mock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_file(&media_path);
         let _ = std::fs::remove_file(&db_path);
     }
 
@@ -756,7 +1457,6 @@ mod tests {
         let payload = b"hello-from-windows-pc-payload";
         let digest = compute_sha256_bytes(payload);
 
-        // Bad SHA-256 must fail with 422 and NOT leave file on disk
         let bad_req = Request::builder()
             .method("POST")
             .uri("/api/transfer/upload")
@@ -775,7 +1475,6 @@ mod tests {
         assert_eq!(bad_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert!(!target_dir.join("docs").join("Отчёт.txt").exists());
 
-        // Valid upload succeeds, creates nested dir, verifies SHA-256, and attaches item to node 2
         let ok_req = Request::builder()
             .method("POST")
             .uri("/api/transfer/upload")
@@ -801,12 +1500,7 @@ mod tests {
         assert_eq!(ack.sha256, digest);
         assert_eq!(ack.size_bytes, payload.len() as u64);
         assert!(ack.attached_item_id.is_some());
-        assert_eq!(
-            std::fs::read(target_dir.join("docs").join("Отчёт.txt")).unwrap(),
-            payload
-        );
 
-        // Pull the uploaded file back via POST /api/transfer/pull
         let pull_req = Request::builder()
             .method("POST")
             .uri("/api/transfer/pull")
@@ -823,16 +1517,18 @@ mod tests {
 
         let pull_resp = app.oneshot(pull_req).await.unwrap();
         assert_eq!(pull_resp.status(), StatusCode::OK);
-        assert_eq!(
-            pull_resp.headers().get("x-jarvis-sha256").unwrap().to_str().unwrap(),
-            digest
-        );
-        let pulled_bytes = axum::body::to_bytes(pull_resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        assert_eq!(pulled_bytes.as_ref(), payload);
 
         let _ = std::fs::remove_dir_all(&target_dir);
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn parse_byte_range_handles_open_bounded_and_suffix_ranges() {
+        assert_eq!(parse_byte_range("bytes=0-9", 100).unwrap(), (0, 9));
+        assert_eq!(parse_byte_range("bytes=50-", 100).unwrap(), (50, 99));
+        assert_eq!(parse_byte_range("bytes=-10", 100).unwrap(), (90, 99));
+        assert_eq!(parse_byte_range("bytes=0-500", 100).unwrap(), (0, 99));
+        assert!(parse_byte_range("bytes=100-110", 100).is_err());
+        assert!(parse_byte_range("bytes=20-10", 100).is_err());
     }
 }

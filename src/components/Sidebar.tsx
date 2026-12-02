@@ -5,17 +5,21 @@ import {
   ClipboardPaste,
   FolderPlus,
   Laptop,
+  Lock,
   Pencil,
   Plus,
+  QrCode,
   Radio,
   RefreshCw,
   Search,
   Settings2,
   Sparkles,
   Trash2,
+  UserCheck,
   Wifi,
   WifiOff,
   X,
+  Zap,
 } from "lucide-react";
 import { useJarvisStore } from "../store/useJarvisStore";
 import type { NodeRecord, NodeTree } from "../types";
@@ -48,8 +52,10 @@ function collectSubtreeIds(node: NodeTree): number[] {
 
 export function Sidebar({
   onOpenNetworkModal,
+  onOpenMobileAccessModal,
 }: {
   onOpenNetworkModal: () => void;
+  onOpenMobileAccessModal: () => void;
 }) {
   const {
     deviceInfo,
@@ -70,6 +76,8 @@ export function Sidebar({
     removeNodeById,
     syncActivePeer,
     sendClipboard,
+    wakeActivePeer,
+    runPeerSessionAction,
   } = useJarvisStore();
 
   const [nodeModal, setNodeModal] = useState<{
@@ -358,6 +366,42 @@ export function Sidebar({
                   Буфер на {activePeer.device_name}
                 </span>
               </button>
+
+              <div className="grid grid-cols-3 gap-1">
+                <button
+                  type="button"
+                  onClick={() => void wakeActivePeer(activePeer.id)}
+                  title="Разбудить ПК (Wake-on-LAN)"
+                  className="inline-flex items-center justify-center gap-1 py-1 rounded text-[10px] font-medium bg-[#0B0D10] hover:bg-emerald-500/15 border border-[#1F2430] hover:border-emerald-500/35 text-emerald-300 transition-colors"
+                >
+                  <Zap className="w-3 h-3" />
+                  WoL
+                </button>
+                <button
+                  type="button"
+                  disabled={!peerOnline}
+                  onClick={() =>
+                    void runPeerSessionAction(activePeer.id, "unlock_kids", 60)
+                  }
+                  title="Открыть Kids на 60 минут"
+                  className="inline-flex items-center justify-center gap-1 py-1 rounded text-[10px] font-medium bg-[#0B0D10] hover:bg-sky-500/15 border border-[#1F2430] text-sky-300 disabled:opacity-40 transition-colors"
+                >
+                  <UserCheck className="w-3 h-3" />
+                  Kids
+                </button>
+                <button
+                  type="button"
+                  disabled={!peerOnline}
+                  onClick={() =>
+                    void runPeerSessionAction(activePeer.id, "lock")
+                  }
+                  title="Заблокировать экран ПК"
+                  className="inline-flex items-center justify-center gap-1 py-1 rounded text-[10px] font-medium bg-[#0B0D10] hover:bg-rose-500/15 border border-[#1F2430] text-rose-300 disabled:opacity-40 transition-colors"
+                >
+                  <Lock className="w-3 h-3" />
+                  Блок
+                </button>
+              </div>
             </>
           ) : (
             <button
@@ -369,6 +413,15 @@ export function Sidebar({
               Подключить второй ПК
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={onOpenMobileAccessModal}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium bg-[#0B0D10] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 transition-colors"
+          >
+            <QrCode className="w-3 h-3 text-sky-400" />
+            Мобильный пульт (QR)
+          </button>
         </div>
 
         {/* Global Search */}

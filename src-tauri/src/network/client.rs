@@ -14,12 +14,15 @@ use walkdir::WalkDir;
 
 use crate::commands::device::get_device_info;
 use crate::db::default_transfer_dir;
+use crate::system::session::{execute_session_control, SessionControlRequest, SessionControlResult};
+use crate::system::wol::{parse_mac_address, send_magic_packet};
 
 use super::protocol::{
     compute_sha256_file, decode_header_value, encode_header_value, sanitize_relative_path,
     verify_sha256, ClipboardRequest, DeviceTreeResponse, DiscoveredPeer, FolderManifestResponse,
     PingResponse, PullRequest, TransferProgressEvent, UploadAckResponse,
 };
+use super::rbac::generate_mobile_token;
 use super::NetworkState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +36,20 @@ pub struct PeerSummary {
     pub pairing_secret: String,
     pub status: String,
     pub last_seen_at: String,
+    pub mac_address: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessProfileDto {
+    pub id: i64,
+    pub name: String,
+    pub role: String,
+    pub token: String,
+    pub allowed_node_ids_json: String,
+    pub is_active: bool,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -285,6 +302,7 @@ pub async fn connect_peer_manual(
     ip: String,
     port: Option<u16>,
     pairing_secret: String,
+    mac_address: Option<String>,
 ) -> Result<PeerSummary, String> {
     let clean_ip = ip.trim().to_string();
     if clean_ip.is_empty() {
@@ -295,6 +313,14 @@ pub async fn connect_peer_manual(
         state.get_pairing_secret().await
     } else {
         pairing_secret.trim().to_string()
+    };
+
+    let clean_mac = match mac_address.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => {
+            parse_mac_address(m)?;
+            Some(m.to_uppercase())
+        }
+        None => None,
     };
 
     let client = http_client();
@@ -316,14 +342,15 @@ pub async fn connect_peer_manual(
 
     let now = Utc::now().to_rfc3339();
     sqlx::query(
-        "INSERT INTO peers (device_name, os, last_ip, port, pairing_secret, status, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'online', ?6)
+        "INSERT INTO peers (device_name, os, last_ip, port, pairing_secret, status, last_seen_at, mac_address)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'online', ?6, ?7)
          ON CONFLICT(last_ip, port) DO UPDATE SET
            device_name = excluded.device_name,
            os = excluded.os,
            pairing_secret = excluded.pairing_secret,
            status = 'online',
-           last_seen_at = excluded.last_seen_at",
+           last_seen_at = excluded.last_seen_at,
+           mac_address = COALESCE(excluded.mac_address, peers.mac_address)",
     )
     .bind(&ping.hostname)
     .bind(&ping.os)
@@ -331,12 +358,13 @@ pub async fn connect_peer_manual(
     .bind(target_port as i64)
     .bind(&clean_secret)
     .bind(&now)
+    .bind(&clean_mac)
     .execute(&state.db_pool)
     .await
     .map_err(|e| format!("Не удалось сохранить пир в БД: {}", e))?;
 
-    let (peer_id,): (i64,) = sqlx::query_as(
-        "SELECT id FROM peers WHERE last_ip = ?1 AND port = ?2 LIMIT 1",
+    let (peer_id, saved_mac): (i64, Option<String>) = sqlx::query_as(
+        "SELECT id, mac_address FROM peers WHERE last_ip = ?1 AND port = ?2 LIMIT 1",
     )
     .bind(&clean_ip)
     .bind(target_port as i64)
@@ -356,6 +384,7 @@ pub async fn connect_peer_manual(
         pairing_secret: clean_secret,
         status: "online".to_string(),
         last_seen_at: now,
+        mac_address: saved_mac,
     })
 }
 
@@ -364,15 +393,15 @@ pub async fn sync_peer(
     state: State<'_, Arc<NetworkState>>,
     peer_id: i64,
 ) -> Result<PeerSummary, String> {
-    let row: (String, String, String, i64, String, String) = sqlx::query_as(
-        "SELECT device_name, os, last_ip, port, pairing_secret, last_seen_at FROM peers WHERE id = ?1",
+    let row: (String, String, String, i64, String, String, Option<String>) = sqlx::query_as(
+        "SELECT device_name, os, last_ip, port, pairing_secret, last_seen_at, mac_address FROM peers WHERE id = ?1",
     )
     .bind(peer_id)
     .fetch_one(&state.db_pool)
     .await
     .map_err(|_| "Устройство не найдено в базе".to_string())?;
 
-    let (device_name, os, ip, port, secret, _last_seen_at) = row;
+    let (device_name, os, ip, port, secret, _last_seen_at, mac_address) = row;
     let effective_secret = if secret.trim().is_empty() {
         state.get_pairing_secret().await
     } else {
@@ -391,6 +420,7 @@ pub async fn sync_peer(
                 pairing_secret: effective_secret,
                 status: "online".to_string(),
                 last_seen_at: Utc::now().to_rfc3339(),
+                mac_address,
             })
         }
         Err(err) => {
@@ -991,4 +1021,218 @@ fn compute_percent(done: u64, total: u64) -> f64 {
     } else {
         ((done as f64 / total as f64) * 100.0).min(100.0)
     }
+}
+
+#[tauri::command]
+pub async fn update_peer_mac(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: i64,
+    mac_address: String,
+) -> Result<(), String> {
+    let trimmed = mac_address.trim();
+    let stored = if trimmed.is_empty() {
+        None
+    } else {
+        parse_mac_address(trimmed)?;
+        Some(trimmed.to_uppercase())
+    };
+
+    sqlx::query("UPDATE peers SET mac_address = ?1 WHERE id = ?2")
+        .bind(&stored)
+        .bind(peer_id)
+        .execute(&state.db_pool)
+        .await
+        .map_err(|e| format!("Не удалось обновить MAC-адрес: {}", e))?;
+
+    state.emit_event("peers-updated", peer_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn wake_peer(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: i64,
+) -> Result<String, String> {
+    let row: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT device_name, last_ip, mac_address FROM peers WHERE id = ?1 LIMIT 1",
+    )
+    .bind(peer_id)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|_| "Устройство не найдено в базе".to_string())?;
+
+    let (device_name, last_ip, mac_opt) = row;
+    let mac = mac_opt
+        .filter(|m| !m.trim().is_empty())
+        .ok_or_else(|| format!("У устройства {} не задан MAC-адрес", device_name))?;
+
+    send_magic_packet(&mac, Some(&last_ip))?;
+    Ok(format!("Magic Packet отправлен на {} ({})", device_name, mac))
+}
+
+#[tauri::command]
+pub async fn control_local_session(
+    action: String,
+    duration_minutes: Option<u64>,
+    kids_username: Option<String>,
+) -> Result<SessionControlResult, String> {
+    execute_session_control(SessionControlRequest {
+        action,
+        duration_minutes,
+        kids_username,
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn control_peer_session(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: i64,
+    action: String,
+    duration_minutes: Option<u64>,
+    kids_username: Option<String>,
+) -> Result<SessionControlResult, String> {
+    let (ip, port, secret): (String, i64, String) = sqlx::query_as(
+        "SELECT last_ip, port, pairing_secret FROM peers WHERE id = ?1 LIMIT 1",
+    )
+    .bind(peer_id)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|_| "Устройство не найдено".to_string())?;
+
+    let effective_secret = if secret.trim().is_empty() {
+        state.get_pairing_secret().await
+    } else {
+        secret
+    };
+
+    let url = format!("http://{}:{}/api/session/control", ip, port);
+    let resp = http_client()
+        .post(&url)
+        .header("x-jarvis-secret", &effective_secret)
+        .json(&SessionControlRequest {
+            action,
+            duration_minutes,
+            kids_username,
+        })
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка связи с удалённым ПК: {}", e))?;
+
+    if !resp.status().is_success() {
+        let err_txt = resp.text().await.unwrap_or_default();
+        return Err(format!("Удалённый ПК отклонил команду: {}", err_txt));
+    }
+
+    resp.json::<SessionControlResult>()
+        .await
+        .map_err(|e| format!("Некорректный ответ сессии: {}", e))
+}
+
+#[tauri::command]
+pub async fn list_access_profiles(
+    state: State<'_, Arc<NetworkState>>,
+) -> Result<Vec<AccessProfileDto>, String> {
+    let rows: Vec<(i64, String, String, String, String, i64, String, Option<String>)> =
+        sqlx::query_as(
+            "SELECT id, name, role, token, allowed_node_ids_json, is_active, created_at, last_used_at FROM access_profiles ORDER BY id ASC",
+        )
+        .fetch_all(&state.db_pool)
+        .await
+        .map_err(|e| format!("Ошибка чтения профилей доступа: {}", e))?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, name, role, token, allowed_node_ids_json, is_active, created_at, last_used_at)| {
+                AccessProfileDto {
+                    id,
+                    name,
+                    role,
+                    token,
+                    allowed_node_ids_json,
+                    is_active: is_active != 0,
+                    created_at,
+                    last_used_at,
+                }
+            },
+        )
+        .collect())
+}
+
+#[tauri::command]
+pub async fn create_access_profile(
+    state: State<'_, Arc<NetworkState>>,
+    name: String,
+    role: String,
+    allowed_node_ids: Vec<i64>,
+) -> Result<AccessProfileDto, String> {
+    let clean_name = name.trim().to_string();
+    if clean_name.is_empty() {
+        return Err("Введите название профиля".to_string());
+    }
+    let normalized_role = match role.trim().to_lowercase().as_str() {
+        "admin" => "admin",
+        "guest" => "guest",
+        other => return Err(format!("Некорректная роль '{}'", other)),
+    };
+
+    let token = generate_mobile_token();
+    let allowed_json = if normalized_role == "admin" {
+        "\"*\"".to_string()
+    } else {
+        serde_json::to_string(&allowed_node_ids).unwrap_or_else(|_| "[]".to_string())
+    };
+    let now = Utc::now().to_rfc3339();
+
+    let res = sqlx::query(
+        "INSERT INTO access_profiles (name, role, token, allowed_node_ids_json, is_active, created_at) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+    )
+    .bind(&clean_name)
+    .bind(normalized_role)
+    .bind(&token)
+    .bind(&allowed_json)
+    .bind(&now)
+    .execute(&state.db_pool)
+    .await
+    .map_err(|e| format!("Ошибка создания профиля доступа: {}", e))?;
+
+    Ok(AccessProfileDto {
+        id: res.last_insert_rowid(),
+        name: clean_name,
+        role: normalized_role.to_string(),
+        token,
+        allowed_node_ids_json: allowed_json,
+        is_active: true,
+        created_at: now,
+        last_used_at: None,
+    })
+}
+
+#[tauri::command]
+pub async fn toggle_access_profile(
+    state: State<'_, Arc<NetworkState>>,
+    id: i64,
+    is_active: bool,
+) -> Result<(), String> {
+    sqlx::query("UPDATE access_profiles SET is_active = ?1 WHERE id = ?2")
+        .bind(if is_active { 1 } else { 0 })
+        .bind(id)
+        .execute(&state.db_pool)
+        .await
+        .map_err(|e| format!("Ошибка обновления статуса профиля: {}", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_access_profile(
+    state: State<'_, Arc<NetworkState>>,
+    id: i64,
+) -> Result<(), String> {
+    sqlx::query("DELETE FROM access_profiles WHERE id = ?1")
+        .bind(id)
+        .execute(&state.db_pool)
+        .await
+        .map_err(|e| format!("Ошибка удаления профиля: {}", e))?;
+    Ok(())
 }

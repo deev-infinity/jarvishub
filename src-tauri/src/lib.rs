@@ -2,6 +2,9 @@ mod commands;
 mod db;
 mod models;
 mod network;
+mod system;
+
+use std::sync::Arc;
 
 use tauri::Manager;
 
@@ -10,10 +13,14 @@ use commands::fs_ops::{inspect_path, open_in_editor, open_in_system, open_in_ter
 use commands::jarvis::{create_note_file, jarvis_gemini_generate};
 use db::{get_db_url, get_default_transfer_dir};
 use network::client::{
-    connect_peer_manual, copy_to_clipboard, fetch_peer_remote_tree, get_network_settings,
-    list_discovered_peers, notify_peers_tree_changed, pull_from_peer, send_clipboard_to_peer,
-    sync_peer, transfer_to_peer, update_network_settings,
+    connect_peer_manual, control_local_session, control_peer_session, copy_to_clipboard,
+    create_access_profile, delete_access_profile, fetch_peer_remote_tree, get_network_settings,
+    list_access_profiles, list_discovered_peers, notify_peers_tree_changed, pull_from_peer,
+    send_clipboard_to_peer, sync_peer, toggle_access_profile, transfer_to_peer,
+    update_network_settings, update_peer_mac, wake_peer,
 };
+use system::monitor::get_hardware_stats;
+use system::tray::{handle_window_close_to_tray, setup_tray};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -35,10 +42,16 @@ pub fn run() {
             )
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
+            app.manage(Arc::clone(&network_state.hardware_monitor));
             app.manage(network_state);
+
+            if let Err(err) = setup_tray(app.handle()) {
+                eprintln!("[JarvisHub Tray] setup error: {}", err);
+            }
 
             Ok(())
         })
+        .on_window_event(handle_window_close_to_tray)
         .invoke_handler(tauri::generate_handler![
             get_device_info,
             get_db_url,
@@ -60,6 +73,15 @@ pub fn run() {
             pull_from_peer,
             create_note_file,
             jarvis_gemini_generate,
+            update_peer_mac,
+            wake_peer,
+            control_local_session,
+            control_peer_session,
+            get_hardware_stats,
+            list_access_profiles,
+            create_access_profile,
+            toggle_access_profile,
+            delete_access_profile,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

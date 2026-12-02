@@ -2,6 +2,8 @@ import { useJarvisStore } from "../store/useJarvisStore";
 import type { JarvisMessageRecord, JarvisToolCallLog } from "../types";
 import { getSetting, insertItem } from "./database";
 import {
+  controlLocalSession,
+  controlPeerSession,
   createNoteFile,
   jarvisGeminiGenerate,
   notifyPeersTreeChanged,
@@ -10,6 +12,7 @@ import {
   openInTerminal,
   sendClipboardToPeer,
   transferToPeer,
+  wakePeer,
 } from "./tauri";
 
 interface GeminiPart {
@@ -139,6 +142,54 @@ const TOOL_DECLARATIONS = [
     parameters: {
       type: "OBJECT",
       properties: {},
+    },
+  },
+  {
+    name: "wake_pc",
+    description:
+      "Разбудить второй компьютер по локальной сети через Wake-on-LAN (Magic Packet).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        peer_id: {
+          type: "INTEGER",
+          description: "Необязательный ID пира. Если не указан, используется активный второй ПК.",
+        },
+      },
+    },
+  },
+  {
+    name: "lock_pc",
+    description:
+      "Мгновенно заблокировать экран компьютера (текущего или удалённого второго ПК).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        target: {
+          type: "STRING",
+          enum: ["peer", "local"],
+          description: "Кого заблокировать: peer (второй ПК, по умолчанию) или local (этот ПК).",
+        },
+      },
+    },
+  },
+  {
+    name: "unlock_kids_session",
+    description:
+      "Открыть детский/гостевой аккаунт Kids с опциональным таймером автоматической блокировки экрана.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        duration_minutes: {
+          type: "INTEGER",
+          description: "Время в минутах (например 30, 60, 120) до автоматической блокировки экрана.",
+        },
+        target: {
+          type: "STRING",
+          enum: ["peer", "local"],
+          description: "На каком ПК открыть сессию Kids (peer или local).",
+        },
+      },
     },
   },
 ];
@@ -438,8 +489,10 @@ async function executeTool(
             os: p.os,
             ip: p.last_ip,
             status: p.status,
+            macAddress: p.mac_address ?? null,
           })),
           remoteCachedItemsCount: store.remoteItems.length,
+          hardwareStats: store.hardwareStats,
         };
         return {
           output: summary,
@@ -449,6 +502,56 @@ async function executeTool(
             resultSummary: `Локально ${store.items.length} элем., пиров ${store.peers.length}`,
             ok: true,
           },
+        };
+      }
+
+      case "wake_pc": {
+        const requestedId = args.peer_id ? Number(args.peer_id) : null;
+        const peer =
+          (requestedId ? store.peers.find((p) => p.id === requestedId) : null) ??
+          store.peers.find((p) => p.id === store.activePeerId) ??
+          store.peers[0];
+        if (!peer) {
+          throw new Error("В сети нет сохранённых устройств.");
+        }
+        const msg = await wakePeer(peer.id);
+        return {
+          output: { ok: true, message: msg },
+          log: { name, args, resultSummary: msg, ok: true },
+        };
+      }
+
+      case "lock_pc": {
+        const target = String(args.target ?? "peer").toLowerCase();
+        const peer =
+          store.peers.find((p) => p.id === store.activePeerId) ?? store.peers[0];
+        const res =
+          target === "local" || !peer || peer.status !== "online"
+            ? await controlLocalSession("lock")
+            : await controlPeerSession(peer.id, "lock");
+
+        return {
+          output: { ok: res.ok, message: res.message },
+          log: { name, args, resultSummary: res.message, ok: res.ok },
+        };
+      }
+
+      case "unlock_kids_session": {
+        const mins =
+          args.duration_minutes !== undefined && args.duration_minutes !== null
+            ? Number(args.duration_minutes)
+            : 60;
+        const target = String(args.target ?? "peer").toLowerCase();
+        const peer =
+          store.peers.find((p) => p.id === store.activePeerId) ?? store.peers[0];
+        const res =
+          target === "local" || !peer || peer.status !== "online"
+            ? await controlLocalSession("unlock_kids", mins, "Kids")
+            : await controlPeerSession(peer.id, "unlock_kids", mins, "Kids");
+
+        return {
+          output: { ok: res.ok, message: res.message, lockAt: res.lockAt ?? null },
+          log: { name, args, resultSummary: res.message, ok: res.ok },
         };
       }
 
@@ -656,6 +759,46 @@ async function runOfflineCommand(userText: string): Promise<AgentTurnResult> {
     };
   }
 
+  // 7. Wake-on-LAN / Lock / Kids session
+  if (/^(?:разбуди|включи|пробуди|wake)\b/i.test(lower)) {
+    const { output, log } = await executeTool("wake_pc", {});
+    return {
+      replyText: output.ok
+        ? String(output.message)
+        : `Не удалось разбудить ПК: ${String(output.error ?? "")}`,
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
+  if (/^(?:заблокируй|блокируй|lock)\b/i.test(lower)) {
+    const target = lower.includes("этот") || lower.includes("mac") ? "local" : "peer";
+    const { output, log } = await executeTool("lock_pc", { target });
+    return {
+      replyText: output.ok
+        ? String(output.message)
+        : `Ошибка блокировки: ${String(output.error ?? "")}`,
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
+  const kidsMatch = lower.match(/(?:kids|детск|гостев).*?(\d+)?/i);
+  if (kidsMatch && (lower.includes("открой") || lower.includes("включи") || lower.includes("unlock"))) {
+    const mins = kidsMatch[1] ? Number.parseInt(kidsMatch[1], 10) : 60;
+    const { output, log } = await executeTool("unlock_kids_session", {
+      duration_minutes: mins,
+      target: "peer",
+    });
+    return {
+      replyText: output.ok
+        ? String(output.message)
+        : `Ошибка открытия Kids: ${String(output.error ?? "")}`,
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
   return {
     replyText:
       "API-ключ Gemini не задан, активен локальный offline-режим. Доступные быстрые команды:\n" +
@@ -664,6 +807,7 @@ async function runOfflineCommand(userText: string): Promise<AgentTurnResult> {
       "• «открой <имя> [в cursor | в vscode | в терминале]»\n" +
       "• «заметка: <заголовок> | <текст>»\n" +
       "• «перенеси <имя файла/папки>»\n" +
+      "• «разбуди пк» / «заблокируй пк» / «открой kids на 60 минут»\n" +
       "• «буфер: <текст>»",
     toolCalls: [],
     usedOfflineFallback: true,
