@@ -187,6 +187,10 @@ export async function jarvisGeminiGenerate(
   });
 }
 
+export async function jarvisResolveLiveModel(apiKey: string): Promise<string> {
+  return invoke<string>("jarvis_resolve_live_model", { apiKey });
+}
+
 export async function updatePeerMac(
   peerId: number,
   macAddress: string

@@ -58,7 +58,7 @@ export interface AgentTurnResult {
   usedOfflineFallback: boolean;
 }
 
-const TOOL_DECLARATIONS = [
+export const TOOL_DECLARATIONS = [
   {
     name: "search_items",
     description:
@@ -425,7 +425,7 @@ const TOOL_DECLARATIONS = [
   },
 ];
 
-function buildSystemInstruction(): string {
+export function buildSystemInstruction(): string {
   const state = useJarvisStore.getState();
   const nodeMap = new Map(state.nodes.map((n) => [n.id, n]));
 
@@ -499,7 +499,7 @@ function buildSystemInstruction(): string {
   ].join("\n\n");
 }
 
-async function executeTool(
+export async function executeTool(
   name: string,
   args: Record<string, unknown>
 ): Promise<{ output: Record<string, unknown>; log: JarvisToolCallLog }> {

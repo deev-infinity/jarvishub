@@ -46,6 +46,7 @@ import type {
   ItemRecord,
   ItemType,
   JarvisMessageRecord,
+  JarvisToolCallLog,
   MainSectionView,
   NetworkSettings,
   NodeRecord,
@@ -85,7 +86,7 @@ interface JarvisState {
   jarvisMessages: JarvisMessageRecord[];
   jarvisPanelMode: JarvisPanelMode;
   jarvisThinking: boolean;
-  jarvisVoiceUri: string;
+  jarvisLiveVoice: string;
 
   hardwareStats: HardwareStats | null;
   accessProfiles: AccessProfile[];
@@ -155,7 +156,12 @@ interface JarvisState {
 
   setJarvisPanelMode: (mode: JarvisPanelMode) => void;
   toggleJarvisFullscreen: () => void;
-  setJarvisVoiceUri: (voiceUri: string) => void;
+  setJarvisLiveVoice: (voice: string) => void;
+  appendJarvisExchange: (
+    role: "user" | "assistant",
+    content: string,
+    toolCalls?: JarvisToolCallLog[]
+  ) => Promise<void>;
   sendJarvisPrompt: (text: string) => Promise<string | null>;
   clearJarvisHistory: () => Promise<void>;
   requestFileEditConfirmation: (
@@ -207,7 +213,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   jarvisMessages: [],
   jarvisPanelMode: "dock",
   jarvisThinking: false,
-  jarvisVoiceUri: "",
+  jarvisLiveVoice: "Charon",
 
   hardwareStats: null,
   accessProfiles: [],
@@ -255,7 +261,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         hardwareStats,
         accessProfiles,
         projects,
-        savedVoiceUri,
+        savedLiveVoice,
       ] = await Promise.all([
         fetchAllNodes(),
         fetchAllItems(),
@@ -266,7 +272,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         getHardwareStats().catch(() => null),
         listAccessProfiles().catch(() => []),
         listProjects().catch(() => []),
-        getSetting("jarvis_voice_uri").catch(() => null),
+        getSetting("gemini_live_voice").catch(() => null),
       ]);
 
       const rootIds = nodes
@@ -295,7 +301,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         hardwareStats,
         accessProfiles,
         projects,
-        jarvisVoiceUri: savedVoiceUri?.trim() ?? "",
+        jarvisLiveVoice: savedLiveVoice?.trim() || "Charon",
         expandedNodeIds: rootIds,
         selectedNodeId: initialSelected,
         isInitialized: true,
@@ -846,8 +852,24 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
     }
   },
 
-  setJarvisVoiceUri: (voiceUri) => {
-    set({ jarvisVoiceUri: voiceUri });
+  setJarvisLiveVoice: (voice) => {
+    set({ jarvisLiveVoice: voice.trim() || "Charon" });
+  },
+
+  appendJarvisExchange: async (role, content, toolCalls = []) => {
+    const clean = content.trim();
+    if (!clean) return;
+    try {
+      await insertJarvisMessage(role, clean, toolCalls);
+      const updated = await fetchJarvisMessages();
+      set({ jarvisMessages: updated });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Не удалось сохранить реплику",
+        description: extractErrorMessage(err),
+      });
+    }
   },
 
   clearJarvisHistory: async () => {

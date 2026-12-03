@@ -10,17 +10,16 @@ import {
   Minimize2,
   PanelRightClose,
   PanelRightOpen,
+  Radio,
   Send,
   Settings2,
   Sparkles,
   Square,
   Trash2,
-  Volume2,
-  VolumeX,
   Wrench,
   XCircle,
 } from "lucide-react";
-import { useJarvisVoice } from "../../hooks/useJarvisVoice";
+import { useGeminiLive } from "../../hooks/useGeminiLive";
 import {
   copyToClipboard,
   readActiveBrowserTab,
@@ -42,58 +41,44 @@ export function JarvisPanel() {
     jarvisMessages,
     jarvisPanelMode,
     jarvisThinking,
+    jarvisLiveVoice,
     pendingFileEdit,
     setJarvisPanelMode,
     toggleJarvisFullscreen,
     sendJarvisPrompt,
+    appendJarvisExchange,
     clearJarvisHistory,
     resolveFileEditConfirmation,
     pushToast,
   } = useJarvisStore();
 
   const [input, setInput] = useState("");
-  const [voiceEnabled, setVoiceEnabled] = useState(true);
-  const [lang, setLang] = useState<"ru-RU" | "en-US">("ru-RU");
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const handleSubmitPrompt = useCallback(
-    async (rawText: string, speakFn: (t: string) => void) => {
+    async (rawText: string) => {
       const clean = rawText.trim();
       if (!clean) return;
       setInput("");
-      const reply = await sendJarvisPrompt(clean);
-      if (reply) {
-        speakFn(reply);
-      }
+      await sendJarvisPrompt(clean);
     },
     [sendJarvisPrompt]
   );
 
-  // Ref wrapper so STT callback always triggers latest speak function cleanly
-  const speakProxyRef = useRef<(t: string) => void>(() => undefined);
-
-  const jarvisVoiceUri = useJarvisStore((s) => s.jarvisVoiceUri);
-  const voice = useJarvisVoice({
-    lang,
-    voiceEnabled,
-    preferredVoiceUri: jarvisVoiceUri,
-    onTranscriptFinal: (transcript) => {
-      void handleSubmitPrompt(transcript, speakProxyRef.current);
-    },
-    onSpeechError: (msg) => {
+  const live = useGeminiLive({
+    voiceName: jarvisLiveVoice,
+    onCommitMessage: appendJarvisExchange,
+    onError: (msg) => {
       pushToast({
         type: "warning",
-        title: "Голосовой ввод",
+        title: "Gemini Live",
         description: msg,
       });
-      inputRef.current?.focus();
     },
   });
-
-  speakProxyRef.current = voice.speak;
 
   const handleClipboardAction = async (
     actionLabel: "Перевести" | "Выжимка" | "Ответить" | "Разобрать код"
@@ -110,7 +95,7 @@ export function JarvisPanel() {
         Ответить: `Подготовь вежливый, чёткий и готовый к отправке ответ на следующее сообщение:\n\n${clip}`,
         "Разобрать код": `Разбери этот фрагмент кода/ошибки из буфера, объясни суть и предложи исправление:\n\n${clip}`,
       };
-      await handleSubmitPrompt(promptMap[actionLabel], voice.speak);
+      await handleSubmitPrompt(promptMap[actionLabel]);
     } catch (err) {
       pushToast({
         type: "error",
@@ -133,7 +118,7 @@ export function JarvisPanel() {
       ]
         .filter(Boolean)
         .join("\n");
-      await handleSubmitPrompt(prompt, voice.speak);
+      await handleSubmitPrompt(prompt);
     } catch (err) {
       pushToast({
         type: "warning",
@@ -145,7 +130,13 @@ export function JarvisPanel() {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [jarvisMessages, jarvisThinking, jarvisPanelMode]);
+  }, [
+    jarvisMessages,
+    jarvisThinking,
+    jarvisPanelMode,
+    live.liveUserText,
+    live.liveModelText,
+  ]);
 
   // Global Cmd+J / Ctrl+J shortcut for Fullscreen "Пульт Джарвиса"
   useEffect(() => {
@@ -161,13 +152,14 @@ export function JarvisPanel() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [jarvisPanelMode, setJarvisPanelMode, toggleJarvisFullscreen]);
 
-  const coreState: JarvisCoreState = jarvisThinking
-    ? "thinking"
-    : voice.isListening
-    ? "listening"
-    : voice.isSpeaking
-    ? "speaking"
-    : "idle";
+  const coreState: JarvisCoreState =
+    jarvisThinking || live.isConnecting
+      ? "thinking"
+      : live.isSpeaking
+      ? "speaking"
+      : live.isListening
+      ? "listening"
+      : "idle";
 
   if (jarvisPanelMode === "collapsed") {
     return (
@@ -198,15 +190,23 @@ export function JarvisPanel() {
 
         <button
           type="button"
-          onClick={voice.startListening}
-          title="Голосовая команда"
+          onClick={live.toggleSession}
+          title={
+            live.isActive
+              ? "Завершить Gemini Live"
+              : `Запустить Gemini Live (${jarvisLiveVoice})`
+          }
           className={`p-2 rounded-lg border transition-colors ${
-            voice.isListening
+            live.isActive
               ? "bg-cyan-500/20 border-cyan-400 text-cyan-300 animate-pulse"
               : "bg-[#12151C] border-[#1F2430] text-slate-400 hover:text-sky-300"
           }`}
         >
-          <Mic className="w-4 h-4" />
+          {live.isActive ? (
+            <Square className="w-4 h-4" />
+          ) : (
+            <Mic className="w-4 h-4" />
+          )}
         </button>
       </aside>
     );
@@ -231,45 +231,27 @@ export function JarvisPanel() {
               {isFullscreen ? "Пульт Джарвиса" : "Джарвис Ассистент"}
             </h2>
             <p className="text-[10px] text-slate-500 font-mono">
-              {isFullscreen ? "Fullscreen HUD • Esc" : "⌘J / Ctrl+J"}
+              {live.isActive
+                ? `LIVE • ${jarvisLiveVoice}`
+                : isFullscreen
+                ? "Fullscreen HUD • Esc"
+                : "Текстовый режим • ⌘J"}
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setLang((l) => (l === "ru-RU" ? "en-US" : "ru-RU"))}
-            title="Язык распознавания речи"
-            className="px-1.5 py-1 rounded-md text-[10px] font-mono bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-300"
-          >
-            {lang === "ru-RU" ? "RU" : "EN"}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              if (voiceEnabled) voice.stopSpeaking();
-              setVoiceEnabled((v) => !v);
-            }}
-            title={voiceEnabled ? "Голос Вкл (нажмите, чтобы выключить)" : "Голос Выкл"}
-            className={`p-1.5 rounded-md border transition-colors ${
-              voiceEnabled
-                ? "bg-sky-500/15 border-sky-500/35 text-sky-300"
-                : "bg-[#12151C] border-[#1F2430] text-slate-500 hover:text-slate-300"
-            }`}
-          >
-            {voiceEnabled ? (
-              <Volume2 className="w-3.5 h-3.5" />
-            ) : (
-              <VolumeX className="w-3.5 h-3.5" />
-            )}
-          </button>
+          {live.isActive && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-mono bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
+              <Radio className="w-2.5 h-2.5 animate-pulse" />
+              LIVE
+            </span>
+          )}
 
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
-            title="Настройки Джарвиса (Gemini API Key)"
+            title="Настройки Джарвиса (API Key и голос Gemini Live)"
             className="p-1.5 rounded-md bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-400 hover:text-sky-300 transition-colors"
           >
             <Settings2 className="w-3.5 h-3.5" />
@@ -332,47 +314,57 @@ export function JarvisPanel() {
         >
           <JarvisCore
             state={coreState}
-            audioLevel={voice.audioLevel}
+            audioLevel={live.audioLevel}
             size={isFullscreen ? 240 : 148}
-            onClick={voice.startListening}
+            onClick={live.toggleSession}
           />
 
-          {voice.interimTranscript && (
-            <p className="mt-2 px-3 py-1 rounded-md bg-cyan-500/10 border border-cyan-500/30 text-[11px] text-cyan-200 text-center max-w-full truncate">
-              «{voice.interimTranscript}»
-            </p>
-          )}
-
-          {voice.isSpeaking && (
-            <button
-              type="button"
-              onClick={voice.stopSpeaking}
-              className="mt-2 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[10px] bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25"
-            >
-              <Square className="w-2.5 h-2.5" />
-              Остановить речь
-            </button>
+          {live.isActive && (
+            <div className="mt-2 flex items-center gap-1.5 flex-wrap justify-center">
+              <span className="px-2 py-0.5 rounded-md bg-cyan-500/10 border border-cyan-500/30 text-[10px] text-cyan-200 font-mono">
+                {live.isConnecting
+                  ? "Подключение к Gemini Live..."
+                  : live.isSpeaking
+                  ? "Джарвис говорит (можно перебить)"
+                  : "Gemini Live слушает..."}
+              </span>
+              {live.isSpeaking && (
+                <button
+                  type="button"
+                  onClick={live.interruptPlayback}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] bg-amber-500/15 border border-amber-500/35 text-amber-200 hover:bg-amber-500/25"
+                >
+                  <Square className="w-2.5 h-2.5" />
+                  Перебить
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={live.stopSession}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] bg-rose-500/15 border border-rose-500/35 text-rose-200 hover:bg-rose-500/25"
+              >
+                <Square className="w-2.5 h-2.5" />
+                Выйти
+              </button>
+            </div>
           )}
         </div>
 
         {/* Messages + Input */}
         <div className="flex-1 min-h-0 flex flex-col">
           <div className="flex-1 overflow-y-auto p-4 space-y-3">
-            {jarvisMessages.length === 0 ? (
+            {jarvisMessages.length === 0 && !live.liveUserText && !live.liveModelText ? (
               <div className="h-full flex flex-col items-center justify-center text-center px-3 py-6 space-y-3">
                 <p className="text-xs text-slate-400 leading-relaxed max-w-xs">
-                  Готов к работе. Спросите меня о проектах, попросите открыть
-                  папку в VS Code / Cursor, создать заметку или передать файл
-                  на второй ПК.
+                  Готов к работе. Пишите команды текстом для тихих ответов или
+                  нажмите микрофон для живого диалога в Gemini Live.
                 </p>
                 <div className="flex flex-wrap justify-center gap-1.5">
                   {QUICK_PROMPTS.map((q) => (
                     <button
                       key={q}
                       type="button"
-                      onClick={() =>
-                        void handleSubmitPrompt(q, voice.speak)
-                      }
+                      onClick={() => void handleSubmitPrompt(q)}
                       className="px-2.5 py-1 rounded-lg text-[11px] bg-[#12151C] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 transition-colors"
                     >
                       {q}
@@ -442,6 +434,22 @@ export function JarvisPanel() {
                   </div>
                 );
               })
+            )}
+
+            {live.liveUserText && (
+              <div className="flex flex-col items-end">
+                <div className="max-w-[90%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words bg-cyan-500/15 border border-cyan-500/40 text-cyan-100">
+                  {live.liveUserText}
+                </div>
+              </div>
+            )}
+
+            {live.liveModelText && (
+              <div className="flex flex-col items-start">
+                <div className="max-w-[90%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words bg-[#12151C] border border-emerald-500/35 text-slate-200">
+                  {live.liveModelText}
+                </div>
+              </div>
             )}
 
             {jarvisThinking && (
@@ -532,27 +540,25 @@ export function JarvisPanel() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              void handleSubmitPrompt(input, voice.speak);
+              void handleSubmitPrompt(input);
             }}
             className="p-3 border-t border-[#1F2430] bg-[#0B0D10]/80 flex items-center gap-2"
           >
             <button
               type="button"
-              onClick={voice.startListening}
+              onClick={live.toggleSession}
               title={
-                voice.speechSupported
-                  ? voice.isListening
-                    ? "Остановить запись"
-                    : "Голосовой ввод"
-                  : "Web Speech API недоступен — используйте текст"
+                live.isActive
+                  ? "Остановить Gemini Live и вернуться в текстовый режим"
+                  : `Запустить голосовой режим Gemini Live (${jarvisLiveVoice})`
               }
               className={`p-2 rounded-lg border shrink-0 transition-all ${
-                voice.isListening
+                live.isActive
                   ? "bg-cyan-500/20 border-cyan-400 text-cyan-300 shadow-[0_0_16px_rgba(34,211,238,0.3)]"
                   : "bg-[#12151C] hover:bg-[#171B24] border-[#1F2430] text-slate-300 hover:text-sky-300"
               }`}
             >
-              {voice.isListening ? (
+              {live.isActive ? (
                 <Square className="w-4 h-4" />
               ) : (
                 <Mic className="w-4 h-4" />

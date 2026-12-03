@@ -111,6 +111,73 @@ pub async fn jarvis_gemini_generate(
     Ok(json_val)
 }
 
+/// Resolves the best available Gemini Live API (`bidiGenerateContent`) model for the configured API key.
+#[tauri::command]
+pub async fn jarvis_resolve_live_model(api_key: String) -> Result<String, String> {
+    let clean_key = api_key.trim();
+    if clean_key.is_empty() {
+        return Err("Gemini API ключ не задан".to_string());
+    }
+
+    let fallback = "models/gemini-2.5-flash-native-audio-preview-12-2025".to_string();
+
+    let client = match Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Ok(fallback),
+    };
+
+    let resp = match client
+        .get("https://generativelanguage.googleapis.com/v1beta/models")
+        .header("x-goog-api-key", clean_key)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return Ok(fallback),
+    };
+
+    let json_val: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(_) => return Ok(fallback),
+    };
+
+    let bidi_models: Vec<String> = json_val
+        .get("models")
+        .and_then(|m| m.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|item| {
+                    item.get("supportedGenerationMethods")
+                        .and_then(|m| m.as_array())
+                        .map(|methods| {
+                            methods
+                                .iter()
+                                .any(|v| v.as_str() == Some("bidiGenerateContent"))
+                        })
+                        .unwrap_or(false)
+                })
+                .filter_map(|item| item.get("name").and_then(|n| n.as_str()))
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(exact) = bidi_models.iter().find(|m| *m == &fallback) {
+        return Ok(exact.clone());
+    }
+    if let Some(native_audio) = bidi_models.iter().find(|m| m.contains("native-audio")) {
+        return Ok(native_audio.clone());
+    }
+    if let Some(first_bidi) = bidi_models.into_iter().next() {
+        return Ok(first_bidi);
+    }
+
+    Ok(fallback)
+}
+
 pub fn sanitize_note_filename(title: &str) -> String {
     let cleaned: String = title
         .trim()
