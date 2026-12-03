@@ -291,6 +291,34 @@ export async function assistantReadFile(
   return invoke<AssistantReadResult>("assistant_read_file", { path });
 }
 
+export interface FsDirResult {
+  path: string;
+  created: boolean;
+}
+
+export interface FsTransferOpResult {
+  sourcePath: string;
+  destinationPath: string;
+  mode: "move" | "copy" | string;
+  isDir: boolean;
+}
+
+export async function fsCreateDirectory(path: string): Promise<FsDirResult> {
+  return invoke<FsDirResult>("fs_create_directory", { path });
+}
+
+export async function fsMoveOrCopy(
+  sourcePath: string,
+  destinationPath: string,
+  mode: "move" | "copy"
+): Promise<FsTransferOpResult> {
+  return invoke<FsTransferOpResult>("fs_move_or_copy", {
+    sourcePath,
+    destinationPath,
+    mode,
+  });
+}
+
 export async function assistantEditFile(
   path: string,
   content: string,

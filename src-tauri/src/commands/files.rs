@@ -25,6 +25,220 @@ pub struct AssistantReadResult {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsDirResult {
+    pub path: String,
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsTransferOpResult {
+    pub source_path: String,
+    pub destination_path: String,
+    pub mode: String,
+    pub is_dir: bool,
+}
+
+/// Expands leading `~` or `~/` / `~\` to the current user's home directory.
+pub fn expand_user_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Путь не может быть пустым.".to_string());
+    }
+
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .ok_or_else(|| "Не удалось определить домашнюю директорию пользователя.".to_string())?;
+        let suffix = trimmed
+            .trim_start_matches('~')
+            .trim_start_matches(['/', '\\']);
+        if suffix.is_empty() {
+            return Ok(home);
+        }
+        return Ok(home.join(suffix));
+    }
+
+    Ok(PathBuf::from(trimmed))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| {
+        format!(
+            "Не удалось создать целевую папку '{}': {}",
+            dst.display(),
+            e
+        )
+    })?;
+
+    for entry in fs::read_dir(src)
+        .map_err(|e| format!("Не удалось прочитать папку '{}': {}", src.display(), e))?
+    {
+        let entry =
+            entry.map_err(|e| format!("Ошибка чтения элемента в '{}': {}", src.display(), e))?;
+        let entry_path = entry.path();
+        let target_path = dst.join(entry.file_name());
+        if entry_path.is_dir() {
+            copy_dir_recursive(&entry_path, &target_path)?;
+        } else {
+            fs::copy(&entry_path, &target_path).map_err(|e| {
+                format!(
+                    "Не удалось скопировать '{}' в '{}': {}",
+                    entry_path.display(),
+                    target_path.display(),
+                    e
+                )
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+pub fn create_directory_impl(path: &str) -> Result<FsDirResult, String> {
+    let target = expand_user_path(path)?;
+    if target.is_file() {
+        return Err(format!(
+            "По указанному пути уже существует файл (а не папка): {}",
+            target.display()
+        ));
+    }
+    let already_exists = target.is_dir();
+    fs::create_dir_all(&target).map_err(|e| {
+        format!(
+            "Не удалось создать папку '{}': {}",
+            target.display(),
+            e
+        )
+    })?;
+
+    Ok(FsDirResult {
+        path: target.to_string_lossy().to_string(),
+        created: !already_exists,
+    })
+}
+
+pub fn move_or_copy_impl(
+    source_path: &str,
+    destination_path: &str,
+    mode: &str,
+) -> Result<FsTransferOpResult, String> {
+    let normalized_mode = mode.trim().to_lowercase();
+    if normalized_mode != "move" && normalized_mode != "copy" {
+        return Err(format!(
+            "Неподдерживаемый режим '{}'. Используйте 'move' или 'copy'.",
+            mode
+        ));
+    }
+
+    let src = expand_user_path(source_path)?;
+    if !src.exists() {
+        return Err(format!(
+            "Исходный файл или папка не найдены на диске: {}",
+            src.display()
+        ));
+    }
+
+    let dst_raw = expand_user_path(destination_path)?;
+    let src_name = src
+        .file_name()
+        .ok_or_else(|| format!("Некорректное имя источника: {}", src.display()))?;
+
+    let final_dst = if dst_raw.is_dir() {
+        dst_raw.join(src_name)
+    } else {
+        dst_raw
+    };
+
+    if src == final_dst {
+        return Err(format!(
+            "Источник и назначение совпадают: {}",
+            src.display()
+        ));
+    }
+
+    let is_dir = src.is_dir();
+    if is_dir && final_dst.starts_with(&src) {
+        return Err(format!(
+            "Нельзя переместить или скопировать папку внутрь самой себя ('{}' -> '{}').",
+            src.display(),
+            final_dst.display()
+        ));
+    }
+
+    if final_dst.exists() {
+        return Err(format!(
+            "В месте назначения уже существует файл или папка: {}",
+            final_dst.display()
+        ));
+    }
+
+    if let Some(parent) = final_dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Не удалось создать родительскую папку '{}': {}",
+                parent.display(),
+                e
+            )
+        })?;
+    }
+
+    if normalized_mode == "copy" {
+        if is_dir {
+            copy_dir_recursive(&src, &final_dst)?;
+        } else {
+            fs::copy(&src, &final_dst).map_err(|e| {
+                format!(
+                    "Не удалось скопировать '{}' в '{}': {}",
+                    src.display(),
+                    final_dst.display(),
+                    e
+                )
+            })?;
+        }
+    } else if fs::rename(&src, &final_dst).is_err() {
+        // Cross-filesystem fallback: copy recursively and remove source
+        if is_dir {
+            copy_dir_recursive(&src, &final_dst)?;
+            fs::remove_dir_all(&src).map_err(|e| {
+                format!(
+                    "Скопировано в '{}', но не удалось удалить исходную папку '{}': {}",
+                    final_dst.display(),
+                    src.display(),
+                    e
+                )
+            })?;
+        } else {
+            fs::copy(&src, &final_dst).map_err(|e| {
+                format!(
+                    "Не удалось перенести '{}' в '{}': {}",
+                    src.display(),
+                    final_dst.display(),
+                    e
+                )
+            })?;
+            fs::remove_file(&src).map_err(|e| {
+                format!(
+                    "Скопировано в '{}', но не удалось удалить исходный файл '{}': {}",
+                    final_dst.display(),
+                    src.display(),
+                    e
+                )
+            })?;
+        }
+    }
+
+    Ok(FsTransferOpResult {
+        source_path: src.to_string_lossy().to_string(),
+        destination_path: final_dst.to_string_lossy().to_string(),
+        mode: normalized_mode,
+        is_dir,
+    })
+}
+
 fn resolve_target_path(
     app: Option<&AppHandle>,
     path_or_name: &str,
@@ -215,6 +429,20 @@ pub fn assistant_edit_file(
     edit_file_impl(&path, &content, &mode)
 }
 
+#[tauri::command]
+pub fn fs_create_directory(path: String) -> Result<FsDirResult, String> {
+    create_directory_impl(&path)
+}
+
+#[tauri::command]
+pub fn fs_move_or_copy(
+    source_path: String,
+    destination_path: String,
+    mode: String,
+) -> Result<FsTransferOpResult, String> {
+    move_or_copy_impl(&source_path, &destination_path, &mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +484,59 @@ mod tests {
         assert_eq!(res.content.len(), MAX_READ_BYTES);
 
         let _ = fs::remove_file(&file_path);
+    }
+
+    #[test]
+    fn create_directory_and_move_or_copy_work_cleanly() {
+        let base = std::env::temp_dir().join(format!("jarvis_fs_tools_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let sub_a = base.join("folder_a").join("nested");
+        let dir_res = create_directory_impl(&sub_a.to_string_lossy()).unwrap();
+        assert!(dir_res.created);
+        assert!(sub_a.is_dir());
+
+        // Idempotent second call
+        let dir_res_again = create_directory_impl(&sub_a.to_string_lossy()).unwrap();
+        assert!(!dir_res_again.created);
+
+        let src_file = base.join("track.txt");
+        fs::write(&src_file, "audio-bytes").unwrap();
+
+        // Copy into existing folder_a/nested
+        let copied = move_or_copy_impl(
+            &src_file.to_string_lossy(),
+            &sub_a.to_string_lossy(),
+            "copy",
+        )
+        .unwrap();
+        assert!(Path::new(&copied.destination_path).exists());
+        assert!(src_file.exists());
+
+        // Conflict fails cleanly
+        assert!(move_or_copy_impl(
+            &src_file.to_string_lossy(),
+            &sub_a.to_string_lossy(),
+            "copy"
+        )
+        .is_err());
+
+        // Move to new folder
+        let dest_b = base.join("folder_b");
+        create_directory_impl(&dest_b.to_string_lossy()).unwrap();
+        let moved = move_or_copy_impl(
+            &src_file.to_string_lossy(),
+            &dest_b.to_string_lossy(),
+            "move",
+        )
+        .unwrap();
+        assert!(!src_file.exists());
+        assert!(Path::new(&moved.destination_path).exists());
+
+        // Tilde expansion smoke test
+        let expanded = expand_user_path("~/Desktop").unwrap();
+        assert!(expanded.ends_with("Desktop"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

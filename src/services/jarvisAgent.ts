@@ -2,6 +2,7 @@ import { useJarvisStore } from "../store/useJarvisStore";
 import type {
   JarvisMessageRecord,
   JarvisToolCallLog,
+  NodeRecord,
   ProjectRecord,
   ProjectStatus,
 } from "../types";
@@ -14,7 +15,10 @@ import {
   controlPeerSession,
   copyToClipboard,
   createNoteFile,
+  fsCreateDirectory,
+  fsMoveOrCopy,
   getGeminiApiKey,
+  inspectPath,
   jarvisGeminiGenerate,
   launchApp,
   notifyPeersTreeChanged,
@@ -225,7 +229,7 @@ export const TOOL_DECLARATIONS = [
   {
     name: "create_file",
     description:
-      "Создать новый файл (код, скрипт, конфиг, документ) на диске и привязать его в JarvisHub. По умолчанию защищает от перезаписи существующих файлов.",
+      "Создать новый файл (скрипт, код, конфиг, документ) на диске и привязать его в JarvisHub ТОЛЬКО когда пользователь прямо просит написать код/скрипт/документ. ЗАПРЕЩЕНО использовать как костыль для создания папок, переноса файлов или привязки к разделам — для этого есть fs_create_directory, fs_move_or_copy и hub_add_item.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -424,6 +428,103 @@ export const TOOL_DECLARATIONS = [
       required: ["project_title_or_id", "target"],
     },
   },
+  {
+    name: "hub_list_structure",
+    description:
+      "Получить полное дерево всех разделов и подразделов JarvisHub с их ID, а также текущий активный раздел/подраздел, открытый у пользователя в UI (для однозначного понимания «сюда», «в этот раздел»).",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
+  {
+    name: "fs_create_directory",
+    description:
+      "Нативно и рекурсивно создать реальную папку на диске (поддерживает ~, например ~/Desktop/Музыка). Не пиши скрипты для создания папок — используй этот инструмент.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path: {
+          type: "STRING",
+          description: "Путь к создаваемой папке (например, ~/Desktop/Новая папка).",
+        },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "fs_move_or_copy",
+    description:
+      "Нативно переместить или скопировать существующий файл или папку на диске (поддерживает ~). Если destination_path — существующая папка, объект помещается внутрь неё.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        source_path: {
+          type: "STRING",
+          description: "Существующий путь к файлу или папке (например, ~/Desktop/track.mp3).",
+        },
+        destination_path: {
+          type: "STRING",
+          description: "Целевая папка или полный путь назначения (например, ~/Desktop/Музыка).",
+        },
+        mode: {
+          type: "STRING",
+          enum: ["move", "copy"],
+          description: "Операция: move (переместить) или copy (скопировать).",
+        },
+      },
+      required: ["source_path", "destination_path", "mode"],
+    },
+  },
+  {
+    name: "hub_add_item",
+    description:
+      "Привязать существующий файл или папку с диска в указанный раздел или подраздел JarvisHub (как кнопка «Добавить папку/файл»). Понимает русские и английские названия («Медиа» -> «Музыка», «Media» -> «Music»), ID раздела или слово «сюда»/«текущий» для активного раздела в UI.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path: {
+          type: "STRING",
+          description: "Путь к существующему файлу или папке на диске (поддерживает ~).",
+        },
+        section_name_or_id: {
+          type: "STRING",
+          description:
+            "Название или ID раздела (например «Медиа», «Музыка», «IT» или ID). Укажи «сюда» или оставь пустым для привязки в активный раздел пользователя.",
+        },
+        subsection_name_or_id: {
+          type: "STRING",
+          description:
+            "Необязательное название или ID подраздела внутри section_name_or_id (например «Музыка», «Проекты»).",
+        },
+        tags: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+          description: "Необязательный список тегов для карточки (например [\"music\", \"desktop\"]).",
+        },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "hub_remove_item",
+    description:
+      "Убрать карточку элемента (файла/папки) из раздела или подраздела JarvisHub без удаления оригинала с диска.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        item_id_or_name: {
+          type: "STRING",
+          description: "Числовой ID элемента, его имя или физический путь.",
+        },
+        section_name_or_id: {
+          type: "STRING",
+          description: "Необязательный раздел/подраздел (или «сюда»), если нужно уточнить местоположение.",
+        },
+      },
+      required: ["item_id_or_name"],
+    },
+  },
 ];
 
 export function buildSystemInstruction(): string {
@@ -442,9 +543,26 @@ export function buildSystemInstruction(): string {
     return parts.join(" / ");
   };
 
+  const activeNode =
+    state.selectedNodeId !== null ? nodeMap.get(state.selectedNodeId) : undefined;
+  const activeSection = activeNode
+    ? {
+        nodeId: activeNode.id,
+        title: activeNode.title,
+        path: formatNodePath(activeNode.id),
+        isSubsection: activeNode.parent_id !== null,
+        parentTitle:
+          activeNode.parent_id !== null
+            ? nodeMap.get(activeNode.parent_id)?.title ?? null
+            : null,
+      }
+    : null;
+
   const contextSnapshot = {
     localDevice: state.deviceInfo,
+    mainView: state.mainView,
     selectedNodeId: state.selectedNodeId,
+    activeSection,
     sections: state.nodes.map((n) => ({
       id: n.id,
       parentId: n.parent_id,
@@ -455,6 +573,7 @@ export function buildSystemInstruction(): string {
       id: i.id,
       name: i.name,
       type: i.item_type,
+      nodeId: i.node_id,
       section: formatNodePath(i.node_id),
       tags: i.tags,
       notes: i.notes.slice(0, 120),
@@ -494,8 +613,13 @@ export function buildSystemInstruction(): string {
   return [
     "Ты — J.A.R.V.I.S. (Джарвис), интеллектуальный ассистент десктопного файлового хаба и CRM проектов JarvisHub.",
     "Отвечай кратко, точно, по-деловому и с лёгкой харизмой высокотехнологичного ИИ-ассистента на языке пользователя (русский или английский).",
-    "Если пользователь просит найти, открыть, создать заметку/задачу, управлять проектом CRM (создать проект, обновить статус, добавить задачу, открыть проект в Cursor/VS Code/терминале/dev-сервере), перенести файл на второй ПК, отправить текст в буфер или показать статус — обязательно используй соответствующие инструменты (function calls).",
-    "Никогда не выдумывай ID элементов, ID проектов или пути — бери их только из контекста ниже или результата search_items.",
+    "ПРАВИЛО ПРИОРИТЕТА ИНСТРУМЕНТОВ:\n" +
+      "1. Для прямых операций с папками, файлами и разделами JarvisHub используй ТОЛЬКО нативные инструменты: `fs_create_directory`, `fs_move_or_copy`, `hub_add_item`, `hub_remove_item`, `hub_list_structure`, `open_item`, `search_items`.\n" +
+      "2. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО создавать `.py`/`.sh`-скрипты и вымышленные тестовые файлы (вроде `sample_track.mp3`) в качестве костыля для создания папок, переноса файлов или привязки элементов в разделы.\n" +
+      "3. Используй `create_file` / `append_or_edit_file` ТОЛЬКО когда пользователь прямо просит написать скрипт, код, конфиг или документ, либо когда задача действительно не покрывается нативными инструментами.\n" +
+      "4. Составные сценарии за один ход: при сложных запросах («создай папку X на рабочем столе, добавь её сюда в подраздел Музыка и перекинь туда файл Y») последовательно вызывай цепочку нативных инструментов (`fs_create_directory` -> `fs_move_or_copy` -> `hub_add_item`) и отчитывайся строго по фактическим результатам.\n" +
+      "5. Текущий активный раздел/подраздел пользователя в UI передан в `activeSection`. Фразы «сюда», «в этот раздел/подраздел» резолвь в `activeSection` (или уточняй через `hub_list_structure`).",
+    "Никогда не выдумывай ID элементов, ID проектов или пути — бери их только из контекста ниже или результатов инструментов.",
     `Актуальный контекст системы:\n${JSON.stringify(contextSnapshot)}`,
   ].join("\n\n");
 }
@@ -1183,6 +1307,283 @@ export async function executeTool(
         };
       }
 
+      case "hub_list_structure": {
+        const structure = buildHubStructureSnapshot();
+        return {
+          output: {
+            ok: true,
+            activeNode: structure.activeNode,
+            sections: structure.sections,
+            allNodes: structure.allNodes,
+          },
+          log: {
+            name,
+            args,
+            resultSummary: structure.activeNode
+              ? `Разделов: ${structure.allNodes.length}, активный: «${structure.activeNode.path}»`
+              : `Разделов: ${structure.allNodes.length}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "fs_create_directory": {
+        const rawPath = String(args.path ?? "").trim();
+        if (!rawPath) {
+          throw new Error("Не указан путь создаваемой папки.");
+        }
+        const res = await fsCreateDirectory(rawPath);
+        return {
+          output: { ok: true, path: res.path, created: res.created },
+          log: {
+            name,
+            args: { path: rawPath },
+            resultSummary: res.created
+              ? `Создана папка: ${res.path}`
+              : `Папка уже существует: ${res.path}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "fs_move_or_copy": {
+        const sourcePath = String(args.source_path ?? "").trim();
+        const destinationPath = String(args.destination_path ?? "").trim();
+        const modeRaw = String(args.mode ?? "move").trim().toLowerCase();
+        if (modeRaw !== "move" && modeRaw !== "copy") {
+          throw new Error("Параметр mode должен быть 'move' или 'copy'.");
+        }
+        const res = await fsMoveOrCopy(sourcePath, destinationPath, modeRaw);
+        await store.refreshPathInspections([res.destinationPath]);
+        return {
+          output: {
+            ok: true,
+            sourcePath: res.sourcePath,
+            destinationPath: res.destinationPath,
+            mode: res.mode,
+            isDir: res.isDir,
+          },
+          log: {
+            name,
+            args: { sourcePath, destinationPath, mode: modeRaw },
+            resultSummary: `${modeRaw === "move" ? "Перемещено" : "Скопировано"}: ${res.destinationPath}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "hub_add_item": {
+        const rawPath = String(args.path ?? "").trim();
+        if (!rawPath) {
+          throw new Error("Не указан путь к файлу или папке для привязки.");
+        }
+        const sectionRef = args.section_name_or_id
+          ? String(args.section_name_or_id).trim()
+          : "";
+        const subsectionRef = args.subsection_name_or_id
+          ? String(args.subsection_name_or_id).trim()
+          : "";
+
+        const resolvedNode = resolveHubNode(sectionRef, subsectionRef);
+        if (!resolvedNode) {
+          const structure = buildHubStructureSnapshot();
+          return {
+            output: {
+              ok: false,
+              error: `Раздел/подраздел не найден (${sectionRef || "сюда"}${
+                subsectionRef ? ` -> ${subsectionRef}` : ""
+              }).`,
+              availableSections: structure.sections,
+            },
+            log: {
+              name,
+              args: { path: rawPath, sectionRef, subsectionRef },
+              resultSummary: "Раздел не найден",
+              ok: false,
+            },
+          };
+        }
+
+        const inspection = await inspectPath(rawPath);
+        if (!inspection.exists) {
+          throw new Error(`Файл или папка не найдены на диске: ${inspection.path}`);
+        }
+
+        await store.attachPaths([inspection.path], resolvedNode.id);
+
+        const rawTags = args.tags;
+        const cleanTags: string[] = Array.isArray(rawTags)
+          ? rawTags
+              .map((t) => String(t).trim())
+              .filter(Boolean)
+          : typeof rawTags === "string"
+          ? rawTags
+              .split(",")
+              .map((t) => t.trim())
+              .filter(Boolean)
+          : [];
+
+        if (cleanTags.length > 0) {
+          const updatedState = useJarvisStore.getState();
+          const attached = updatedState.items.find(
+            (i) =>
+              i.node_id === resolvedNode.id &&
+              i.physical_path === inspection.path
+          );
+          if (attached) {
+            const mergedTags = Array.from(
+              new Set([...attached.tags, ...cleanTags])
+            );
+            await updatedState.updateItemDetails(
+              attached.id,
+              mergedTags,
+              attached.notes,
+              attached.is_pinned
+            );
+          }
+        }
+
+        const sectionPath = formatHubNodePath(resolvedNode.id);
+        return {
+          output: {
+            ok: true,
+            path: inspection.path,
+            itemType: inspection.itemType,
+            sectionId: resolvedNode.id,
+            sectionTitle: resolvedNode.title,
+            sectionPath,
+            tags: cleanTags,
+          },
+          log: {
+            name,
+            args: { path: inspection.path, sectionPath },
+            resultSummary: `Привязано в «${sectionPath}»: ${inspection.path}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "hub_remove_item": {
+        const refRaw = String(args.item_id_or_name ?? "").trim();
+        if (!refRaw) {
+          throw new Error("Не указан элемент для удаления из хаба.");
+        }
+        const sectionRef = args.section_name_or_id
+          ? String(args.section_name_or_id).trim()
+          : "";
+
+        let filterNodeId: number | null = null;
+        if (sectionRef) {
+          const node = resolveHubNode(sectionRef, "");
+          if (!node) {
+            const structure = buildHubStructureSnapshot();
+            return {
+              output: {
+                ok: false,
+                error: `Раздел/подраздел «${sectionRef}» не найден.`,
+                availableSections: structure.sections,
+              },
+              log: {
+                name,
+                args: { item_id_or_name: refRaw, sectionRef },
+                resultSummary: "Раздел не найден",
+                ok: false,
+              },
+            };
+          }
+          filterNodeId = node.id;
+        }
+
+        const candidates =
+          filterNodeId !== null
+            ? store.items.filter((i) => i.node_id === filterNodeId)
+            : store.items;
+
+        let targetItem = /^\d+$/.test(refRaw)
+          ? candidates.find((i) => i.id === Number(refRaw))
+          : undefined;
+
+        if (!targetItem) {
+          const lowerRef = refRaw.toLowerCase();
+          const exactMatches = candidates.filter(
+            (i) =>
+              i.name.toLowerCase() === lowerRef ||
+              i.physical_path.toLowerCase() === lowerRef
+          );
+          if (exactMatches.length === 1) {
+            targetItem = exactMatches[0];
+          } else if (exactMatches.length > 1) {
+            return {
+              output: {
+                ok: false,
+                error: `Найдено несколько элементов «${refRaw}» в разных разделах. Уточните section_name_or_id или числовой ID.`,
+                matches: exactMatches.map((m) => ({
+                  id: m.id,
+                  name: m.name,
+                  section: formatHubNodePath(m.node_id),
+                  path: m.physical_path,
+                })),
+              },
+              log: {
+                name,
+                args: { item_id_or_name: refRaw },
+                resultSummary: "Требуется уточнение раздела",
+                ok: false,
+              },
+            };
+          } else {
+            const partialMatches = candidates.filter((i) =>
+              i.name.toLowerCase().includes(lowerRef)
+            );
+            if (partialMatches.length === 1) {
+              targetItem = partialMatches[0];
+            } else if (partialMatches.length > 1) {
+              return {
+                output: {
+                  ok: false,
+                  error: `Найдено несколько совпадений по «${refRaw}». Уточните имя, раздел или ID.`,
+                  matches: partialMatches.map((m) => ({
+                    id: m.id,
+                    name: m.name,
+                    section: formatHubNodePath(m.node_id),
+                    path: m.physical_path,
+                  })),
+                },
+                log: {
+                  name,
+                  args: { item_id_or_name: refRaw },
+                  resultSummary: "Найдено несколько совпадений",
+                  ok: false,
+                },
+              };
+            }
+          }
+        }
+
+        if (!targetItem) {
+          throw new Error(`Элемент «${refRaw}» не найден в хабе.`);
+        }
+
+        const removedSection = formatHubNodePath(targetItem.node_id);
+        await store.unlinkItemById(targetItem.id);
+        return {
+          output: {
+            ok: true,
+            removedId: targetItem.id,
+            name: targetItem.name,
+            path: targetItem.physical_path,
+            sectionPath: removedSection,
+            diskFilePreserved: true,
+          },
+          log: {
+            name,
+            args: { item_id_or_name: refRaw },
+            resultSummary: `Убрано из «${removedSection}»: ${targetItem.name}`,
+            ok: true,
+          },
+        };
+      }
+
       default:
         throw new Error(`Неизвестный инструмент: ${name}`);
     }
@@ -1198,6 +1599,184 @@ export async function executeTool(
       },
     };
   }
+}
+
+const SECTION_ALIASES: Record<string, string[]> = {
+  media: ["медиа", "media"],
+  медиа: ["медиа", "media"],
+  music: ["музыка", "music"],
+  музыка: ["музыка", "music"],
+  movies: ["фильмы", "movies", "films"],
+  films: ["фильмы", "movies", "films"],
+  фильмы: ["фильмы", "movies", "films"],
+  photos: ["фотогалерея", "photos", "gallery"],
+  gallery: ["фотогалерея", "photos", "gallery"],
+  фотогалерея: ["фотогалерея", "photos", "gallery"],
+  audio: ["аудио", "audio"],
+  аудио: ["аудио", "audio"],
+  video: ["видео", "video", "videos"],
+  videos: ["видео", "video", "videos"],
+  видео: ["видео", "video", "videos"],
+  projects: ["проекты", "projects"],
+  проекты: ["проекты", "projects"],
+  tools: ["инструменты", "tools", "instruments"],
+  инструменты: ["инструменты", "tools", "instruments"],
+  docs: ["документация", "docs", "documentation"],
+  documentation: ["документация", "docs", "documentation"],
+  документация: ["документация", "docs", "documentation"],
+  learning: ["обучение", "learning", "education"],
+  обучение: ["обучение", "learning", "education"],
+  business: ["бизнес", "business"],
+  бизнес: ["бизнес", "business"],
+};
+
+function formatHubNodePath(nodeId: number): string {
+  const nodes = useJarvisStore.getState().nodes;
+  const map = new Map(nodes.map((n) => [n.id, n]));
+  const parts: string[] = [];
+  let cur = map.get(nodeId);
+  let guard = 0;
+  while (cur && guard < 8) {
+    parts.unshift(cur.title);
+    cur = cur.parent_id !== null ? map.get(cur.parent_id) : undefined;
+    guard++;
+  }
+  return parts.join(" / ");
+}
+
+function buildHubStructureSnapshot() {
+  const state = useJarvisStore.getState();
+  const active =
+    state.selectedNodeId !== null
+      ? state.nodes.find((n) => n.id === state.selectedNodeId)
+      : undefined;
+
+  const roots = state.nodes.filter((n) => n.parent_id === null);
+  const sections = roots.map((root) => ({
+    id: root.id,
+    title: root.title,
+    path: root.title,
+    subsections: state.nodes
+      .filter((c) => c.parent_id === root.id)
+      .map((c) => ({
+        id: c.id,
+        title: c.title,
+        path: `${root.title} / ${c.title}`,
+      })),
+  }));
+
+  return {
+    activeNode: active
+      ? {
+          id: active.id,
+          parentId: active.parent_id,
+          title: active.title,
+          path: formatHubNodePath(active.id),
+        }
+      : null,
+    sections,
+    allNodes: state.nodes.map((n) => ({
+      id: n.id,
+      parentId: n.parent_id,
+      title: n.title,
+      path: formatHubNodePath(n.id),
+    })),
+  };
+}
+
+function matchNodeByRef(pool: NodeRecord[], rawRef: string): NodeRecord | undefined {
+  const clean = rawRef.trim();
+  if (!clean) return undefined;
+  if (/^\d+$/.test(clean)) {
+    const id = Number(clean);
+    const byId = pool.find((n) => n.id === id);
+    if (byId) return byId;
+  }
+
+  const lower = clean.toLowerCase();
+  const aliases = SECTION_ALIASES[lower] ?? [lower];
+
+  for (const candidate of aliases) {
+    const exact = pool.find((n) => n.title.toLowerCase() === candidate);
+    if (exact) return exact;
+  }
+  for (const candidate of aliases) {
+    const byPath = pool.find(
+      (n) => formatHubNodePath(n.id).toLowerCase() === candidate
+    );
+    if (byPath) return byPath;
+  }
+  for (const candidate of aliases) {
+    const partial = pool.find((n) =>
+      n.title.toLowerCase().includes(candidate)
+    );
+    if (partial) return partial;
+  }
+  return undefined;
+}
+
+function resolveHubNode(
+  sectionRefRaw?: string,
+  subsectionRefRaw?: string
+): NodeRecord | undefined {
+  const state = useJarvisStore.getState();
+  const nodes = state.nodes;
+  let sectionRef = (sectionRefRaw ?? "").trim();
+  let subsectionRef = (subsectionRefRaw ?? "").trim();
+
+  if (
+    !sectionRef &&
+    !subsectionRef &&
+    state.selectedNodeId !== null
+  ) {
+    return nodes.find((n) => n.id === state.selectedNodeId);
+  }
+
+  if (
+    /^(?:сюда|тут|здесь|текущ\w*|активн\w*|этот(?:\s+раздел|\s+подраздел)?|current|here|this)$/i.test(
+      sectionRef
+    )
+  ) {
+    if (!subsectionRef && state.selectedNodeId !== null) {
+      return nodes.find((n) => n.id === state.selectedNodeId);
+    }
+    sectionRef = "";
+  }
+
+  // Handle "Медиа/Музыка" or "Медиа -> Музыка" passed in a single field
+  if (sectionRef && !subsectionRef && /(?:->|\/|>)/.test(sectionRef)) {
+    const parts = sectionRef
+      .split(/(?:->|\/|>)/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length >= 2) {
+      sectionRef = parts[0];
+      subsectionRef = parts[1];
+    }
+  }
+
+  if (sectionRef && subsectionRef) {
+    const parent = matchNodeByRef(nodes, sectionRef);
+    if (!parent) return undefined;
+    const children = nodes.filter((n) => n.parent_id === parent.id);
+    return matchNodeByRef(children, subsectionRef);
+  }
+
+  if (!sectionRef && subsectionRef) {
+    if (state.selectedNodeId !== null) {
+      const active = nodes.find((n) => n.id === state.selectedNodeId);
+      if (active) {
+        const rootId = active.parent_id ?? active.id;
+        const localChildren = nodes.filter((n) => n.parent_id === rootId);
+        const childMatch = matchNodeByRef(localChildren, subsectionRef);
+        if (childMatch) return childMatch;
+      }
+    }
+    return matchNodeByRef(nodes, subsectionRef);
+  }
+
+  // Only sectionRef specified: prefer subsections when unambiguous if it's a leaf name like "Музыка"
+  return matchNodeByRef(nodes, sectionRef);
 }
 
 function findProjectByTitleOrId(raw: string): ProjectRecord | undefined {
@@ -1707,7 +2286,7 @@ export async function runJarvisAgentTurn(
   const executedLogs: JarvisToolCallLog[] = [];
 
   try {
-    for (let step = 0; step < 5; step++) {
+    for (let step = 0; step < 10; step++) {
       const payload = {
         systemInstruction: {
           parts: [{ text: buildSystemInstruction() }],

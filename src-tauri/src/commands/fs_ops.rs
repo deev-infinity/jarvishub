@@ -12,11 +12,13 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 /// Inspects a filesystem path without failing if the target does not exist.
 #[tauri::command]
 pub fn inspect_path(path: String) -> Result<PathInspection, String> {
-    let path_ref = Path::new(&path);
+    let expanded = super::files::expand_user_path(&path).unwrap_or_else(|_| PathBuf::from(&path));
+    let resolved_str = expanded.to_string_lossy().to_string();
+    let path_ref = expanded.as_path();
 
     if !path_ref.exists() {
         return Ok(PathInspection {
-            path,
+            path: resolved_str,
             exists: false,
             status: "missing".to_string(),
             item_type: None,
@@ -27,7 +29,7 @@ pub fn inspect_path(path: String) -> Result<PathInspection, String> {
     }
 
     let metadata = fs::metadata(path_ref)
-        .map_err(|err| format!("Не удалось прочитать метаданные пути '{}': {}", path, err))?;
+        .map_err(|err| format!("Не удалось прочитать метаданные пути '{}': {}", resolved_str, err))?;
 
     let is_dir = metadata.is_dir();
     let item_type = Some(if is_dir { "folder" } else { "file" }.to_string());
@@ -48,7 +50,7 @@ pub fn inspect_path(path: String) -> Result<PathInspection, String> {
     };
 
     Ok(PathInspection {
-        path,
+        path: resolved_str,
         exists: true,
         status: "ok".to_string(),
         item_type,
