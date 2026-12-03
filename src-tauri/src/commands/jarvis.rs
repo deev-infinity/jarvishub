@@ -68,10 +68,11 @@ pub async fn jarvis_gemini_generate(
         return Err("Gemini API ключ не задан".to_string());
     }
 
-    let clean_model = if model.trim().is_empty() {
-        "gemini-2.5-flash"
+    let trimmed_model = model.trim().trim_start_matches("models/");
+    let clean_model = if trimmed_model.is_empty() {
+        "gemini-3.5-flash-lite"
     } else {
-        model.trim()
+        trimmed_model
     };
 
     let url = format!(

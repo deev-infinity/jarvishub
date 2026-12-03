@@ -625,7 +625,10 @@ async fn handle_mobile_jarvis_chat(
                 "contents": [{ "role": "user", "parts": [{ "text": prompt }] }]
             });
 
-            let m = model.map(|(v,)| v).unwrap_or_else(|| "gemini-2.5-flash".to_string());
+            let m = model
+                .map(|(v,)| v)
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
             match jarvis_gemini_generate(key, m, payload).await {
                 Ok(val) => val
                     .pointer("/candidates/0/content/parts/0/text")

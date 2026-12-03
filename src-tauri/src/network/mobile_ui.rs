@@ -389,6 +389,13 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
             if ("speechSynthesis" in window && res.reply) {
               const u = new SpeechSynthesisUtterance(res.reply);
               u.lang = "ru-RU";
+              u.pitch = 0.92;
+              const voices = window.speechSynthesis.getVoices().filter((v) => v.lang.toLowerCase().startsWith("ru"));
+              const male =
+                voices.find((v) => /юрий|yuri/i.test(v.name)) ||
+                voices.find((v) => /dmitry|дмитрий|pavel|павел/i.test(v.name)) ||
+                voices[0];
+              if (male) u.voice = male;
               window.speechSynthesis.speak(u);
             }
           } catch (err) {

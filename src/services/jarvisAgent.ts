@@ -1683,7 +1683,7 @@ export async function runJarvisAgentTurn(
 ): Promise<AgentTurnResult> {
   const apiKey = (await getSetting("gemini_api_key"))?.trim() ?? "";
   const model =
-    (await getSetting("gemini_model"))?.trim() || "gemini-2.5-flash";
+    (await getSetting("gemini_model"))?.trim() || "gemini-3.5-flash-lite";
 
   if (!apiKey) {
     return runOfflineCommand(userText);
@@ -1771,16 +1771,18 @@ export async function runJarvisAgentTurn(
       usedOfflineFallback: false,
     };
   } catch (err) {
-    // Graceful offline fallback if network/API fails
-    const offlineRes = await runOfflineCommand(userText);
-    if (offlineRes.toolCalls.length > 0) {
-      return offlineRes;
-    }
-    const errMsg = err instanceof Error ? err.message : String(err);
+    const errMsg =
+      err instanceof Error
+        ? err.message
+        : typeof err === "string"
+        ? err
+        : JSON.stringify(err);
     return {
-      replyText: `Не удалось обратиться к Gemini API (${errMsg}).\n\n${offlineRes.replyText}`,
+      replyText: errMsg.startsWith("Gemini API")
+        ? `${errMsg} (модель: ${model})`
+        : `Ошибка Gemini API (${model}): ${errMsg}`,
       toolCalls: executedLogs,
-      usedOfflineFallback: true,
+      usedOfflineFallback: false,
     };
   }
 }

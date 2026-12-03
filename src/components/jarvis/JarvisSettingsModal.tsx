@@ -3,7 +3,10 @@ import { Eye, EyeOff, KeyRound, Sparkles, X } from "lucide-react";
 import { getSetting, saveSetting } from "../../services/database";
 import { useJarvisStore } from "../../store/useJarvisStore";
 
+const DEFAULT_MODEL = "gemini-3.5-flash-lite";
+
 const MODEL_OPTIONS = [
+  "gemini-3.5-flash-lite",
   "gemini-2.5-flash",
   "gemini-2.5-pro",
   "gemini-2.0-flash",
@@ -13,7 +16,7 @@ export function JarvisSettingsModal({ onClose }: { onClose: () => void }) {
   const pushToast = useJarvisStore((s) => s.pushToast);
 
   const [apiKey, setApiKey] = useState("");
-  const [model, setModel] = useState("gemini-2.5-flash");
+  const [model, setModel] = useState(DEFAULT_MODEL);
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -33,12 +36,12 @@ export function JarvisSettingsModal({ onClose }: { onClose: () => void }) {
     setSaving(true);
     try {
       await saveSetting("gemini_api_key", apiKey.trim());
-      await saveSetting("gemini_model", model.trim() || "gemini-2.5-flash");
+      await saveSetting("gemini_model", model.trim() || DEFAULT_MODEL);
       pushToast({
         type: "success",
         title: "Настройки Джарвиса сохранены",
         description: apiKey.trim()
-          ? `Модель: ${model.trim() || "gemini-2.5-flash"}`
+          ? `Модель: ${model.trim() || DEFAULT_MODEL}`
           : "API-ключ очищен — активен локальный offline-парсер.",
       });
       onClose();

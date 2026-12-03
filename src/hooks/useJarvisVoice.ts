@@ -236,15 +236,40 @@ export function useJarvisVoice(options: {
       const targetLang = isCyrillic ? "ru" : "en";
       utterance.lang = isCyrillic ? "ru-RU" : "en-US";
       utterance.rate = 1.04;
-      utterance.pitch = 0.96;
+      utterance.pitch = isCyrillic ? 0.92 : 0.94;
 
       const voices = window.speechSynthesis.getVoices();
-      const preferred =
-        voices.find(
-          (v) =>
-            v.lang.toLowerCase().startsWith(targetLang) &&
-            /milena|yuri|google|irina|dmitry|samantha|daniel/i.test(v.name)
-        ) ?? voices.find((v) => v.lang.toLowerCase().startsWith(targetLang));
+      const langVoices = voices.filter((v) =>
+        v.lang.toLowerCase().startsWith(targetLang)
+      );
+
+      let preferred: SpeechSynthesisVoice | undefined;
+      if (isCyrillic) {
+        const malePriority = [
+          /юрий|yuri/i,
+          /dmitry|дмитрий/i,
+          /pavel|павел/i,
+          /арт[её]м|artem|maxim|sergey|alexander|male/i,
+        ];
+        for (const pattern of malePriority) {
+          preferred = langVoices.find((v) => pattern.test(v.name));
+          if (preferred) break;
+        }
+        if (!preferred) {
+          preferred = langVoices.find(
+            (v) =>
+              !/milena|милена|irina|ирина|katya|катя|svetlana|светлана|elena|елена|female/i.test(
+                v.name
+              )
+          );
+        }
+      } else {
+        preferred = langVoices.find((v) =>
+          /daniel|alex|arthur|oliver|fred|male/i.test(v.name)
+        );
+      }
+
+      preferred = preferred ?? langVoices[0];
 
       if (preferred) {
         utterance.voice = preferred;
@@ -272,6 +297,9 @@ export function useJarvisVoice(options: {
   );
 
   useEffect(() => {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.getVoices();
+    }
     return () => {
       stopListening();
       stopSpeaking();
