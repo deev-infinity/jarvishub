@@ -207,5 +207,34 @@ pub fn migrations() -> Vec<Migration> {
         "#,
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 6,
+            description: "add_backup_role_and_target_dir_to_access_profiles",
+            sql: r#"
+            PRAGMA foreign_keys = OFF;
+
+            CREATE TABLE access_profiles_v6 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('admin', 'guest', 'backup')),
+                token TEXT NOT NULL UNIQUE,
+                allowed_node_ids_json TEXT NOT NULL DEFAULT '[]',
+                target_dir TEXT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                last_used_at TEXT NULL
+            );
+
+            INSERT INTO access_profiles_v6 (id, name, role, token, allowed_node_ids_json, target_dir, is_active, created_at, last_used_at)
+            SELECT id, name, role, token, allowed_node_ids_json, NULL, is_active, created_at, last_used_at FROM access_profiles;
+
+            DROP TABLE access_profiles;
+            ALTER TABLE access_profiles_v6 RENAME TO access_profiles;
+            CREATE INDEX IF NOT EXISTS idx_access_profiles_token ON access_profiles(token);
+
+            PRAGMA foreign_keys = ON;
+        "#,
+            kind: MigrationKind::Up,
+        },
     ]
 }

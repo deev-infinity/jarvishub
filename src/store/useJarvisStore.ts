@@ -111,7 +111,7 @@ interface JarvisState {
     parentId: number | null,
     title: string,
     icon?: string
-  ) => Promise<void>;
+  ) => Promise<number | null>;
   renameNodeById: (id: number, title: string) => Promise<void>;
   removeNodeById: (id: number) => Promise<void>;
 
@@ -356,7 +356,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         title: "Пустое название",
         description: "Введите название раздела.",
       });
-      return;
+      return null;
     }
 
     try {
@@ -376,12 +376,14 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         title: parentId === null ? "Раздел создан" : "Подраздел создан",
         description: cleanTitle,
       });
+      return newId;
     } catch (err) {
       get().pushToast({
         type: "error",
         title: "Не удалось создать раздел",
         description: extractErrorMessage(err),
       });
+      return null;
     }
   },
 

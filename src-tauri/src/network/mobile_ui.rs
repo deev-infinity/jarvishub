@@ -2,10 +2,19 @@ pub const MOBILE_MANIFEST_JSON: &str = r##"{
   "name": "JarvisHub Mobile",
   "short_name": "JarvisHub",
   "start_url": "/mobile",
+  "scope": "/mobile",
   "display": "standalone",
   "background_color": "#0B0D10",
   "theme_color": "#0B0D10",
-  "orientation": "portrait"
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/mobile/icon.png",
+      "sizes": "256x256",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
 }"##;
 
 pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
@@ -15,7 +24,10 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="JarvisHub" />
   <meta name="theme-color" content="#0B0D10" />
+  <link rel="apple-touch-icon" href="/mobile/icon.png" />
+  <link rel="icon" type="image/png" href="/mobile/icon.png" />
   <link rel="manifest" href="/mobile/manifest.json" />
   <title>JarvisHub Mobile</title>
   <style>
@@ -56,11 +68,17 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
       top: 0;
       z-index: 20;
     }
-    .brand { display: flex; align-items: center; gap: 10px; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); flex-shrink: 0; }
     .title { font-size: 15px; font-weight: 700; }
+    .header-badges { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
     .badge { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: rgba(56,189,248,0.14); border: 1px solid rgba(56,189,248,0.35); color: var(--accent); }
     .badge.guest { background: rgba(52,211,153,0.14); border-color: rgba(52,211,153,0.35); color: var(--green); }
+    .badge.backup { background: rgba(251,191,36,0.14); border-color: rgba(251,191,36,0.35); color: var(--amber); }
+    .conn-pill { font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg); color: var(--muted); cursor: pointer; }
+    .conn-pill.lan { border-color: rgba(52,211,153,0.4); color: var(--green); background: rgba(52,211,153,0.1); }
+    .conn-pill.tailscale { border-color: rgba(56,189,248,0.4); color: var(--accent); background: rgba(56,189,248,0.1); }
+    .conn-pill.offline { border-color: rgba(251,113,133,0.4); color: var(--red); background: rgba(251,113,133,0.1); }
     main { flex: 1; padding: 14px 16px 86px; max-width: 780px; width: 100%; margin: 0 auto; }
     .card {
       background: var(--surface);
@@ -84,9 +102,11 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
       justify-content: center;
       gap: 6px;
     }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn-primary { background: rgba(56,189,248,0.18); border-color: rgba(56,189,248,0.45); color: #BAE6FD; }
     .btn-danger { background: rgba(251,113,133,0.15); border-color: rgba(251,113,133,0.4); color: #FECDD3; }
     .btn-green { background: rgba(52,211,153,0.16); border-color: rgba(52,211,153,0.4); color: #A7F3D0; }
+    .btn-amber { background: rgba(251,191,36,0.15); border-color: rgba(251,191,36,0.4); color: #FDE68A; }
     .input {
       width: 100%;
       background: var(--bg);
@@ -136,6 +156,11 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
     .msg.user { background: rgba(56,189,248,0.16); border: 1px solid rgba(56,189,248,0.35); margin-left: 28px; }
     .msg.bot { background: var(--surface); border: 1px solid var(--border); margin-right: 28px; }
     .core-wrap { display: flex; flex-direction: column; align-items: center; padding: 8px 0 12px; }
+    .q-item { padding: 10px 0; border-top: 1px solid var(--border); }
+    .q-bar-wrap { height: 6px; width: 100%; background: var(--bg); border-radius: 999px; overflow: hidden; margin-top: 6px; border: 1px solid var(--border); }
+    .q-bar { height: 100%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.15s ease; }
+    .q-bar.error { background: var(--red); }
+    .hint-box { border-radius: 10px; padding: 10px 12px; font-size: 12px; line-height: 1.45; background: rgba(52,211,153,0.08); border: 1px solid rgba(52,211,153,0.3); color: #A7F3D0; margin-top: 10px; }
     video, audio, img.preview { width: 100%; border-radius: 12px; margin-top: 8px; background: #000; }
     .toast {
       position: fixed; top: 68px; left: 50%; transform: translateX(-50%);
@@ -150,12 +175,15 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
   <header>
     <div class="brand">
       <div class="dot"></div>
-      <div>
+      <div style="min-width:0;">
         <div class="title">JarvisHub Mobile</div>
-        <div id="deviceSub" class="muted">Подключение...</div>
+        <div id="deviceSub" class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Подключение...</div>
       </div>
     </div>
-    <span id="roleBadge" class="badge">Auth</span>
+    <div class="header-badges">
+      <button id="connPill" class="conn-pill" title="Проверить связь (LAN / Tailscale)">Сеть...</button>
+      <span id="roleBadge" class="badge">Auth</span>
+    </div>
   </header>
 
   <main id="appRoot"></main>
@@ -169,16 +197,40 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
 
   <script>
     const STORAGE_KEY = "jarvis_mobile_token";
+    const LAN_URL_KEY = "jarvis_mobile_lan_url";
+    const EXT_URL_KEY = "jarvis_mobile_ext_url";
+
     const urlParams = new URLSearchParams(window.location.search);
     const paramToken = urlParams.get("token");
+    const paramLan = urlParams.get("lan");
+    const paramExt = urlParams.get("ext");
+    let paramsChanged = false;
     if (paramToken) {
       localStorage.setItem(STORAGE_KEY, paramToken.trim());
       urlParams.delete("token");
+      paramsChanged = true;
+    }
+    if (paramLan) {
+      localStorage.setItem(LAN_URL_KEY, paramLan.trim().replace(/\/+$/, ""));
+      urlParams.delete("lan");
+      paramsChanged = true;
+    }
+    if (paramExt) {
+      localStorage.setItem(EXT_URL_KEY, paramExt.trim().replace(/\/+$/, ""));
+      urlParams.delete("ext");
+      paramsChanged = true;
+    }
+    if (paramsChanged) {
       const cleanUrl = window.location.pathname + (urlParams.toString() ? "?" + urlParams.toString() : "");
       history.replaceState({}, "", cleanUrl);
     }
 
     let authToken = localStorage.getItem(STORAGE_KEY) || "";
+    let lanUrl = localStorage.getItem(LAN_URL_KEY) || "";
+    let extUrl = localStorage.getItem(EXT_URL_KEY) || "";
+    let activeBaseUrl = window.location.origin;
+    let connMode = "lan";
+
     let identity = null;
     let activeTab = "jarvis";
     let localTree = null;
@@ -190,8 +242,12 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
     let projectsList = [];
     let jarvisCoreMode = "idle";
     let jarvisChat = [];
-    let selectedGuestNode = null;
+    let selectedFilterNode = null;
     let activeMediaItem = null;
+
+    let uploadQueue = [];
+    let selectedUploadNodeId = "";
+    let uploadRunning = false;
 
     function showToast(msg) {
       const existing = document.querySelector(".toast");
@@ -203,10 +259,97 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
       setTimeout(() => el.remove(), 3500);
     }
 
+    function escapeHtml(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function formatBytes(bytes) {
+      if (!Number.isFinite(bytes)) return "0 Б";
+      if (bytes < 1024) return bytes + " Б";
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " КБ";
+      if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " МБ";
+      return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " ГБ";
+    }
+
+    function updateConnBadge() {
+      const pill = document.getElementById("connPill");
+      if (!pill) return;
+      if (connMode === "lan") {
+        pill.textContent = "🟢 Локально";
+        pill.className = "conn-pill lan";
+      } else if (connMode === "tailscale") {
+        pill.textContent = "🔵 Tailscale";
+        pill.className = "conn-pill tailscale";
+      } else {
+        pill.textContent = "🔴 Офлайн";
+        pill.className = "conn-pill offline";
+      }
+    }
+
+    function classifyEndpoint(url) {
+      const clean = (url || "").toLowerCase();
+      if (extUrl && clean === extUrl.toLowerCase()) return "tailscale";
+      if (/\.ts\.net|\/\/100\./.test(clean)) return "tailscale";
+      return "lan";
+    }
+
+    async function pingUrl(baseUrl, timeoutMs) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const res = await fetch(baseUrl + "/api/ping", { signal: ctrl.signal, cache: "no-store" });
+        return res.ok;
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(t);
+      }
+    }
+
+    async function resolveActiveEndpoint() {
+      const candidates = [];
+      const pushCand = (url, mode) => {
+        const clean = (url || "").trim().replace(/\/+$/, "");
+        if (!clean || candidates.some((c) => c.url === clean)) return;
+        candidates.push({ url: clean, mode: mode || classifyEndpoint(clean) });
+      };
+
+      if (lanUrl) pushCand(lanUrl, "lan");
+      pushCand(window.location.origin, classifyEndpoint(window.location.origin));
+      if (extUrl) pushCand(extUrl, "tailscale");
+
+      for (const c of candidates) {
+        const timeout = c.mode === "lan" ? 1600 : 2800;
+        if (await pingUrl(c.url, timeout)) {
+          activeBaseUrl = c.url;
+          connMode = c.mode;
+          updateConnBadge();
+          return true;
+        }
+      }
+
+      connMode = "offline";
+      updateConnBadge();
+      return false;
+    }
+
+    document.getElementById("connPill").onclick = async () => {
+      showToast("Проверка связи (Wi-Fi / Tailscale)...");
+      const ok = await resolveActiveEndpoint();
+      showToast(ok ? (connMode === "lan" ? "Подключено локально" : "Подключено через Tailscale") : "Хаб недоступен (Офлайн)");
+    };
+
     async function api(path, opts = {}) {
       const headers = new Headers(opts.headers || {});
       if (authToken) headers.set("Authorization", "Bearer " + authToken);
-      const res = await fetch(path, { ...opts, headers });
+      let res;
+      try {
+        res = await fetch((activeBaseUrl || "") + path, { ...opts, headers });
+      } catch (firstErr) {
+        const switched = await resolveActiveEndpoint();
+        if (!switched) throw firstErr;
+        res = await fetch((activeBaseUrl || "") + path, { ...opts, headers });
+      }
       if (!res.ok) {
         let errText = res.statusText;
         try {
@@ -229,19 +372,24 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
           <div style="font-weight:700;margin-bottom:6px;">Вход в JarvisHub Mobile</div>
           <div class="muted" style="margin-bottom:12px;">Отсканируйте QR-код из приложения на компьютере или вставьте токен <code>jhm-...</code>.</div>
           ${errorMsg ? `<div style="color:var(--red);font-size:12px;margin-bottom:10px;">${escapeHtml(errorMsg)}</div>` : ""}
-          <input id="tokenInput" class="input" placeholder="jhm-..." value="${escapeHtml(authToken)}" />
-          <button id="saveTokenBtn" class="btn btn-primary" style="width:100%;margin-top:10px;">Подключиться</button>
+          <label class="muted">Токен доступа</label>
+          <input id="tokenInput" class="input" style="margin:4px 0 10px;" placeholder="jhm-..." value="${escapeHtml(authToken)}" />
+          <label class="muted">Адрес дома (Wi-Fi LAN)</label>
+          <input id="lanInput" class="input" style="margin:4px 0 10px;" placeholder="http://192.168.1.x:47821" value="${escapeHtml(lanUrl || window.location.origin)}" />
+          <label class="muted">Второй адрес (Tailscale — с улицы)</label>
+          <input id="extInput" class="input" style="margin:4px 0 12px;" placeholder="http://100.x.y.z:47821" value="${escapeHtml(extUrl)}" />
+          <button id="saveTokenBtn" class="btn btn-primary" style="width:100%;">Подключиться</button>
         </div>
       `;
       document.getElementById("saveTokenBtn").onclick = () => {
         authToken = document.getElementById("tokenInput").value.trim();
+        lanUrl = document.getElementById("lanInput").value.trim().replace(/\/+$/, "");
+        extUrl = document.getElementById("extInput").value.trim().replace(/\/+$/, "");
         localStorage.setItem(STORAGE_KEY, authToken);
+        if (lanUrl) localStorage.setItem(LAN_URL_KEY, lanUrl);
+        if (extUrl) localStorage.setItem(EXT_URL_KEY, extUrl);
         boot();
       };
-    }
-
-    function escapeHtml(s) {
-      return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
     }
 
     function isMediaType(name) {
@@ -253,26 +401,48 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
     }
 
     function streamUrl(itemId) {
-      return `/api/files/${itemId}/stream?token=${encodeURIComponent(authToken)}`;
+      return `${activeBaseUrl || ""}/api/files/${itemId}/stream?token=${encodeURIComponent(authToken)}`;
     }
 
     async function boot() {
+      updateConnBadge();
       if (!authToken) {
         renderTokenGate();
         return;
       }
+      await resolveActiveEndpoint();
       try {
         identity = await api("/api/auth/me");
+        if (identity.lanUrl && !lanUrl) {
+          lanUrl = identity.lanUrl;
+          localStorage.setItem(LAN_URL_KEY, lanUrl);
+        }
+        if (identity.extUrl) {
+          extUrl = identity.extUrl;
+          localStorage.setItem(EXT_URL_KEY, extUrl);
+        }
+
         document.getElementById("deviceSub").textContent = `${identity.device.hostname} • ${identity.profileName}`;
         const badge = document.getElementById("roleBadge");
-        badge.textContent = identity.role === "admin" ? "Admin" : "Guest";
-        badge.className = identity.role === "admin" ? "badge" : "badge guest";
+        if (identity.role === "admin") {
+          badge.textContent = "Admin";
+          badge.className = "badge";
+        } else if (identity.role === "backup") {
+          badge.textContent = "Backup";
+          badge.className = "badge backup";
+        } else {
+          badge.textContent = "Guest";
+          badge.className = "badge guest";
+        }
 
         localTree = await api("/api/tree");
         if (identity.role === "admin") {
           document.getElementById("adminTabs").classList.remove("hidden");
           await refreshAdminData();
           renderAdminTab();
+        } else if (identity.role === "backup") {
+          document.getElementById("adminTabs").classList.add("hidden");
+          renderBackupPortal();
         } else {
           document.getElementById("adminTabs").classList.add("hidden");
           renderGuestPortal();
@@ -281,6 +451,14 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
         renderTokenGate(err.message);
       }
     }
+
+    setInterval(() => {
+      if (authToken) void resolveActiveEndpoint();
+    }, 15000);
+    window.addEventListener("online", () => { if (authToken) void resolveActiveEndpoint(); });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && authToken) void resolveActiveEndpoint();
+    });
 
     async function refreshAdminData() {
       try {
@@ -310,6 +488,241 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
         renderAdminTab();
       };
     });
+
+    function renderUploadQueueCard(rerenderFn) {
+      const nodes = (localTree && localTree.nodes) || [];
+      const bCfg = (identity && identity.backupConfig) || {};
+      if (!selectedUploadNodeId) {
+        if (bCfg.defaultNodeId) {
+          selectedUploadNodeId = String(bCfg.defaultNodeId);
+        } else if (nodes.length > 0) {
+          selectedUploadNodeId = String(nodes[0].id);
+        }
+      }
+
+      const doneCount = uploadQueue.filter((q) => q.status === "done").length;
+      const pendingOrErrCount = uploadQueue.filter((q) => q.status === "pending" || q.status === "error").length;
+      const errorCount = uploadQueue.filter((q) => q.status === "error").length;
+
+      return `
+        <div class="card">
+          <div class="row" style="margin-bottom:8px;">
+            <div>
+              <div style="font-weight:700;font-size:14px;">Выгрузка с iPhone на SSD / хаб</div>
+              ${bCfg.targetDir ? `<div class="mono" style="margin-top:2px;">Папка назначения: ${escapeHtml(bCfg.targetDir)}</div>` : ""}
+            </div>
+            <span class="pill">${connMode === "tailscale" ? "Через Tailscale" : connMode === "lan" ? "Через Wi-Fi" : "Офлайн"}</span>
+          </div>
+
+          <div style="display:flex;gap:8px;flex-direction:column;">
+            ${nodes.length > 0 ? `
+              <select id="uploadNodeId" class="input">
+                ${nodes.map((n) => `<option value="${n.id}" ${String(n.id) === String(selectedUploadNodeId) ? "selected" : ""}>${escapeHtml(n.title)}</option>`).join("")}
+              </select>
+            ` : `<div class="muted">Файлы будут сохранены в папку бэкапа.</div>`}
+
+            <input id="uploadFileInput" type="file" multiple accept="image/*,video/*,*/*" class="input" />
+
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="startUploadQueueBtn" class="btn btn-primary" ${uploadRunning || pendingOrErrCount === 0 ? "disabled" : ""}>
+                ${uploadRunning ? "Идёт загрузка..." : `Загрузить (${pendingOrErrCount})`}
+              </button>
+              ${errorCount > 0 ? `<button id="retryFailedBtn" class="btn btn-amber" ${uploadRunning ? "disabled" : ""}>Повторить ошибки (${errorCount})</button>` : ""}
+              ${doneCount > 0 ? `<button id="clearDoneBtn" class="btn" ${uploadRunning ? "disabled" : ""}>Очистить завершённые (${doneCount})</button>` : ""}
+            </div>
+          </div>
+
+          ${uploadQueue.length > 0 ? `
+            <div style="margin-top:12px;">
+              ${uploadQueue.map((item) => {
+                const statusText =
+                  item.status === "done"
+                    ? "Сохранено на SSD"
+                    : item.status === "uploading"
+                    ? `Загрузка ${item.progress}%`
+                    : item.status === "error"
+                    ? `Ошибка: ${item.errorMsg || "обрыв связи"}`
+                    : "В очереди";
+                const statusColor =
+                  item.status === "done"
+                    ? "var(--green)"
+                    : item.status === "error"
+                    ? "var(--red)"
+                    : item.status === "uploading"
+                    ? "var(--accent)"
+                    : "var(--muted)";
+                return `
+                  <div class="q-item">
+                    <div class="row">
+                      <div style="min-width:0;flex:1;">
+                        <div style="font-size:13px;font-weight:600;word-break:break-word;">${escapeHtml(item.name)}</div>
+                        <div class="muted" id="qtxt-${item.id}" style="color:${statusColor};">${formatBytes(item.size)} • ${escapeHtml(statusText)}</div>
+                      </div>
+                      ${item.status === "error" ? `<button class="pill retryOneBtn" data-qid="${item.id}" ${uploadRunning ? "disabled" : ""}>Повторить</button>` : ""}
+                    </div>
+                    <div class="q-bar-wrap">
+                      <div id="qprog-${item.id}" class="q-bar ${item.status === "error" ? "error" : ""}" style="width:${item.status === "done" ? 100 : item.progress}%;"></div>
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          ` : ""}
+
+          ${doneCount > 0 ? `
+            <div class="hint-box">
+              ✅ Загружено файлов: ${doneCount}. Копии проверены по размеру и сохранены на диск/SSD — после просмотра можете безопасно удалить их из галереи / «Файлов» iPhone для освобождения памяти.
+            </div>
+          ` : ""}
+        </div>
+      `;
+    }
+
+    function uploadSingleQueueItem(item) {
+      return new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+        const url = (activeBaseUrl || "") + "/api/backup/upload";
+        xhr.open("POST", url, true);
+        xhr.timeout = 120000;
+        xhr.setRequestHeader("Authorization", "Bearer " + authToken);
+        xhr.setRequestHeader("x-jarvis-relative-path", encodeURIComponent(item.name));
+        xhr.setRequestHeader("x-jarvis-size", String(item.size));
+        if (item.nodeId) {
+          xhr.setRequestHeader("x-jarvis-node-id", String(item.nodeId));
+        }
+
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            item.progress = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+            const bar = document.getElementById("qprog-" + item.id);
+            const txt = document.getElementById("qtxt-" + item.id);
+            if (bar) bar.style.width = item.progress + "%";
+            if (txt) txt.textContent = `${formatBytes(item.size)} • Загрузка ${item.progress}%`;
+          }
+        };
+
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            item.status = "done";
+            item.progress = 100;
+            item.errorMsg = "";
+            resolve(true);
+          } else {
+            let errMsg = "HTTP " + xhr.status;
+            try {
+              const j = JSON.parse(xhr.responseText);
+              if (j.error) errMsg = j.error;
+            } catch {}
+            item.status = "error";
+            item.errorMsg = errMsg;
+            resolve(false);
+          }
+        };
+
+        xhr.onerror = () => {
+          item.status = "error";
+          item.errorMsg = "Обрыв сети";
+          resolve(false);
+        };
+
+        xhr.ontimeout = () => {
+          item.status = "error";
+          item.errorMsg = "Таймаут сети";
+          resolve(false);
+        };
+
+        xhr.send(item.file);
+      });
+    }
+
+    async function processUploadQueue(onlyIds, rerenderFn) {
+      if (uploadRunning) return;
+      uploadRunning = true;
+      rerenderFn();
+
+      await resolveActiveEndpoint();
+      const targets = uploadQueue.filter((q) =>
+        onlyIds ? onlyIds.includes(q.id) : (q.status === "pending" || q.status === "error")
+      );
+
+      for (const item of targets) {
+        item.status = "uploading";
+        item.progress = 0;
+        item.errorMsg = "";
+        rerenderFn();
+
+        let ok = await uploadSingleQueueItem(item);
+        if (!ok && (item.errorMsg === "Обрыв сети" || item.errorMsg === "Таймаут сети")) {
+          const switched = await resolveActiveEndpoint();
+          if (switched) {
+            item.status = "uploading";
+            item.progress = 0;
+            rerenderFn();
+            ok = await uploadSingleQueueItem(item);
+          }
+        }
+        rerenderFn();
+      }
+
+      uploadRunning = false;
+      try {
+        localTree = await api("/api/tree");
+      } catch {}
+      rerenderFn();
+    }
+
+    function wireUploadQueueCard(rerenderFn) {
+      const sel = document.getElementById("uploadNodeId");
+      if (sel) {
+        sel.onchange = () => { selectedUploadNodeId = sel.value; };
+      }
+
+      const input = document.getElementById("uploadFileInput");
+      if (input) {
+        input.onchange = () => {
+          const files = Array.from(input.files || []);
+          for (const f of files) {
+            uploadQueue.push({
+              id: Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+              file: f,
+              name: f.name || "file.bin",
+              size: f.size,
+              nodeId: selectedUploadNodeId || "",
+              progress: 0,
+              status: "pending",
+              errorMsg: "",
+            });
+          }
+          input.value = "";
+          rerenderFn();
+        };
+      }
+
+      const startBtn = document.getElementById("startUploadQueueBtn");
+      if (startBtn) {
+        startBtn.onclick = () => void processUploadQueue(null, rerenderFn);
+      }
+
+      const retryAllBtn = document.getElementById("retryFailedBtn");
+      if (retryAllBtn) {
+        retryAllBtn.onclick = () => {
+          const errIds = uploadQueue.filter((q) => q.status === "error").map((q) => q.id);
+          void processUploadQueue(errIds, rerenderFn);
+        };
+      }
+
+      const clearBtn = document.getElementById("clearDoneBtn");
+      if (clearBtn) {
+        clearBtn.onclick = () => {
+          uploadQueue = uploadQueue.filter((q) => q.status !== "done");
+          rerenderFn();
+        };
+      }
+
+      document.querySelectorAll(".retryOneBtn").forEach((b) => {
+        b.onclick = () => void processUploadQueue([b.dataset.qid], rerenderFn);
+      });
+    }
 
     function drawMiniCore(canvas, mode) {
       if (!canvas) return;
@@ -501,18 +914,8 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
 
       if (activeTab === "files") {
         const localItems = (localTree && localTree.items) || [];
-        const nodes = (localTree && localTree.nodes) || [];
         root.innerHTML = `
-          <div class="card">
-            <div style="font-weight:600;font-size:13px;margin-bottom:8px;">Загрузить файл с iPhone на ${escapeHtml(identity.device.hostname)}</div>
-            <div style="display:flex;gap:8px;flex-direction:column;">
-              <select id="uploadNodeId" class="input">
-                ${nodes.map((n) => `<option value="${n.id}">${escapeHtml(n.title)}</option>`).join("")}
-              </select>
-              <input id="uploadFileInput" type="file" class="input" />
-              <button id="uploadBtn" class="btn btn-primary">Загрузить на хаб</button>
-            </div>
-          </div>
+          ${renderUploadQueueCard(renderAdminTab)}
 
           <div class="card">
             <div class="row" style="margin-bottom:8px;">
@@ -548,34 +951,12 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
           ` : ""}
         `;
 
+        wireUploadQueueCard(renderAdminTab);
+
         document.getElementById("refreshFilesBtn").onclick = async () => {
           localTree = await api("/api/tree");
           await refreshAdminData();
           renderAdminTab();
-        };
-
-        document.getElementById("uploadBtn").onclick = async () => {
-          const f = document.getElementById("uploadFileInput").files[0];
-          if (!f) { showToast("Выберите файл"); return; }
-          const nodeId = document.getElementById("uploadNodeId").value;
-          try {
-            const res = await fetch("/api/transfer/upload", {
-              method: "POST",
-              headers: {
-                "Authorization": "Bearer " + authToken,
-                "x-jarvis-relative-path": encodeURIComponent(f.name).replace(/%2F/g, "/"),
-                "x-jarvis-size": String(f.size),
-                "x-jarvis-node-id": nodeId,
-              },
-              body: f,
-            });
-            if (!res.ok) throw new Error("HTTP " + res.status);
-            showToast("Файл загружен на хаб!");
-            localTree = await api("/api/tree");
-            renderAdminTab();
-          } catch (e) {
-            showToast("Ошибка загрузки: " + e.message);
-          }
         };
 
         document.querySelectorAll(".playBtn").forEach((b) => {
@@ -634,12 +1015,12 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
         </div>
 
         <div class="card">
-          <div style="font-weight:600;font-size:13px;margin-bottom:8px;">Гостевые и мобильные профили</div>
+          <div style="font-weight:600;font-size:13px;margin-bottom:8px;">Мобильные профили доступа</div>
           ${accessProfiles.map((pr) => `
             <div class="row" style="padding:8px 0;border-top:1px solid var(--border);">
               <div>
                 <div style="font-size:13px;font-weight:600;">${escapeHtml(pr.name)} (${pr.role})</div>
-                <div class="muted">${pr.isActive ? "Активен" : "Заблокирован"}</div>
+                <div class="muted">${pr.isActive ? "Активен" : "Заблокирован"}${pr.targetDir ? " • " + escapeHtml(pr.targetDir) : ""}</div>
               </div>
               <button class="pill toggleProfBtn" data-id="${pr.id}" data-active="${pr.isActive ? "0" : "1"}">${pr.isActive ? "Заблокировать" : "Включить"}</button>
             </div>
@@ -706,20 +1087,62 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
       });
     }
 
+    function renderBackupPortal() {
+      const root = document.getElementById("appRoot");
+      const items = (localTree && localTree.items) || [];
+      root.innerHTML = `
+        ${renderUploadQueueCard(renderBackupPortal)}
+        <div class="card">
+          <div class="row" style="margin-bottom:8px;">
+            <strong>Сохранённые файлы в разделе (${items.length})</strong>
+            <button id="refreshBackupBtn" class="pill">Обновить</button>
+          </div>
+          ${activeMediaItem ? renderMediaPlayerCard(activeMediaItem, renderBackupPortal) : ""}
+          ${items.map((it) => {
+            const mt = isMediaType(it.name);
+            return `
+              <div style="padding:8px 0;border-top:1px solid var(--border);">
+                <div class="row">
+                  <div>
+                    <div style="font-size:13px;font-weight:600;">${escapeHtml(it.name)}</div>
+                    <div class="muted">${escapeHtml(it.nodePath)}</div>
+                  </div>
+                  ${it.itemType === "file" ? `<button class="btn btn-primary guestPlay" data-id="${it.id}" data-name="${escapeHtml(it.name)}" data-m="${mt}">${mt === "image" ? "🖼 Фото" : mt === "video" ? "▶ Видео" : "Открыть"}</button>` : `<span class="muted">Папка</span>`}
+                </div>
+              </div>
+            `;
+          }).join("") || '<div class="muted">В этом разделе пока нет загруженных файлов</div>'}
+        </div>
+      `;
+
+      wireUploadQueueCard(renderBackupPortal);
+
+      document.getElementById("refreshBackupBtn").onclick = async () => {
+        localTree = await api("/api/tree");
+        renderBackupPortal();
+      };
+      document.querySelectorAll(".guestPlay").forEach((b) => {
+        b.onclick = () => {
+          activeMediaItem = { id: b.dataset.id, name: b.dataset.name, mediaType: b.dataset.m };
+          renderBackupPortal();
+        };
+      });
+    }
+
     function renderGuestPortal() {
       const root = document.getElementById("appRoot");
       const nodes = (localTree && localTree.nodes) || [];
       const items = (localTree && localTree.items) || [];
-      const visibleItems = selectedGuestNode
-        ? items.filter((i) => i.nodeId === selectedGuestNode || i.nodePath.includes(selectedGuestNode))
+      const visibleItems = selectedFilterNode
+        ? items.filter((i) => i.nodeId === selectedFilterNode || i.nodePath.includes(selectedFilterNode))
         : items;
 
       root.innerHTML = `
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
-          <button class="pill ${!selectedGuestNode ? "active" : ""}" data-nid="">Все доступные (${items.length})</button>
-          ${nodes.map((n) => `<button class="pill ${selectedGuestNode == n.id ? "active" : ""}" data-nid="${n.id}">${escapeHtml(n.title)}</button>`).join("")}
+          <button class="pill ${!selectedFilterNode ? "active" : ""}" data-nid="">Все доступные (${items.length})</button>
+          ${nodes.map((n) => `<button class="pill ${selectedFilterNode == n.id ? "active" : ""}" data-nid="${n.id}">${escapeHtml(n.title)}</button>`).join("")}
         </div>
-        ${activeMediaItem ? renderMediaPlayerCard(activeMediaItem) : ""}
+        ${activeMediaItem ? renderMediaPlayerCard(activeMediaItem, renderGuestPortal) : ""}
         ${visibleItems.map((it) => {
           const mt = isMediaType(it.name);
           return `
@@ -736,7 +1159,7 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
 
       document.querySelectorAll("[data-nid]").forEach((p) => {
         p.onclick = () => {
-          selectedGuestNode = p.dataset.nid ? Number(p.dataset.nid) : null;
+          selectedFilterNode = p.dataset.nid ? Number(p.dataset.nid) : null;
           renderGuestPortal();
         };
       });
@@ -748,7 +1171,7 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
       });
     }
 
-    function renderMediaPlayerCard(item) {
+    function renderMediaPlayerCard(item, rerenderFn) {
       const src = streamUrl(item.id);
       let body = `<a href="${src}" target="_blank" class="btn btn-primary">Открыть файл</a>`;
       if (item.mediaType === "video") {
@@ -758,11 +1181,15 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
       } else if (item.mediaType === "image") {
         body = `<img class="preview" src="${src}" alt="${escapeHtml(item.name)}" />`;
       }
+      setTimeout(() => {
+        const btn = document.getElementById("closeMediaPreviewBtn");
+        if (btn) btn.onclick = () => { activeMediaItem = null; rerenderFn(); };
+      }, 0);
       return `
         <div class="card">
           <div class="row">
             <strong>${escapeHtml(item.name)}</strong>
-            <button class="pill" onclick="activeMediaItem=null;renderGuestPortal();">Закрыть</button>
+            <button id="closeMediaPreviewBtn" class="pill">Закрыть</button>
           </div>
           ${body}
         </div>

@@ -23,6 +23,13 @@ pub enum AuthIdentity {
         name: String,
         allowed_node_ids: HashSet<i64>,
     },
+    MobileBackup {
+        profile_id: i64,
+        name: String,
+        allowed_node_ids: HashSet<i64>,
+        default_node_id: Option<i64>,
+        target_dir: Option<String>,
+    },
 }
 
 #[derive(Serialize)]
@@ -47,9 +54,10 @@ pub async fn ensure_default_admin_profile(pool: &SqlitePool) {
         "CREATE TABLE IF NOT EXISTS access_profiles (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
-            role TEXT NOT NULL CHECK (role IN ('admin', 'guest')),
+            role TEXT NOT NULL CHECK (role IN ('admin', 'guest', 'backup')),
             token TEXT NOT NULL UNIQUE,
             allowed_node_ids_json TEXT NOT NULL DEFAULT '[]',
+            target_dir TEXT NULL,
             is_active INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
             last_used_at TEXT NULL
@@ -134,15 +142,15 @@ pub async fn authenticate_request(
         return Ok(AuthIdentity::PeerMesh);
     }
 
-    let profile: Option<(i64, String, String, String, i64)> = sqlx::query_as(
-        "SELECT id, name, role, allowed_node_ids_json, is_active FROM access_profiles WHERE token = ?1 LIMIT 1",
+    let profile: Option<(i64, String, String, String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT id, name, role, allowed_node_ids_json, target_dir, is_active FROM access_profiles WHERE token = ?1 LIMIT 1",
     )
     .bind(&token_val)
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|e| auth_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Ошибка БД: {}", e)))?;
 
-    let Some((id, name, role, allowed_json, is_active)) = profile else {
+    let Some((id, name, role, allowed_json, target_dir, is_active)) = profile else {
         return Err(auth_err(
             StatusCode::UNAUTHORIZED,
             "Неверный токен доступа или ключ пары",
@@ -179,6 +187,18 @@ pub async fn authenticate_request(
 
     let expanded = expand_allowed_node_ids(&explicit_ids, &nodes);
 
+    if role == "backup" {
+        return Ok(AuthIdentity::MobileBackup {
+            profile_id: id,
+            name,
+            allowed_node_ids: expanded,
+            default_node_id: explicit_ids.first().copied(),
+            target_dir: target_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        });
+    }
+
     Ok(AuthIdentity::MobileGuest {
         profile_id: id,
         name,
@@ -189,7 +209,7 @@ pub async fn authenticate_request(
 pub fn require_admin(identity: &AuthIdentity) -> Result<(), Response> {
     match identity {
         AuthIdentity::PeerMesh | AuthIdentity::MobileAdmin { .. } => Ok(()),
-        AuthIdentity::MobileGuest { .. } => Err(auth_err(
+        AuthIdentity::MobileGuest { .. } | AuthIdentity::MobileBackup { .. } => Err(auth_err(
             StatusCode::FORBIDDEN,
             "Доступ запрещён: операция доступна только профилю Admin",
         )),
@@ -219,11 +239,14 @@ pub fn filter_tree_for_identity(
     mut tree: DeviceTreeResponse,
     identity: &AuthIdentity,
 ) -> DeviceTreeResponse {
-    let AuthIdentity::MobileGuest {
-        allowed_node_ids, ..
-    } = identity
-    else {
-        return tree;
+    let allowed_node_ids = match identity {
+        AuthIdentity::MobileGuest {
+            allowed_node_ids, ..
+        }
+        | AuthIdentity::MobileBackup {
+            allowed_node_ids, ..
+        } => allowed_node_ids,
+        _ => return tree,
     };
 
     tree.items.retain(|item| allowed_node_ids.contains(&item.node_id));
@@ -370,5 +393,84 @@ mod tests {
         assert!(constant_time_eq("jh-abc-123", "jh-abc-123"));
         assert!(!constant_time_eq("jh-abc-123", "jh-abc-124"));
         assert!(!constant_time_eq("jh-abc", "jh-abc-123"));
+    }
+
+    #[test]
+    fn backup_role_restricts_admin_and_filters_tree() {
+        let mut allowed = HashSet::new();
+        allowed.insert(10);
+        let backup = AuthIdentity::MobileBackup {
+            profile_id: 5,
+            name: "iPhone SSD Backup".to_string(),
+            allowed_node_ids: allowed,
+            default_node_id: Some(10),
+            target_dir: Some("/tmp/ssd".to_string()),
+        };
+        assert!(require_admin(&backup).is_err());
+
+        let tree = DeviceTreeResponse {
+            device: PingResponse {
+                hostname: "Hub".to_string(),
+                os: "macos".to_string(),
+                ip: "127.0.0.1".to_string(),
+                port: 47821,
+                version: "2.0.0".to_string(),
+                requires_pairing: true,
+            },
+            nodes: vec![
+                TreeNodeDto {
+                    id: 1,
+                    parent_id: None,
+                    title: "IT".to_string(),
+                    icon: "cpu".to_string(),
+                    sort_order: 0,
+                    created_at: "".to_string(),
+                },
+                TreeNodeDto {
+                    id: 10,
+                    parent_id: None,
+                    title: "Загрузки с Айфона".to_string(),
+                    icon: "smartphone".to_string(),
+                    sort_order: 1,
+                    created_at: "".to_string(),
+                },
+            ],
+            items: vec![
+                TreeItemDto {
+                    id: 100,
+                    node_id: 1,
+                    node_path: "IT".to_string(),
+                    name: "secret.env".to_string(),
+                    physical_path: "/tmp/secret.env".to_string(),
+                    item_type: "file".to_string(),
+                    device_name: "Hub".to_string(),
+                    size_bytes: None,
+                    tags: vec![],
+                    notes: "".to_string(),
+                    is_pinned: false,
+                    added_at: "".to_string(),
+                },
+                TreeItemDto {
+                    id: 101,
+                    node_id: 10,
+                    node_path: "Загрузки с Айфона".to_string(),
+                    name: "IMG_001.jpg".to_string(),
+                    physical_path: "/tmp/ssd/IMG_001.jpg".to_string(),
+                    item_type: "file".to_string(),
+                    device_name: "Hub".to_string(),
+                    size_bytes: None,
+                    tags: vec![],
+                    notes: "".to_string(),
+                    is_pinned: false,
+                    added_at: "".to_string(),
+                },
+            ],
+            synced_at: "".to_string(),
+        };
+
+        let filtered = filter_tree_for_identity(tree, &backup);
+        assert_eq!(filtered.nodes.len(), 1);
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].name, "IMG_001.jpg");
     }
 }

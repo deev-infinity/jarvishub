@@ -246,13 +246,15 @@ export async function listAccessProfiles(): Promise<AccessProfile[]> {
 
 export async function createAccessProfile(
   name: string,
-  role: "admin" | "guest",
-  allowedNodeIds: number[]
+  role: "admin" | "guest" | "backup",
+  allowedNodeIds: number[],
+  targetDir?: string | null
 ): Promise<AccessProfile> {
   return invoke<AccessProfile>("create_access_profile", {
     name,
     role,
     allowedNodeIds,
+    targetDir: targetDir ?? null,
   });
 }
 

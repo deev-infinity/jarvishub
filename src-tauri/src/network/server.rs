@@ -6,7 +6,8 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -19,6 +20,7 @@ use tokio_util::io::ReaderStream;
 use walkdir::WalkDir;
 
 use crate::commands::device::get_device_info;
+use crate::commands::files::expand_user_path;
 use crate::commands::jarvis::{jarvis_gemini_generate, load_gemini_api_key};
 use crate::commands::projects::{
     list_projects_from_pool, toggle_project_task_in_pool, upsert_project_in_pool,
@@ -75,10 +77,43 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ErrorBody { error: msg.into() })).into_response()
 }
 
+const MOBILE_ICON_PNG: &[u8] = include_bytes!("../../icons/128x128@2x.png");
+
+fn attach_cors_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "authorization, content-type, range, x-jarvis-secret, x-jarvis-relative-path, x-jarvis-target-dir, x-jarvis-size, x-jarvis-sha256, x-jarvis-node-id, x-jarvis-attach-rel, x-jarvis-attach-type",
+        ),
+    );
+}
+
+async fn cors_middleware(req: Request<Body>, next: Next) -> Response {
+    if req.method() == Method::OPTIONS {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NO_CONTENT;
+        attach_cors_headers(resp.headers_mut());
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    attach_cors_headers(resp.headers_mut());
+    resp
+}
+
 pub fn build_router(state: Arc<NetworkState>) -> Router {
     Router::new()
         .route("/mobile", get(handle_mobile_page))
         .route("/mobile/manifest.json", get(handle_mobile_manifest))
+        .route("/mobile/icon.png", get(handle_mobile_icon))
         .route("/api/ping", get(handle_ping))
         .route("/api/auth/me", get(handle_auth_me))
         .route("/api/tree", get(handle_tree))
@@ -93,9 +128,11 @@ pub fn build_router(state: Arc<NetworkState>) -> Router {
         .route("/api/jarvis/chat", post(handle_mobile_jarvis_chat))
         .route("/api/files/{id}/stream", get(handle_file_stream))
         .route("/api/transfer/upload", post(handle_upload))
+        .route("/api/backup/upload", post(handle_backup_upload))
         .route("/api/transfer/pull", post(handle_pull))
         .route("/api/clipboard", post(handle_clipboard))
         .route("/ws", get(handle_ws))
+        .layer(middleware::from_fn(cors_middleware))
         .with_state(state)
 }
 
@@ -137,6 +174,19 @@ async fn handle_mobile_manifest() -> Response {
     resp
 }
 
+async fn handle_mobile_icon() -> Response {
+    let mut resp = Response::new(Body::from(MOBILE_ICON_PNG));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("image/png"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    resp
+}
+
 async fn handle_ping(State(state): State<Arc<NetworkState>>) -> Response {
     let requires_pairing = !state.get_pairing_secret().await.trim().is_empty();
     Json(local_device_ping(state.port, requires_pairing)).into_response()
@@ -152,17 +202,82 @@ async fn handle_auth_me(
         Err(resp) => return resp,
     };
 
-    let (role, profile_name) = match &identity {
-        AuthIdentity::PeerMesh => ("admin", "PeerMesh".to_string()),
-        AuthIdentity::MobileAdmin { name, .. } => ("admin", name.clone()),
-        AuthIdentity::MobileGuest { name, .. } => ("guest", name.clone()),
+    let (role, profile_name, backup_config) = match &identity {
+        AuthIdentity::PeerMesh => (
+            "admin",
+            "PeerMesh".to_string(),
+            Some(serde_json::json!({
+                "targetDir": default_transfer_dir().to_string_lossy().to_string(),
+                "defaultNodeId": Option::<i64>::None,
+                "allowedNodeIds": Vec::<i64>::new(),
+            })),
+        ),
+        AuthIdentity::MobileAdmin { name, .. } => {
+            let saved_dir: Option<String> = sqlx::query_scalar::<_, String>(
+                "SELECT value FROM app_settings WHERE key = 'default_transfer_dir' LIMIT 1",
+            )
+            .fetch_optional(&state.db_pool)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+            (
+                "admin",
+                name.clone(),
+                Some(serde_json::json!({
+                    "targetDir": saved_dir.unwrap_or_else(|| default_transfer_dir().to_string_lossy().to_string()),
+                    "defaultNodeId": Option::<i64>::None,
+                    "allowedNodeIds": Vec::<i64>::new(),
+                })),
+            )
+        }
+        AuthIdentity::MobileGuest { name, .. } => ("guest", name.clone(), None),
+        AuthIdentity::MobileBackup {
+            name,
+            allowed_node_ids,
+            default_node_id,
+            target_dir,
+            ..
+        } => {
+            let mut sorted_ids: Vec<i64> = allowed_node_ids.iter().copied().collect();
+            sorted_ids.sort_unstable();
+            let resolved_dir = target_dir
+                .clone()
+                .unwrap_or_else(|| default_transfer_dir().to_string_lossy().to_string());
+            (
+                "backup",
+                name.clone(),
+                Some(serde_json::json!({
+                    "targetDir": resolved_dir,
+                    "defaultNodeId": default_node_id.or_else(|| sorted_ids.first().copied()),
+                    "allowedNodeIds": sorted_ids,
+                })),
+            )
+        }
     };
 
-    let requires_pairing = !state.get_pairing_secret().await.trim().is_empty();
+    let ext_url: Option<String> = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM app_settings WHERE key = 'mobile_external_base_url' LIMIT 1",
+    )
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten()
+    .map(|s| s.trim().trim_end_matches('/').to_string())
+    .filter(|s| !s.is_empty());
+
+    let ping = local_device_ping(state.port, !state.get_pairing_secret().await.trim().is_empty());
+    let lan_url = format!("http://{}:{}", ping.ip, ping.port);
+
     Json(serde_json::json!({
         "role": role,
         "profileName": profile_name,
-        "device": local_device_ping(state.port, requires_pairing),
+        "device": ping,
+        "lanUrl": lan_url,
+        "extUrl": ext_url,
+        "backupConfig": backup_config,
     }))
     .into_response()
 }
@@ -449,8 +564,8 @@ async fn handle_list_profiles(
         return resp;
     }
 
-    let rows: Vec<(i64, String, String, String, i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, name, role, allowed_node_ids_json, is_active, last_used_at FROM access_profiles ORDER BY id ASC",
+    let rows: Vec<(i64, String, String, String, Option<String>, i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, name, role, allowed_node_ids_json, target_dir, is_active, last_used_at FROM access_profiles ORDER BY id ASC",
     )
     .fetch_all(&state.db_pool)
     .await
@@ -458,16 +573,19 @@ async fn handle_list_profiles(
 
     let profiles: Vec<_> = rows
         .into_iter()
-        .map(|(id, name, role, allowed_json, is_active, last_used_at)| {
-            serde_json::json!({
-                "id": id,
-                "name": name,
-                "role": role,
-                "allowedNodeIdsJson": allowed_json,
-                "isActive": is_active != 0,
-                "lastUsedAt": last_used_at,
-            })
-        })
+        .map(
+            |(id, name, role, allowed_json, target_dir, is_active, last_used_at)| {
+                serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "role": role,
+                    "allowedNodeIdsJson": allowed_json,
+                    "targetDir": target_dir,
+                    "isActive": is_active != 0,
+                    "lastUsedAt": last_used_at,
+                })
+            },
+        )
         .collect();
 
     Json(serde_json::json!({ "profiles": profiles })).into_response()
@@ -765,16 +883,21 @@ async fn handle_file_stream(
         return json_error(StatusCode::NOT_FOUND, "Элемент не найден");
     };
 
-    if let AuthIdentity::MobileGuest {
-        allowed_node_ids, ..
-    } = &identity
-    {
-        if !allowed_node_ids.contains(&node_id) {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                "Доступ запрещён: файл вне разрешённых разделов",
-            );
+    match &identity {
+        AuthIdentity::MobileGuest {
+            allowed_node_ids, ..
         }
+        | AuthIdentity::MobileBackup {
+            allowed_node_ids, ..
+        } => {
+            if !allowed_node_ids.contains(&node_id) {
+                return json_error(
+                    StatusCode::FORBIDDEN,
+                    "Доступ запрещён: файл вне разрешённых разделов",
+                );
+            }
+        }
+        _ => {}
     }
 
     if item_type != "file" {
@@ -995,6 +1118,268 @@ async fn handle_upload(
     Json(UploadAckResponse {
         ok: true,
         saved_path: saved_str,
+        size_bytes: total_bytes,
+        sha256: actual_sha256,
+        attached_item_id,
+    })
+    .into_response()
+}
+
+fn pick_unique_backup_dest(target_dir: &Path, rel_path: &Path) -> PathBuf {
+    let candidate = target_dir.join(rel_path);
+    if !candidate.exists() {
+        return candidate;
+    }
+
+    let parent = candidate.parent().unwrap_or(target_dir);
+    let stem = candidate
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = candidate.extension().and_then(|e| e.to_str());
+
+    for idx in 1..10000 {
+        let filename = match ext {
+            Some(e) if !e.is_empty() => format!("{}_{}.{}", stem, idx, e),
+            _ => format!("{}_{}", stem, idx),
+        };
+        let next = parent.join(filename);
+        if !next.exists() {
+            return next;
+        }
+    }
+
+    candidate
+}
+
+async fn handle_backup_upload(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let (target_dir, attach_node_id, sender_label) = match &identity {
+        AuthIdentity::MobileGuest { .. } => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "Доступ запрещён: гостевому профилю недоступна выгрузка файлов",
+            );
+        }
+        AuthIdentity::MobileBackup {
+            name,
+            allowed_node_ids,
+            default_node_id,
+            target_dir,
+            ..
+        } => {
+            let requested_node = headers
+                .get("x-jarvis-node-id")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<i64>().ok());
+
+            let node_id = match requested_node {
+                Some(id) if allowed_node_ids.contains(&id) => Some(id),
+                Some(_) => {
+                    return json_error(
+                        StatusCode::FORBIDDEN,
+                        "Доступ запрещён: выбранный раздел не разрешён для этого Backup-профиля",
+                    );
+                }
+                None => *default_node_id,
+            };
+
+            let dir = match target_dir {
+                Some(raw) if !raw.trim().is_empty() => {
+                    expand_user_path(raw).unwrap_or_else(|_| PathBuf::from(raw.trim()))
+                }
+                _ => default_transfer_dir(),
+            };
+            (dir, node_id, name.clone())
+        }
+        AuthIdentity::PeerMesh | AuthIdentity::MobileAdmin { .. } => {
+            let header_dir = match header_decoded(&headers, "x-jarvis-target-dir") {
+                Ok(Some(val)) if !val.trim().is_empty() => {
+                    Some(expand_user_path(&val).unwrap_or_else(|_| PathBuf::from(val.trim())))
+                }
+                Ok(_) => None,
+                Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+            };
+            let dir = match header_dir {
+                Some(d) => d,
+                None => {
+                    let db_dir: Option<String> = sqlx::query_scalar::<_, String>(
+                        "SELECT value FROM app_settings WHERE key = 'default_transfer_dir' LIMIT 1",
+                    )
+                    .fetch_optional(&state.db_pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+
+                    db_dir
+                        .map(|raw| expand_user_path(&raw).unwrap_or_else(|_| PathBuf::from(raw)))
+                        .unwrap_or_else(default_transfer_dir)
+                }
+            };
+            let node_id = headers
+                .get("x-jarvis-node-id")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<i64>().ok());
+            (dir, node_id, "Admin Mobile".to_string())
+        }
+    };
+
+    let raw_rel = match header_decoded(&headers, "x-jarvis-relative-path") {
+        Ok(Some(val)) => val,
+        Ok(None) => return json_error(StatusCode::BAD_REQUEST, "Отсутствует x-jarvis-relative-path"),
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+
+    let rel_path = match sanitize_relative_path(&raw_rel) {
+        Ok(p) => p,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+
+    let expected_sha256 = headers
+        .get("x-jarvis-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let expected_size = headers
+        .get("x-jarvis-size")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let dest_path = pick_unique_backup_dest(&target_dir, &rel_path);
+    if let Some(parent) = dest_path.parent() {
+        if let Err(e) = tokio::fs::create_dir_all(parent).await {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Не удалось создать папку '{}': {}", parent.display(), e),
+            );
+        }
+    }
+
+    let part_path = dest_path.with_extension(format!("jarvispart.{}", Utc::now().timestamp_millis()));
+    let mut file = match tokio::fs::File::create(&part_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Не удалось создать файл '{}': {}", part_path.display(), e),
+            );
+        }
+    };
+
+    let mut stream = body.into_data_stream();
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("Ошибка чтения потока: {}", e),
+                );
+            }
+        };
+
+        if let Err(e) = file.write_all(&chunk).await {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Ошибка записи на диск: {}", e),
+            );
+        }
+
+        hasher.update(&chunk);
+        total_bytes += chunk.len() as u64;
+    }
+
+    if let Err(e) = file.flush().await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Ошибка сброса буфера: {}", e),
+        );
+    }
+    drop(file);
+
+    let actual_sha256 = hex::encode(hasher.finalize());
+
+    if let Some(exp_size) = expected_size {
+        if exp_size != total_bytes {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "Файл загружен не полностью: ожидалось {} Б, получено {} Б",
+                    exp_size, total_bytes
+                ),
+            );
+        }
+    }
+
+    if let Some(ref exp_sha) = expected_sha256 {
+        if !verify_sha256(exp_sha, &actual_sha256) {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Контрольная сумма SHA-256 не совпала".to_string(),
+            );
+        }
+    }
+
+    if let Err(e) = tokio::fs::rename(&part_path, &dest_path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Не удалось сохранить файл '{}': {}", dest_path.display(), e),
+        );
+    }
+
+    let mut attached_item_id: Option<i64> = None;
+    if let Some(nid) = attach_node_id {
+        let saved_str = dest_path.to_string_lossy().to_string();
+        let file_name = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("BackupFile")
+            .to_string();
+        let hostname = get_device_info()
+            .map(|d| d.hostname)
+            .unwrap_or_else(|_| "Local-Device".to_string());
+        let note = format!("Загружено с мобильного ({})", sender_label);
+
+        if let Ok(res) = sqlx::query(
+            "INSERT INTO items (node_id, name, physical_path, item_type, device_name, tags, notes, is_pinned) VALUES (?1, ?2, ?3, 'file', ?4, '[\"mobile-backup\"]', ?5, 0)",
+        )
+        .bind(nid)
+        .bind(&file_name)
+        .bind(&saved_str)
+        .bind(&hostname)
+        .bind(&note)
+        .execute(&state.db_pool)
+        .await
+        {
+            attached_item_id = Some(res.last_insert_rowid());
+            state.emit_event("local-items-updated", saved_str);
+            state.broadcast_ws("tree_changed");
+        }
+    }
+
+    Json(UploadAckResponse {
+        ok: true,
+        saved_path: dest_path.to_string_lossy().to_string(),
         size_bytes: total_bytes,
         sha256: actual_sha256,
         attached_item_id,
@@ -1346,7 +1731,7 @@ mod tests {
         .unwrap();
 
         sqlx::query(
-            "CREATE TABLE IF NOT EXISTS access_profiles (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, role TEXT NOT NULL, token TEXT NOT NULL UNIQUE, allowed_node_ids_json TEXT NOT NULL DEFAULT '[]', is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT '', last_used_at TEXT NULL)",
+            "CREATE TABLE IF NOT EXISTS access_profiles (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('admin', 'guest', 'backup')), token TEXT NOT NULL UNIQUE, allowed_node_ids_json TEXT NOT NULL DEFAULT '[]', target_dir TEXT NULL, is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT '', last_used_at TEXT NULL)",
         )
         .execute(&pool)
         .await
@@ -1692,5 +2077,102 @@ mod tests {
         assert_eq!(val["projects"][0]["title"], "311 Radar");
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn rbac_backup_upload_enforces_scope_and_blocks_guest_and_admin_routes() {
+        let (state, db_path) = setup_test_state().await;
+        let backup_dir = std::env::temp_dir().join(format!("jarvis_backup_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&backup_dir);
+        fs::create_dir_all(&backup_dir).unwrap();
+        let backup_dir_str = backup_dir.to_string_lossy().to_string();
+
+        sqlx::query(
+            "INSERT INTO access_profiles (id, name, role, token, allowed_node_ids_json, target_dir, is_active) VALUES (4, 'iPhoneBackup', 'backup', 'jhm-backup-mock', '[3]', ?1, 1)",
+        )
+        .bind(&backup_dir_str)
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+
+        let app = build_router(state.clone());
+
+        // 1. Backup profile blocked from Admin routes
+        let admin_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/projects")
+                    .header("authorization", "Bearer jhm-backup-mock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Guest profile blocked from backup upload
+        let guest_upload = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/upload")
+                    .header("authorization", "Bearer jhm-guest-mock")
+                    .header("x-jarvis-relative-path", "photo.jpg")
+                    .body(Body::from("abc"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_upload.status(), StatusCode::FORBIDDEN);
+
+        // 3. Backup profile blocked from uploading to disallowed node_id (1 = IT)
+        let disallowed_node_upload = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/upload")
+                    .header("authorization", "Bearer jhm-backup-mock")
+                    .header("x-jarvis-relative-path", "photo.jpg")
+                    .header("x-jarvis-node-id", "1")
+                    .body(Body::from("abc"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disallowed_node_upload.status(), StatusCode::FORBIDDEN);
+
+        // 4. Backup profile succeeds uploading to configured SSD folder and attaches to node 3
+        let payload = b"iphone-photo-bytes-123".to_vec();
+        let ok_upload = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/upload")
+                    .header("authorization", "Bearer jhm-backup-mock")
+                    .header("x-jarvis-relative-path", "IMG_0001.JPG")
+                    .header("x-jarvis-size", payload.len().to_string())
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_upload.status(), StatusCode::OK);
+
+        let ack_bytes = axum::body::to_bytes(ok_upload.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let ack: UploadAckResponse = serde_json::from_slice(&ack_bytes).unwrap();
+        assert!(ack.ok);
+        assert_eq!(ack.size_bytes, payload.len() as u64);
+        assert!(ack.attached_item_id.is_some());
+        assert!(Path::new(&ack.saved_path).starts_with(&backup_dir));
+        assert_eq!(fs::read(&ack.saved_path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&backup_dir);
+        let _ = fs::remove_file(&db_path);
     }
 }

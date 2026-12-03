@@ -229,7 +229,7 @@ export const TOOL_DECLARATIONS = [
   {
     name: "create_file",
     description:
-      "Создать новый файл (скрипт, код, конфиг, документ) на диске и привязать его в JarvisHub ТОЛЬКО когда пользователь прямо просит написать код/скрипт/документ. ЗАПРЕЩЕНО использовать как костыль для создания папок, переноса файлов или привязки к разделам — для этого есть fs_create_directory, fs_move_or_copy и hub_add_item.",
+      "Создать новый файл (скрипт, код, конфиг, документ) на диске и привязать его в JarvisHub ТОЛЬКО когда пользователь прямо просит написать код/скрипт/документ. ЗАПРЕЩЕНО использовать как костыль для создания разделов, подразделов, папок, переноса файлов или привязки к разделам — для этого есть hub_create_section, hub_create_subsection, fs_create_directory, fs_move_or_copy и hub_add_item.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -525,6 +525,48 @@ export const TOOL_DECLARATIONS = [
       required: ["item_id_or_name"],
     },
   },
+  {
+    name: "hub_create_section",
+    description:
+      "Создать новый раздел верхнего уровня в структуре JarvisHub (аналог кнопки «+ Раздел» в сайдбаре). ВСЕГДА используй этот инструмент при запросе «создай раздел ...».",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        name: {
+          type: "STRING",
+          description: "Название нового раздела верхнего уровня (например, «Загрузки с Айфона»).",
+        },
+        icon: {
+          type: "STRING",
+          description: "Необязательное имя иконки Lucide (например, folder, smartphone, hard-drive, cpu, film, briefcase).",
+        },
+        color: {
+          type: "STRING",
+          description: "Необязательный цвет акцента раздела (например, #38BDF8).",
+        },
+      },
+      required: ["name"],
+    },
+  },
+  {
+    name: "hub_create_subsection",
+    description:
+      "Создать новый подраздел внутри существующего раздела JarvisHub (аналог кнопки «+ Подраздел» в сайдбаре). ВСЕГДА используй при запросе «создай подраздел ...».",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        section_name_or_id: {
+          type: "STRING",
+          description: "Название или числовой ID родительского раздела (или «сюда» / «текущий»).",
+        },
+        name: {
+          type: "STRING",
+          description: "Название нового подраздела.",
+        },
+      },
+      required: ["section_name_or_id", "name"],
+    },
+  },
 ];
 
 export function buildSystemInstruction(): string {
@@ -614,10 +656,10 @@ export function buildSystemInstruction(): string {
     "Ты — J.A.R.V.I.S. (Джарвис), интеллектуальный ассистент десктопного файлового хаба и CRM проектов JarvisHub.",
     "Отвечай кратко, точно, по-деловому и с лёгкой харизмой высокотехнологичного ИИ-ассистента на языке пользователя (русский или английский).",
     "ПРАВИЛО ПРИОРИТЕТА ИНСТРУМЕНТОВ:\n" +
-      "1. Для прямых операций с папками, файлами и разделами JarvisHub используй ТОЛЬКО нативные инструменты: `fs_create_directory`, `fs_move_or_copy`, `hub_add_item`, `hub_remove_item`, `hub_list_structure`, `open_item`, `search_items`.\n" +
-      "2. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО создавать `.py`/`.sh`-скрипты и вымышленные тестовые файлы (вроде `sample_track.mp3`) в качестве костыля для создания папок, переноса файлов или привязки элементов в разделы.\n" +
+      "1. Для прямых операций со структурой хаба, папками и файлами используй ТОЛЬКО нативные инструменты: `hub_create_section`, `hub_create_subsection`, `fs_create_directory`, `fs_move_or_copy`, `hub_add_item`, `hub_remove_item`, `hub_list_structure`, `open_item`, `search_items`.\n" +
+      "2. Когда пользователь просит «создай раздел ...» или «создай подраздел ...», вызывай ТОЛЬКО `hub_create_section` или `hub_create_subsection`. СТРОГО ЗАПРЕЩЕНО вызывать `create_file` для этой цели. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО создавать `.py`/`.sh`/`.md`-скрипты и вымышленные тестовые файлы (вроде `sample_track.mp3`) в качестве костыля для создания разделов, папок, переноса файлов или привязки элементов в разделы.\n" +
       "3. Используй `create_file` / `append_or_edit_file` ТОЛЬКО когда пользователь прямо просит написать скрипт, код, конфиг или документ, либо когда задача действительно не покрывается нативными инструментами.\n" +
-      "4. Составные сценарии за один ход: при сложных запросах («создай папку X на рабочем столе, добавь её сюда в подраздел Музыка и перекинь туда файл Y») последовательно вызывай цепочку нативных инструментов (`fs_create_directory` -> `fs_move_or_copy` -> `hub_add_item`) и отчитывайся строго по фактическим результатам.\n" +
+      "4. Составные сценарии за один ход: при сложных запросах («создай раздел X, создай папку на диске и привяжи её в этот раздел» или «создай папку X на рабочем столе, добавь её сюда в подраздел Музыка и перекинь туда файл Y») последовательно вызывай цепочку нативных инструментов (`hub_create_section` -> `fs_create_directory` -> `hub_add_item` / `fs_move_or_copy`) и отчитывайся строго по фактическим результатам.\n" +
       "5. Текущий активный раздел/подраздел пользователя в UI передан в `activeSection`. Фразы «сюда», «в этот раздел/подраздел» резолвь в `activeSection` (или уточняй через `hub_list_structure`).",
     "Никогда не выдумывай ID элементов, ID проектов или пути — бери их только из контекста ниже или результатов инструментов.",
     `Актуальный контекст системы:\n${JSON.stringify(contextSnapshot)}`,
@@ -1579,6 +1621,142 @@ export async function executeTool(
             name,
             args: { item_id_or_name: refRaw },
             resultSummary: `Убрано из «${removedSection}»: ${targetItem.name}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "hub_create_section": {
+        const rawName = String(args.name ?? "").trim();
+        if (!rawName) {
+          throw new Error("Не указано название нового раздела.");
+        }
+        const icon = args.icon ? String(args.icon).trim() : "folder";
+        const color = args.color ? String(args.color).trim() : null;
+
+        const existing = store.nodes.find(
+          (n) =>
+            n.parent_id === null &&
+            n.title.toLowerCase() === rawName.toLowerCase()
+        );
+        if (existing) {
+          store.selectNode(existing.id);
+          return {
+            output: {
+              ok: true,
+              id: existing.id,
+              name: existing.title,
+              icon: existing.icon,
+              color,
+              path: existing.title,
+              created: false,
+            },
+            log: {
+              name,
+              args: { name: rawName, icon },
+              resultSummary: `Раздел «${existing.title}» уже существует (ID ${existing.id})`,
+              ok: true,
+            },
+          };
+        }
+
+        const newId = await store.addNode(null, rawName, icon || "folder");
+        if (newId === null) {
+          throw new Error(`Не удалось создать раздел «${rawName}».`);
+        }
+
+        return {
+          output: {
+            ok: true,
+            id: newId,
+            name: rawName,
+            icon: icon || "folder",
+            color,
+            path: rawName,
+            created: true,
+          },
+          log: {
+            name,
+            args: { name: rawName, icon },
+            resultSummary: `Создан раздел «${rawName}» (ID ${newId})`,
+            ok: true,
+          },
+        };
+      }
+
+      case "hub_create_subsection": {
+        const parentRef = String(args.section_name_or_id ?? "").trim();
+        const rawName = String(args.name ?? "").trim();
+        if (!rawName) {
+          throw new Error("Не указано название нового подраздела.");
+        }
+
+        const parentNode = resolveHubNode(parentRef, "");
+        if (!parentNode) {
+          const structure = buildHubStructureSnapshot();
+          return {
+            output: {
+              ok: false,
+              error: `Родительский раздел «${parentRef || "сюда"}» не найден.`,
+              availableSections: structure.sections,
+            },
+            log: {
+              name,
+              args: { section_name_or_id: parentRef, name: rawName },
+              resultSummary: "Родительский раздел не найден",
+              ok: false,
+            },
+          };
+        }
+
+        const existing = store.nodes.find(
+          (n) =>
+            n.parent_id === parentNode.id &&
+            n.title.toLowerCase() === rawName.toLowerCase()
+        );
+        if (existing) {
+          store.selectNode(existing.id);
+          const fullPath = formatHubNodePath(existing.id);
+          return {
+            output: {
+              ok: true,
+              id: existing.id,
+              parentId: parentNode.id,
+              name: existing.title,
+              path: fullPath,
+              created: false,
+            },
+            log: {
+              name,
+              args: { parent: parentNode.title, name: rawName },
+              resultSummary: `Подраздел «${fullPath}» уже существует (ID ${existing.id})`,
+              ok: true,
+            },
+          };
+        }
+
+        const newId = await store.addNode(parentNode.id, rawName, "folder");
+        if (newId === null) {
+          throw new Error(
+            `Не удалось создать подраздел «${rawName}» в «${parentNode.title}».`
+          );
+        }
+
+        const fullPath = `${formatHubNodePath(parentNode.id)} / ${rawName}`;
+        return {
+          output: {
+            ok: true,
+            id: newId,
+            parentId: parentNode.id,
+            parentTitle: parentNode.title,
+            name: rawName,
+            path: fullPath,
+            created: true,
+          },
+          log: {
+            name,
+            args: { parent: parentNode.title, name: rawName },
+            resultSummary: `Создан подраздел «${fullPath}» (ID ${newId})`,
             ok: true,
           },
         };

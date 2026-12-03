@@ -1,8 +1,11 @@
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { QRCodeSVG } from "qrcode.react";
 import { useEffect, useState } from "react";
 import {
   Copy,
+  FolderOpen,
   Globe,
+  HardDriveUpload,
   Plus,
   QrCode,
   Shield,
@@ -36,8 +39,9 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
   const [selectedProfileId, setSelectedProfileId] = useState<number | null>(null);
 
   const [newName, setNewName] = useState("");
-  const [newRole, setNewRole] = useState<"admin" | "guest">("guest");
+  const [newRole, setNewRole] = useState<"guest" | "backup" | "admin">("guest");
   const [selectedNodeIds, setSelectedNodeIds] = useState<number[]>([]);
+  const [targetDir, setTargetDir] = useState("");
   const [creating, setCreating] = useState(false);
 
   useEffect(() => {
@@ -46,6 +50,12 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
       if (val) setExternalUrl(val);
     });
   }, [refreshAccessProfiles]);
+
+  useEffect(() => {
+    if (!targetDir && networkSettings?.defaultTransferDir) {
+      setTargetDir(networkSettings.defaultTransferDir);
+    }
+  }, [networkSettings, targetDir]);
 
   useEffect(() => {
     if (
@@ -69,9 +79,15 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
     accessProfiles[0] ??
     null;
 
-  const qrLink = selectedProfile
-    ? `${effectiveBaseUrl}/mobile?token=${selectedProfile.token}`
-    : `${effectiveBaseUrl}/mobile`;
+  const qrParams = new URLSearchParams();
+  if (selectedProfile) {
+    qrParams.set("token", selectedProfile.token);
+  }
+  qrParams.set("lan", lanBaseUrl);
+  if (cleanExternal) {
+    qrParams.set("ext", cleanExternal);
+  }
+  const qrLink = `${effectiveBaseUrl}/mobile?${qrParams.toString()}`;
 
   const toggleNodeSelection = (id: number) => {
     setSelectedNodeIds((prev) =>
@@ -79,14 +95,36 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
     );
   };
 
+  const handlePickBackupDir = async () => {
+    try {
+      const chosen = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "Выберите папку или внешний SSD для бэкапа с iPhone",
+      });
+      if (typeof chosen === "string" && chosen.trim()) {
+        setTargetDir(chosen.trim());
+      }
+    } catch (err) {
+      pushToast({
+        type: "error",
+        title: "Не удалось выбрать папку",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim() || creating) return;
-    if (newRole === "guest" && selectedNodeIds.length === 0) {
+    if (newRole !== "admin" && selectedNodeIds.length === 0) {
       pushToast({
         type: "warning",
         title: "Выберите разделы",
-        description: "Для гостевого профиля отметьте хотя бы один раздел.",
+        description:
+          newRole === "backup"
+            ? "Отметьте раздел хаба, куда привязывать загруженные с iPhone файлы."
+            : "Для гостевого профиля отметьте хотя бы один раздел.",
       });
       return;
     }
@@ -95,7 +133,8 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
       const created = await createAccessProfile(
         newName.trim(),
         newRole,
-        newRole === "admin" ? [] : selectedNodeIds
+        newRole === "admin" ? [] : selectedNodeIds,
+        newRole === "backup" ? targetDir.trim() || null : null
       );
       await refreshAccessProfiles();
       setSelectedProfileId(created.id);
@@ -191,6 +230,8 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
                         <div className="flex items-center gap-2 min-w-0">
                           {p.role === "admin" ? (
                             <Shield className="w-4 h-4 text-sky-400 shrink-0" />
+                          ) : p.role === "backup" ? (
+                            <HardDriveUpload className="w-4 h-4 text-amber-400 shrink-0" />
                           ) : (
                             <ShieldAlert className="w-4 h-4 text-emerald-400 shrink-0" />
                           )}
@@ -201,6 +242,8 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
                             className={`text-[10px] font-mono uppercase px-1.5 py-0.5 rounded ${
                               p.role === "admin"
                                 ? "bg-sky-500/15 text-sky-300"
+                                : p.role === "backup"
+                                ? "bg-amber-500/15 text-amber-300"
                                 : "bg-emerald-500/15 text-emerald-300"
                             }`}
                           >
@@ -237,6 +280,8 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
                         Токен: {p.token.slice(0, 12)}... •{" "}
                         {p.role === "admin"
                           ? "Полный доступ"
+                          : p.role === "backup"
+                          ? `Бэкап → ${p.targetDir || "папка по умолчанию"}`
                           : `Разделы: ${p.allowedNodeIdsJson}`}
                       </p>
                     </div>
@@ -259,25 +304,55 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
                   type="text"
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
-                  placeholder="Имя (например: iPad Семья)"
+                  placeholder="Имя (например: iPhone Жена)"
                   className="sm:col-span-2 rounded-lg bg-[#12151C] border border-[#1F2430] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-sky-500/60"
                 />
                 <select
                   value={newRole}
                   onChange={(e) =>
-                    setNewRole(e.target.value as "admin" | "guest")
+                    setNewRole(
+                      e.target.value as "guest" | "backup" | "admin"
+                    )
                   }
                   className="rounded-lg bg-[#12151C] border border-[#1F2430] px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none"
                 >
-                  <option value="guest">Guest (Медиа)</option>
+                  <option value="guest">Guest (Просмотр)</option>
+                  <option value="backup">Backup (Выгрузка на SSD)</option>
                   <option value="admin">Admin (Полный)</option>
                 </select>
               </div>
 
-              {newRole === "guest" && (
+              {newRole === "backup" && (
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Целевая папка / SSD на сервере:
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={targetDir}
+                      onChange={(e) => setTargetDir(e.target.value)}
+                      placeholder="/Volumes/MySSD/iPhoneBackup"
+                      className="flex-1 min-w-0 rounded-lg bg-[#12151C] border border-[#1F2430] px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-sky-500/60"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handlePickBackupDir()}
+                      className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-amber-300"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      SSD / Папка
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {newRole !== "admin" && (
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1.5">
-                    Разрешённые разделы для Guest:
+                    {newRole === "backup"
+                      ? "Разрешённые разделы для загрузки и просмотра бэкапов:"
+                      : "Разрешённые разделы для Guest:"}
                   </label>
                   <div className="max-h-36 overflow-y-auto grid grid-cols-2 gap-1.5 p-2 rounded-lg bg-[#12151C] border border-[#1F2430]">
                     {nodes.map((n) => {
@@ -318,11 +393,11 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
             </form>
           </div>
 
-          {/* Right: QR Preview + Base URL Switch */}
+          {/* Right: QR Preview + Dual-URL Base Switch */}
           <div className="lg:col-span-5 flex flex-col items-center justify-between rounded-xl bg-[#0B0D10] border border-[#1F2430] p-4 space-y-4">
-            <div className="w-full space-y-2">
+            <div className="w-full space-y-2.5">
               <span className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                Адрес для QR-кода
+                Стартовый URL для QR-кода
               </span>
               <div className="grid grid-cols-2 gap-1.5">
                 <button
@@ -335,7 +410,7 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
                   }`}
                 >
                   <Wifi className="w-3.5 h-3.5" />
-                  Wi-Fi IP
+                  Wi-Fi IP (дома)
                 </button>
                 <button
                   type="button"
@@ -347,11 +422,14 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
                   }`}
                 >
                   <Globe className="w-3.5 h-3.5" />
-                  Tailscale / URL
+                  Tailscale (везде)
                 </button>
               </div>
 
-              {urlMode === "external" && (
+              <div>
+                <label className="block text-[10px] text-slate-500 mb-1">
+                  Второй адрес (Tailscale IP/MagicDNS — работает дома и с улицы):
+                </label>
                 <input
                   type="text"
                   value={externalUrl}
@@ -359,14 +437,14 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
                     setExternalUrl(e.target.value);
                     void saveSetting("mobile_external_base_url", e.target.value);
                   }}
-                  placeholder="https://macbook.tailnet.ts.net:47821"
+                  placeholder="http://100.x.y.z:47821"
                   className="w-full rounded-lg bg-[#12151C] border border-[#1F2430] px-2.5 py-1.5 text-[11px] font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-sky-500/60"
                 />
-              )}
+              </div>
             </div>
 
             <div className="p-3.5 rounded-xl bg-white shadow-lg">
-              <QRCodeSVG value={qrLink} size={180} level="M" />
+              <QRCodeSVG value={qrLink} size={172} level="M" />
             </div>
 
             <div className="w-full space-y-2 text-center">
@@ -374,6 +452,10 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
                 {selectedProfile
                   ? `${selectedProfile.name} (${selectedProfile.role})`
                   : "Откройте в Safari на iPhone"}
+              </p>
+              <p className="text-[10px] text-slate-400 leading-relaxed">
+                Оба адреса (LAN + Tailscale) сохраняются в PWA автоматически. В
+                Safari нажмите «Поделиться → На экран «Домой»».
               </p>
               <p className="text-[10px] font-mono text-slate-500 break-all">
                 {qrLink}

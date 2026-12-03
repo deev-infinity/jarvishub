@@ -206,9 +206,10 @@ export interface SessionControlResult {
 export interface AccessProfile {
   id: number;
   name: string;
-  role: "admin" | "guest";
+  role: "admin" | "guest" | "backup";
   token: string;
   allowedNodeIdsJson: string;
+  targetDir?: string | null;
   isActive: boolean;
   createdAt: string;
   lastUsedAt?: string | null;

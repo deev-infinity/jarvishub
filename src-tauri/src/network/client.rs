@@ -13,6 +13,7 @@ use tokio_util::io::ReaderStream;
 use walkdir::WalkDir;
 
 use crate::commands::device::get_device_info;
+use crate::commands::files::expand_user_path;
 use crate::db::default_transfer_dir;
 use crate::system::session::{execute_session_control, SessionControlRequest, SessionControlResult};
 use crate::system::wol::{parse_mac_address, send_magic_packet};
@@ -47,6 +48,7 @@ pub struct AccessProfileDto {
     pub role: String,
     pub token: String,
     pub allowed_node_ids_json: String,
+    pub target_dir: Option<String>,
     pub is_active: bool,
     pub created_at: String,
     pub last_used_at: Option<String>,
@@ -1133,28 +1135,46 @@ pub async fn control_peer_session(
 pub async fn list_access_profiles(
     state: State<'_, Arc<NetworkState>>,
 ) -> Result<Vec<AccessProfileDto>, String> {
-    let rows: Vec<(i64, String, String, String, String, i64, String, Option<String>)> =
-        sqlx::query_as(
-            "SELECT id, name, role, token, allowed_node_ids_json, is_active, created_at, last_used_at FROM access_profiles ORDER BY id ASC",
-        )
-        .fetch_all(&state.db_pool)
-        .await
-        .map_err(|e| format!("Ошибка чтения профилей доступа: {}", e))?;
+    let rows: Vec<(
+        i64,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        String,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT id, name, role, token, allowed_node_ids_json, target_dir, is_active, created_at, last_used_at FROM access_profiles ORDER BY id ASC",
+    )
+    .fetch_all(&state.db_pool)
+    .await
+    .map_err(|e| format!("Ошибка чтения профилей доступа: {}", e))?;
 
     Ok(rows
         .into_iter()
         .map(
-            |(id, name, role, token, allowed_node_ids_json, is_active, created_at, last_used_at)| {
-                AccessProfileDto {
-                    id,
-                    name,
-                    role,
-                    token,
-                    allowed_node_ids_json,
-                    is_active: is_active != 0,
-                    created_at,
-                    last_used_at,
-                }
+            |(
+                id,
+                name,
+                role,
+                token,
+                allowed_node_ids_json,
+                target_dir,
+                is_active,
+                created_at,
+                last_used_at,
+            )| AccessProfileDto {
+                id,
+                name,
+                role,
+                token,
+                allowed_node_ids_json,
+                target_dir,
+                is_active: is_active != 0,
+                created_at,
+                last_used_at,
             },
         )
         .collect())
@@ -1166,6 +1186,7 @@ pub async fn create_access_profile(
     name: String,
     role: String,
     allowed_node_ids: Vec<i64>,
+    target_dir: Option<String>,
 ) -> Result<AccessProfileDto, String> {
     let clean_name = name.trim().to_string();
     if clean_name.is_empty() {
@@ -1174,7 +1195,22 @@ pub async fn create_access_profile(
     let normalized_role = match role.trim().to_lowercase().as_str() {
         "admin" => "admin",
         "guest" => "guest",
+        "backup" => "backup",
         other => return Err(format!("Некорректная роль '{}'", other)),
+    };
+
+    let clean_target_dir = if normalized_role == "backup" {
+        target_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                expand_user_path(raw)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| raw.to_string())
+            })
+    } else {
+        None
     };
 
     let token = generate_mobile_token();
@@ -1186,12 +1222,13 @@ pub async fn create_access_profile(
     let now = Utc::now().to_rfc3339();
 
     let res = sqlx::query(
-        "INSERT INTO access_profiles (name, role, token, allowed_node_ids_json, is_active, created_at) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+        "INSERT INTO access_profiles (name, role, token, allowed_node_ids_json, target_dir, is_active, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
     )
     .bind(&clean_name)
     .bind(normalized_role)
     .bind(&token)
     .bind(&allowed_json)
+    .bind(&clean_target_dir)
     .bind(&now)
     .execute(&state.db_pool)
     .await
@@ -1203,6 +1240,7 @@ pub async fn create_access_profile(
         role: normalized_role.to_string(),
         token,
         allowed_node_ids_json: allowed_json,
+        target_dir: clean_target_dir,
         is_active: true,
         created_at: now,
         last_used_at: None,
