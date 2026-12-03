@@ -1,14 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getSetting } from "../services/database";
 import {
   buildSystemInstruction,
   executeTool,
   TOOL_DECLARATIONS,
 } from "../services/jarvisAgent";
-import { jarvisResolveLiveModel } from "../services/tauri";
+import { getGeminiApiKey, jarvisResolveLiveModel } from "../services/tauri";
+import { useJarvisStore } from "../store/useJarvisStore";
 import type { JarvisToolCallLog } from "../types";
 
-export type GeminiLiveStatus = "idle" | "connecting" | "listening" | "speaking";
+export type GeminiLiveStatus =
+  | "idle"
+  | "connecting"
+  | "listening"
+  | "speaking"
+  | "reconnecting"
+  | "error";
+
+const SESSION_ROTATE_MS = 8 * 60_000 + 30_000; // 8m 30s — proactive handoff before ~10m Live API limit
+const ROTATION_WAIT_FALLBACK_MS = 15_000;
+const CONNECT_HANDSHAKE_TIMEOUT_MS = 12_000;
+const MAX_RECONNECT_ATTEMPTS = 3;
 
 interface BidiFunctionCall {
   id?: string;
@@ -18,6 +29,8 @@ interface BidiFunctionCall {
 
 interface BidiServerMessage {
   setupComplete?: Record<string, unknown>;
+  goAway?: { timeLeft?: string };
+  toolCallCancellation?: { ids?: string[] };
   serverContent?: {
     interrupted?: boolean;
     turnComplete?: boolean;
@@ -100,6 +113,32 @@ function decodePcm24kToFloat32(bytes: Uint8Array): Float32Array {
   return float32;
 }
 
+function buildLiveContextInstruction(): string {
+  const base = buildSystemInstruction();
+  const recentMessages = useJarvisStore
+    .getState()
+    .jarvisMessages.filter((m) => m.role === "user" || m.role === "assistant")
+    .slice(-10);
+
+  const summaryBlock =
+    recentMessages.length > 0
+      ? "\n\nКраткий контекст последних реплик диалога (продолжай разговор естественно, без повторного приветствия):\n" +
+        recentMessages
+          .map((m) => {
+            const speaker = m.role === "user" ? "Пользователь" : "Джарвис";
+            const snippet = m.content.replace(/\s+/g, " ").trim().slice(0, 220);
+            return `- ${speaker}: ${snippet}`;
+          })
+          .join("\n")
+      : "";
+
+  return (
+    base +
+    "\n\nСейчас активен живой голосовой режим Gemini Live. Отвечай живо, естественно и лаконично." +
+    summaryBlock
+  );
+}
+
 export function useGeminiLive(options: {
   voiceName: string;
   onCommitMessage: (
@@ -110,6 +149,7 @@ export function useGeminiLive(options: {
   onError: (message: string) => void;
 }) {
   const [status, setStatus] = useState<GeminiLiveStatus>("idle");
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [audioLevel, setAudioLevel] = useState(0);
   const [liveUserText, setLiveUserText] = useState("");
   const [liveModelText, setLiveModelText] = useState("");
@@ -117,6 +157,17 @@ export function useGeminiLive(options: {
   const wsRef = useRef<WebSocket | null>(null);
   const setupReadyRef = useRef(false);
   const isActiveRef = useRef(false);
+  const manualStopRef = useRef(false);
+
+  const apiKeyRef = useRef("");
+  const liveModelRef = useRef("");
+
+  const rotateTimerRef = useRef<number | null>(null);
+  const rotateWaitTimerRef = useRef<number | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const pendingRotationRef = useRef(false);
+  const rotatingRef = useRef(false);
+  const reconnectAttemptsRef = useRef(0);
 
   const captureCtxRef = useRef<AudioContext | null>(null);
   const captureStreamRef = useRef<MediaStream | null>(null);
@@ -131,6 +182,7 @@ export function useGeminiLive(options: {
   const pendingUserRef = useRef("");
   const pendingModelRef = useRef("");
   const pendingToolsRef = useRef<JarvisToolCallLog[]>([]);
+  const cancelledToolIdsRef = useRef<Set<string>>(new Set());
 
   const commitRef = useRef(options.onCommitMessage);
   commitRef.current = options.onCommitMessage;
@@ -138,6 +190,21 @@ export function useGeminiLive(options: {
   errorRef.current = options.onError;
   const voiceNameRef = useRef(options.voiceName);
   voiceNameRef.current = options.voiceName;
+
+  const clearTimers = useCallback(() => {
+    if (rotateTimerRef.current !== null) {
+      window.clearTimeout(rotateTimerRef.current);
+      rotateTimerRef.current = null;
+    }
+    if (rotateWaitTimerRef.current !== null) {
+      window.clearTimeout(rotateWaitTimerRef.current);
+      rotateWaitTimerRef.current = null;
+    }
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, []);
 
   const clearPlaybackQueue = useCallback(() => {
     for (const src of activeSourcesRef.current) {
@@ -151,7 +218,7 @@ export function useGeminiLive(options: {
     }
     activeSourcesRef.current.clear();
     nextPlayTimeRef.current = 0;
-    if (isActiveRef.current) {
+    if (isActiveRef.current && !rotatingRef.current) {
       setStatus("listening");
     }
   }, []);
@@ -172,75 +239,98 @@ export function useGeminiLive(options: {
     pendingToolsRef.current = [];
     setLiveModelText("");
     if (text || tools.length > 0) {
-      void commitRef.current(
-        "assistant",
-        text || "Выполнено.",
-        tools
-      );
+      void commitRef.current("assistant", text || "Выполнено.", tools);
     }
   }, []);
 
-  const teardownResources = useCallback(() => {
-    isActiveRef.current = false;
-    setupReadyRef.current = false;
+  const isConversationBusy = useCallback(() => {
+    return (
+      activeSourcesRef.current.size > 0 ||
+      pendingUserRef.current.trim().length > 0 ||
+      pendingModelRef.current.trim().length > 0
+    );
+  }, []);
 
-    const ws = wsRef.current;
-    wsRef.current = null;
-    if (ws) {
-      ws.onopen = null;
-      ws.onmessage = null;
-      ws.onerror = null;
-      ws.onclose = null;
-      try {
-        if (
-          ws.readyState === WebSocket.OPEN ||
-          ws.readyState === WebSocket.CONNECTING
-        ) {
-          ws.close(1000, "Session ended by user");
+  const closeSocketQuietly = useCallback((ws: WebSocket | null, reason: string) => {
+    if (!ws) return;
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+    try {
+      if (
+        ws.readyState === WebSocket.OPEN ||
+        ws.readyState === WebSocket.CONNECTING
+      ) {
+        ws.close(1000, reason);
+      }
+    } catch {
+      // Ignore WebSocket close error
+    }
+  }, []);
+
+  const teardownResources = useCallback(
+    (finalStatus: "idle" | "error" = "idle", errText: string | null = null) => {
+      isActiveRef.current = false;
+      setupReadyRef.current = false;
+      pendingRotationRef.current = false;
+      rotatingRef.current = false;
+      clearTimers();
+
+      const ws = wsRef.current;
+      wsRef.current = null;
+      closeSocketQuietly(ws, "Session ended");
+
+      if (captureProcessorRef.current) {
+        captureProcessorRef.current.onaudioprocess = null;
+        captureProcessorRef.current.disconnect();
+        captureProcessorRef.current = null;
+      }
+      if (captureSourceRef.current) {
+        captureSourceRef.current.disconnect();
+        captureSourceRef.current = null;
+      }
+      if (captureGainRef.current) {
+        captureGainRef.current.disconnect();
+        captureGainRef.current = null;
+      }
+      if (captureStreamRef.current) {
+        for (const track of captureStreamRef.current.getTracks()) {
+          track.stop();
         }
-      } catch {
-        // Ignore WebSocket close error
+        captureStreamRef.current = null;
       }
-    }
-
-    if (captureProcessorRef.current) {
-      captureProcessorRef.current.onaudioprocess = null;
-      captureProcessorRef.current.disconnect();
-      captureProcessorRef.current = null;
-    }
-    if (captureSourceRef.current) {
-      captureSourceRef.current.disconnect();
-      captureSourceRef.current = null;
-    }
-    if (captureGainRef.current) {
-      captureGainRef.current.disconnect();
-      captureGainRef.current = null;
-    }
-    if (captureStreamRef.current) {
-      for (const track of captureStreamRef.current.getTracks()) {
-        track.stop();
+      if (captureCtxRef.current) {
+        void captureCtxRef.current.close().catch(() => undefined);
+        captureCtxRef.current = null;
       }
-      captureStreamRef.current = null;
-    }
-    if (captureCtxRef.current) {
-      void captureCtxRef.current.close().catch(() => undefined);
-      captureCtxRef.current = null;
-    }
 
-    clearPlaybackQueue();
-    if (playCtxRef.current) {
-      void playCtxRef.current.close().catch(() => undefined);
-      playCtxRef.current = null;
-    }
+      clearPlaybackQueue();
+      if (playCtxRef.current) {
+        void playCtxRef.current.close().catch(() => undefined);
+        playCtxRef.current = null;
+      }
 
-    flushUserTranscript();
-    flushModelTranscript();
-    setAudioLevel(0);
-    setStatus("idle");
-  }, [clearPlaybackQueue, flushModelTranscript, flushUserTranscript]);
+      flushUserTranscript();
+      flushModelTranscript();
+      cancelledToolIdsRef.current.clear();
+      setAudioLevel(0);
+      setErrorMessage(errText);
+      setStatus(finalStatus);
+    },
+    [
+      clearPlaybackQueue,
+      clearTimers,
+      closeSocketQuietly,
+      flushModelTranscript,
+      flushUserTranscript,
+    ]
+  );
 
   const stopSession = useCallback(() => {
-    teardownResources();
+    manualStopRef.current = true;
+    reconnectAttemptsRef.current = 0;
+    teardownResources("idle", null);
   }, [teardownResources]);
 
   const enqueuePcm24kAudio = useCallback((b64Data: string) => {
@@ -266,9 +356,10 @@ export function useGeminiLive(options: {
     nextPlayTimeRef.current = startAt + audioBuffer.duration;
 
     activeSourcesRef.current.add(source);
-    setStatus("speaking");
+    if (!rotatingRef.current) {
+      setStatus("speaking");
+    }
 
-    // Approximate playback level while model speaks
     let sum = 0;
     const step = Math.max(1, Math.floor(samples.length / 48));
     for (let i = 0; i < samples.length; i += step) {
@@ -281,122 +372,413 @@ export function useGeminiLive(options: {
       activeSourcesRef.current.delete(source);
       if (activeSourcesRef.current.size === 0 && isActiveRef.current) {
         nextPlayTimeRef.current = 0;
-        setStatus("listening");
+        if (!rotatingRef.current) {
+          setStatus("listening");
+        }
+        checkPendingRotationRef.current();
       }
     };
 
     source.start(startAt);
   }, []);
 
-  const handleServerMessage = useCallback(
-    async (raw: string | Blob | ArrayBuffer) => {
-      let text: string;
-      if (typeof raw === "string") {
-        text = raw;
-      } else if (raw instanceof Blob) {
-        text = await raw.text();
-      } else {
-        text = new TextDecoder().decode(raw);
-      }
+  const handleToolCalls = useCallback(
+    async (targetWs: WebSocket, calls: BidiFunctionCall[]) => {
+      const responses: Array<{
+        id?: string;
+        name: string;
+        response: Record<string, unknown>;
+      }> = [];
 
-      let msg: BidiServerMessage;
-      try {
-        msg = JSON.parse(text) as BidiServerMessage;
-      } catch {
-        return;
-      }
-
-      if (msg.setupComplete !== undefined) {
-        setupReadyRef.current = true;
-        if (isActiveRef.current) {
-          setStatus("listening");
+      for (const fc of calls) {
+        if (!fc.name) continue;
+        if (fc.id && cancelledToolIdsRef.current.has(fc.id)) {
+          cancelledToolIdsRef.current.delete(fc.id);
+          continue;
         }
-        return;
-      }
-
-      if (msg.toolCall?.functionCalls?.length) {
-        const ws = wsRef.current;
-        const responses: Array<{
-          id?: string;
-          name: string;
-          response: Record<string, unknown>;
-        }> = [];
-        for (const fc of msg.toolCall.functionCalls) {
+        try {
           const { output, log } = await executeTool(fc.name, fc.args ?? {});
+          if (fc.id && cancelledToolIdsRef.current.has(fc.id)) {
+            cancelledToolIdsRef.current.delete(fc.id);
+            continue;
+          }
           pendingToolsRef.current.push(log);
           responses.push({
             id: fc.id,
             name: fc.name,
             response: output,
           });
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          responses.push({
+            id: fc.id,
+            name: fc.name,
+            response: { ok: false, error: errMsg },
+          });
         }
-        if (ws && ws.readyState === WebSocket.OPEN) {
+      }
+
+      if (responses.length > 0 && targetWs.readyState === WebSocket.OPEN) {
+        targetWs.send(
+          JSON.stringify({
+            toolResponse: { functionResponses: responses },
+          })
+        );
+      }
+    },
+    []
+  );
+
+  const rotateOrReconnectSocketRef = useRef<() => Promise<void>>(
+    async () => undefined
+  );
+  const checkPendingRotationRef = useRef<() => void>(() => undefined);
+
+  const scheduleRotationTimer = useCallback(() => {
+    if (rotateTimerRef.current !== null) {
+      window.clearTimeout(rotateTimerRef.current);
+    }
+    rotateTimerRef.current = window.setTimeout(() => {
+      rotateTimerRef.current = null;
+      if (!isActiveRef.current || manualStopRef.current || rotatingRef.current) {
+        return;
+      }
+      if (!isConversationBusy()) {
+        void rotateOrReconnectSocketRef.current();
+      } else {
+        pendingRotationRef.current = true;
+        if (rotateWaitTimerRef.current !== null) {
+          window.clearTimeout(rotateWaitTimerRef.current);
+        }
+        rotateWaitTimerRef.current = window.setTimeout(() => {
+          rotateWaitTimerRef.current = null;
+          if (pendingRotationRef.current && isActiveRef.current && !rotatingRef.current) {
+            pendingRotationRef.current = false;
+            void rotateOrReconnectSocketRef.current();
+          }
+        }, ROTATION_WAIT_FALLBACK_MS);
+      }
+    }, SESSION_ROTATE_MS);
+  }, [isConversationBusy]);
+
+  checkPendingRotationRef.current = () => {
+    if (
+      pendingRotationRef.current &&
+      isActiveRef.current &&
+      !rotatingRef.current &&
+      !isConversationBusy()
+    ) {
+      pendingRotationRef.current = false;
+      if (rotateWaitTimerRef.current !== null) {
+        window.clearTimeout(rotateWaitTimerRef.current);
+        rotateWaitTimerRef.current = null;
+      }
+      void rotateOrReconnectSocketRef.current();
+    }
+  };
+
+  const openWebSocketConnection = useCallback(
+    async (isRotation: boolean): Promise<void> => {
+      const apiKey = (await getGeminiApiKey().catch(() => "")).trim() || apiKeyRef.current;
+      if (!apiKey) {
+        throw new Error("Отсутствует Gemini API Key в macOS Keychain.");
+      }
+      apiKeyRef.current = apiKey;
+
+      if (!liveModelRef.current) {
+        liveModelRef.current = await jarvisResolveLiveModel(apiKey);
+      }
+
+      const liveModel = liveModelRef.current;
+      const voiceName = voiceNameRef.current?.trim() || "Charon";
+      const wsUrl =
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" +
+        encodeURIComponent(apiKey);
+
+      const ws = new WebSocket(wsUrl);
+      if (!isRotation) {
+        wsRef.current = ws;
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const handshakeTimer = window.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            closeSocketQuietly(ws, "Handshake timeout");
+            reject(new Error("Таймаут подключения к Gemini Live WebSocket."));
+          }
+        }, CONNECT_HANDSHAKE_TIMEOUT_MS);
+
+        const cleanupHandshake = () => {
+          window.clearTimeout(handshakeTimer);
+        };
+
+        ws.onopen = () => {
+          if (!isActiveRef.current || manualStopRef.current) {
+            cleanupHandshake();
+            closeSocketQuietly(ws, "Cancelled during connect");
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+            return;
+          }
+
+          const modelPath = liveModel.startsWith("models/")
+            ? liveModel
+            : `models/${liveModel}`;
+
           ws.send(
             JSON.stringify({
-              toolResponse: { functionResponses: responses },
+              setup: {
+                model: modelPath,
+                generationConfig: {
+                  responseModalities: ["AUDIO"],
+                  speechConfig: {
+                    voiceConfig: {
+                      prebuiltVoiceConfig: {
+                        voiceName,
+                      },
+                    },
+                  },
+                },
+                systemInstruction: {
+                  parts: [{ text: buildLiveContextInstruction() }],
+                },
+                tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
+                inputAudioTranscription: {},
+                outputAudioTranscription: {},
+              },
             })
           );
-        }
-      }
+        };
 
-      const sc = msg.serverContent;
-      if (!sc) return;
+        ws.onmessage = async (ev) => {
+          const raw = ev.data as string | Blob | ArrayBuffer;
+          let text: string;
+          if (typeof raw === "string") {
+            text = raw;
+          } else if (raw instanceof Blob) {
+            text = await raw.text();
+          } else {
+            text = new TextDecoder().decode(raw);
+          }
 
-      // Barge-in: user interrupted while model was speaking
-      if (sc.interrupted) {
-        clearPlaybackQueue();
-        flushModelTranscript();
-      }
+          let msg: BidiServerMessage;
+          try {
+            msg = JSON.parse(text) as BidiServerMessage;
+          } catch {
+            return;
+          }
 
-      if (sc.inputTranscription?.text) {
-        if (pendingModelRef.current.trim()) {
-          flushModelTranscript();
-        }
-        // If user starts speaking while residual model audio is playing, stop playback cleanly
-        if (activeSourcesRef.current.size > 0) {
-          clearPlaybackQueue();
-        }
-        pendingUserRef.current += sc.inputTranscription.text;
-        setLiveUserText(pendingUserRef.current);
-      }
+          if (msg.setupComplete !== undefined) {
+            if (isRotation) {
+              const oldWs = wsRef.current;
+              wsRef.current = ws;
+              if (oldWs && oldWs !== ws) {
+                closeSocketQuietly(oldWs, "Session rotated seamlessly");
+              }
+            }
+            setupReadyRef.current = true;
+            reconnectAttemptsRef.current = 0;
+            setErrorMessage(null);
+            if (isActiveRef.current) {
+              setStatus(activeSourcesRef.current.size > 0 ? "speaking" : "listening");
+              scheduleRotationTimer();
+            }
+            if (!settled) {
+              settled = true;
+              cleanupHandshake();
+              resolve();
+            }
+            return;
+          }
 
-      if (sc.outputTranscription?.text) {
-        if (pendingUserRef.current.trim()) {
-          flushUserTranscript();
-        }
-        pendingModelRef.current += sc.outputTranscription.text;
-        setLiveModelText(pendingModelRef.current);
-      }
+          if (msg.goAway) {
+            if (!isConversationBusy()) {
+              if (!rotatingRef.current) {
+                void rotateOrReconnectSocketRef.current();
+              }
+            } else {
+              pendingRotationRef.current = true;
+            }
+          }
 
-      if (sc.modelTurn?.parts?.length) {
-        for (const part of sc.modelTurn.parts) {
-          if (part.inlineData?.data) {
+          if (msg.toolCallCancellation?.ids?.length) {
+            for (const id of msg.toolCallCancellation.ids) {
+              cancelledToolIdsRef.current.add(id);
+            }
+          }
+
+          if (msg.toolCall?.functionCalls?.length) {
+            void handleToolCalls(ws, msg.toolCall.functionCalls);
+          }
+
+          const sc = msg.serverContent;
+          if (!sc) return;
+
+          if (sc.interrupted) {
+            clearPlaybackQueue();
+            flushModelTranscript();
+            checkPendingRotationRef.current();
+          }
+
+          if (sc.inputTranscription?.text) {
+            if (pendingModelRef.current.trim()) {
+              flushModelTranscript();
+            }
+            if (activeSourcesRef.current.size > 0) {
+              clearPlaybackQueue();
+            }
+            pendingUserRef.current += sc.inputTranscription.text;
+            setLiveUserText(pendingUserRef.current);
+          }
+
+          if (sc.outputTranscription?.text) {
             if (pendingUserRef.current.trim()) {
               flushUserTranscript();
             }
-            enqueuePcm24kAudio(part.inlineData.data);
-          } else if (part.text && !part.thought && !sc.outputTranscription?.text) {
-            if (pendingUserRef.current.trim()) {
-              flushUserTranscript();
-            }
-            pendingModelRef.current += part.text;
+            pendingModelRef.current += sc.outputTranscription.text;
             setLiveModelText(pendingModelRef.current);
           }
-        }
-      }
 
-      if (sc.turnComplete) {
-        flushUserTranscript();
-        flushModelTranscript();
-      }
+          if (sc.modelTurn?.parts?.length) {
+            for (const part of sc.modelTurn.parts) {
+              if (part.inlineData?.data) {
+                if (pendingUserRef.current.trim()) {
+                  flushUserTranscript();
+                }
+                enqueuePcm24kAudio(part.inlineData.data);
+              } else if (
+                part.text &&
+                !part.thought &&
+                !sc.outputTranscription?.text
+              ) {
+                if (pendingUserRef.current.trim()) {
+                  flushUserTranscript();
+                }
+                pendingModelRef.current += part.text;
+                setLiveModelText(pendingModelRef.current);
+              }
+            }
+          }
+
+          if (sc.turnComplete) {
+            flushUserTranscript();
+            flushModelTranscript();
+            checkPendingRotationRef.current();
+          }
+        };
+
+        ws.onerror = () => {
+          if (!settled) {
+            settled = true;
+            cleanupHandshake();
+            reject(new Error("Ошибка WebSocket-соединения Gemini Live API."));
+          }
+        };
+
+        ws.onclose = (ev) => {
+          if (!settled) {
+            settled = true;
+            cleanupHandshake();
+            reject(
+              new Error(
+                ev.reason
+                  ? `Gemini Live закрыл соединение (${ev.code}): ${ev.reason}`
+                  : `Соединение закрыто до завершения рукопожатия (${ev.code}).`
+              )
+            );
+            return;
+          }
+
+          if (ws !== wsRef.current || manualStopRef.current || !isActiveRef.current) {
+            return;
+          }
+
+          setupReadyRef.current = false;
+          flushUserTranscript();
+          flushModelTranscript();
+
+          if (rotatingRef.current) {
+            return;
+          }
+
+          if (reconnectAttemptsRef.current < MAX_RECONNECT_ATTEMPTS) {
+            reconnectAttemptsRef.current += 1;
+            const delayMs = 1000 * reconnectAttemptsRef.current;
+            setStatus("reconnecting");
+            if (reconnectTimerRef.current !== null) {
+              window.clearTimeout(reconnectTimerRef.current);
+            }
+            reconnectTimerRef.current = window.setTimeout(() => {
+              reconnectTimerRef.current = null;
+              if (isActiveRef.current && !manualStopRef.current) {
+                void rotateOrReconnectSocketRef.current();
+              }
+            }, delayMs);
+          } else {
+            const msg = ev.reason
+              ? `Gemini Live отключён (${ev.code}): ${ev.reason}`
+              : "Соединение с Gemini Live потеряно.";
+            errorRef.current(msg);
+            teardownResources("error", msg);
+          }
+        };
+      });
     },
     [
       clearPlaybackQueue,
+      closeSocketQuietly,
       enqueuePcm24kAudio,
       flushModelTranscript,
       flushUserTranscript,
+      handleToolCalls,
+      isConversationBusy,
+      scheduleRotationTimer,
+      teardownResources,
     ]
   );
+
+  rotateOrReconnectSocketRef.current = async () => {
+    if (!isActiveRef.current || manualStopRef.current || rotatingRef.current) {
+      return;
+    }
+
+    rotatingRef.current = true;
+    setStatus("reconnecting");
+
+    try {
+      await openWebSocketConnection(true);
+      rotatingRef.current = false;
+    } catch (err) {
+      rotatingRef.current = false;
+      const errMsg = err instanceof Error ? err.message : String(err);
+
+      if (
+        isActiveRef.current &&
+        !manualStopRef.current &&
+        reconnectAttemptsRef.current < MAX_RECONNECT_ATTEMPTS
+      ) {
+        reconnectAttemptsRef.current += 1;
+        const delayMs = 1200 * reconnectAttemptsRef.current;
+        setStatus("reconnecting");
+        if (reconnectTimerRef.current !== null) {
+          window.clearTimeout(reconnectTimerRef.current);
+        }
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (isActiveRef.current && !manualStopRef.current) {
+            void rotateOrReconnectSocketRef.current();
+          }
+        }, delayMs);
+      } else {
+        errorRef.current(errMsg);
+        teardownResources("error", errMsg);
+      }
+    }
+  };
 
   const startSession = useCallback(async () => {
     if (isActiveRef.current) {
@@ -404,16 +786,24 @@ export function useGeminiLive(options: {
       return;
     }
 
-    const apiKey = (await getSetting("gemini_api_key"))?.trim() ?? "";
+    const apiKey = (await getGeminiApiKey().catch(() => "")).trim();
     if (!apiKey) {
-      errorRef.current(
-        "Укажите Gemini API Key в настройках Джарвиса (шестерёнка), чтобы запустить живой голосовой режим."
-      );
+      const msg =
+        "Укажите Gemini API Key в настройках Джарвиса (шестерёнка), чтобы запустить живой голосовой режим.";
+      errorRef.current(msg);
+      setErrorMessage(msg);
+      setStatus("error");
       return;
     }
 
+    manualStopRef.current = false;
     isActiveRef.current = true;
     setupReadyRef.current = false;
+    pendingRotationRef.current = false;
+    rotatingRef.current = false;
+    reconnectAttemptsRef.current = 0;
+    apiKeyRef.current = apiKey;
+    setErrorMessage(null);
     setStatus("connecting");
 
     try {
@@ -429,7 +819,9 @@ export function useGeminiLive(options: {
         }),
       ]);
 
-      if (!isActiveRef.current) {
+      liveModelRef.current = liveModel;
+
+      if (!isActiveRef.current || manualStopRef.current) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
@@ -459,7 +851,6 @@ export function useGeminiLive(options: {
       const processor = captureCtx.createScriptProcessor(2048, 1, 1);
       captureProcessorRef.current = processor;
 
-      // Silent gain node keeps ScriptProcessorNode active in WebKit without loopback echo
       const silentGain = captureCtx.createGain();
       silentGain.gain.value = 0;
       captureGainRef.current = silentGain;
@@ -468,17 +859,10 @@ export function useGeminiLive(options: {
       processor.connect(silentGain);
       silentGain.connect(captureCtx.destination);
 
-      const wsUrl =
-        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" +
-        encodeURIComponent(apiKey);
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-
       processor.onaudioprocess = (ev) => {
-        if (!isActiveRef.current) return;
+        if (!isActiveRef.current || manualStopRef.current) return;
         const inputData = ev.inputBuffer.getChannelData(0);
 
-        // Drive local visualizer RMS when user speaks
         let sum = 0;
         for (let i = 0; i < inputData.length; i += 4) {
           sum += inputData[i] * inputData[i];
@@ -488,7 +872,8 @@ export function useGeminiLive(options: {
           setAudioLevel(Math.min(1, rms * 4.5));
         }
 
-        if (!setupReadyRef.current || ws.readyState !== WebSocket.OPEN) {
+        const ws = wsRef.current;
+        if (!setupReadyRef.current || !ws || ws.readyState !== WebSocket.OPEN) {
           return;
         }
 
@@ -508,64 +893,21 @@ export function useGeminiLive(options: {
         );
       };
 
-      ws.onopen = () => {
-        if (!isActiveRef.current) return;
-        const voiceName = voiceNameRef.current?.trim() || "Charon";
-        const setupPayload = {
-          setup: {
-            model: liveModel.startsWith("models/")
-              ? liveModel
-              : `models/${liveModel}`,
-            generationConfig: {
-              responseModalities: ["AUDIO"],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: {
-                    voiceName,
-                  },
-                },
-              },
-            },
-            systemInstruction: {
-              parts: [
-                {
-                  text:
-                    buildSystemInstruction() +
-                    "\n\nСейчас активен живой голосовой режим Gemini Live. Отвечай живо, естественно и лаконично.",
-                },
-              ],
-            },
-            tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-          },
-        };
-        ws.send(JSON.stringify(setupPayload));
-      };
-
-      ws.onmessage = (ev) => {
-        void handleServerMessage(ev.data as string | Blob | ArrayBuffer);
-      };
-
-      ws.onerror = () => {
-        errorRef.current("Ошибка WebSocket-соединения Gemini Live API.");
-        teardownResources();
-      };
-
-      ws.onclose = (ev) => {
-        if (isActiveRef.current) {
-          if (ev.code !== 1000 && ev.reason) {
-            errorRef.current(`Gemini Live отключён (${ev.code}): ${ev.reason}`);
-          }
-          teardownResources();
-        }
-      };
+      await openWebSocketConnection(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       errorRef.current(`Не удалось запустить Gemini Live: ${msg}`);
-      teardownResources();
+      teardownResources("error", msg);
     }
-  }, [handleServerMessage, stopSession, teardownResources]);
+  }, [openWebSocketConnection, stopSession, teardownResources]);
+
+  const reconnectSession = useCallback(() => {
+    manualStopRef.current = true;
+    teardownResources("idle", null);
+    window.setTimeout(() => {
+      void startSession();
+    }, 60);
+  }, [startSession, teardownResources]);
 
   const toggleSession = useCallback(() => {
     if (isActiveRef.current) {
@@ -577,21 +919,26 @@ export function useGeminiLive(options: {
 
   useEffect(() => {
     return () => {
-      teardownResources();
+      manualStopRef.current = true;
+      teardownResources("idle", null);
     };
   }, [teardownResources]);
 
   return {
     status,
-    isActive: status !== "idle",
+    errorMessage,
+    isActive: status !== "idle" && status !== "error",
     isConnecting: status === "connecting",
+    isReconnecting: status === "reconnecting",
     isListening: status === "listening",
     isSpeaking: status === "speaking",
+    hasError: status === "error",
     audioLevel,
     liveUserText,
     liveModelText,
     toggleSession,
     stopSession,
+    reconnectSession,
     interruptPlayback: clearPlaybackQueue,
   };
 }

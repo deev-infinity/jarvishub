@@ -11,6 +11,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Radio,
+  RefreshCw,
   Send,
   Settings2,
   Sparkles,
@@ -153,7 +154,7 @@ export function JarvisPanel() {
   }, [jarvisPanelMode, setJarvisPanelMode, toggleJarvisFullscreen]);
 
   const coreState: JarvisCoreState =
-    jarvisThinking || live.isConnecting
+    jarvisThinking || live.isConnecting || live.isReconnecting
       ? "thinking"
       : live.isSpeaking
       ? "speaking"
@@ -231,8 +232,12 @@ export function JarvisPanel() {
               {isFullscreen ? "Пульт Джарвиса" : "Джарвис Ассистент"}
             </h2>
             <p className="text-[10px] text-slate-500 font-mono">
-              {live.isActive
+              {live.isReconnecting
+                ? "Обновляю сессию…"
+                : live.isActive
                 ? `LIVE • ${jarvisLiveVoice}`
+                : live.hasError
+                ? "Ошибка Live-соединения"
                 : isFullscreen
                 ? "Fullscreen HUD • Esc"
                 : "Текстовый режим • ⌘J"}
@@ -241,7 +246,13 @@ export function JarvisPanel() {
         </div>
 
         <div className="flex items-center gap-1">
-          {live.isActive && (
+          {live.isReconnecting && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-mono bg-amber-500/15 border border-amber-500/35 text-amber-300">
+              <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+              Обновление
+            </span>
+          )}
+          {live.isActive && !live.isReconnecting && (
             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-mono bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
               <Radio className="w-2.5 h-2.5 animate-pulse" />
               LIVE
@@ -321,8 +332,16 @@ export function JarvisPanel() {
 
           {live.isActive && (
             <div className="mt-2 flex items-center gap-1.5 flex-wrap justify-center">
-              <span className="px-2 py-0.5 rounded-md bg-cyan-500/10 border border-cyan-500/30 text-[10px] text-cyan-200 font-mono">
-                {live.isConnecting
+              <span
+                className={`px-2 py-0.5 rounded-md border text-[10px] font-mono ${
+                  live.isReconnecting
+                    ? "bg-amber-500/10 border-amber-500/30 text-amber-200"
+                    : "bg-cyan-500/10 border-cyan-500/30 text-cyan-200"
+                }`}
+              >
+                {live.isReconnecting
+                  ? "Обновляю сессию…"
+                  : live.isConnecting
                   ? "Подключение к Gemini Live..."
                   : live.isSpeaking
                   ? "Джарвис говорит (можно перебить)"
@@ -345,6 +364,22 @@ export function JarvisPanel() {
               >
                 <Square className="w-2.5 h-2.5" />
                 Выйти
+              </button>
+            </div>
+          )}
+
+          {live.hasError && live.errorMessage && (
+            <div className="mt-2 flex items-center gap-2 flex-wrap justify-center">
+              <span className="px-2 py-0.5 rounded-md bg-rose-500/10 border border-rose-500/30 text-[10px] text-rose-200 max-w-[260px] truncate">
+                {live.errorMessage}
+              </span>
+              <button
+                type="button"
+                onClick={live.reconnectSession}
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[10px] font-medium bg-sky-500/15 border border-sky-500/35 text-sky-200 hover:bg-sky-500/25"
+              >
+                <RefreshCw className="w-2.5 h-2.5" />
+                Переподключить
               </button>
             </div>
           )}

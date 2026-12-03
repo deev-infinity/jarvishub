@@ -191,6 +191,14 @@ export async function jarvisResolveLiveModel(apiKey: string): Promise<string> {
   return invoke<string>("jarvis_resolve_live_model", { apiKey });
 }
 
+export async function getGeminiApiKey(): Promise<string> {
+  return invoke<string>("get_gemini_api_key");
+}
+
+export async function saveGeminiApiKey(apiKey: string): Promise<void> {
+  return invoke<void>("save_gemini_api_key", { apiKey });
+}
+
 export async function updatePeerMac(
   peerId: number,
   macAddress: string

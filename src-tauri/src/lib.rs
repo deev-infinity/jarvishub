@@ -13,7 +13,10 @@ use commands::browser::{open_url, read_active_browser_tab, read_local_clipboard}
 use commands::device::get_device_info;
 use commands::files::{assistant_create_file, assistant_edit_file, assistant_read_file};
 use commands::fs_ops::{inspect_path, open_in_editor, open_in_system, open_in_terminal};
-use commands::jarvis::{create_note_file, jarvis_gemini_generate, jarvis_resolve_live_model};
+use commands::jarvis::{
+    create_note_file, get_gemini_api_key, jarvis_gemini_generate, jarvis_resolve_live_model,
+    save_gemini_api_key,
+};
 use commands::projects::{
     delete_project, list_projects, run_project_dev_server, toggle_project_task, upsert_project,
 };
@@ -80,6 +83,8 @@ pub fn run() {
             create_note_file,
             jarvis_gemini_generate,
             jarvis_resolve_live_model,
+            get_gemini_api_key,
+            save_gemini_api_key,
             update_peer_mac,
             wake_peer,
             control_local_session,

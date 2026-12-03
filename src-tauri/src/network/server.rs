@@ -19,7 +19,7 @@ use tokio_util::io::ReaderStream;
 use walkdir::WalkDir;
 
 use crate::commands::device::get_device_info;
-use crate::commands::jarvis::jarvis_gemini_generate;
+use crate::commands::jarvis::{jarvis_gemini_generate, load_gemini_api_key};
 use crate::commands::projects::{
     list_projects_from_pool, toggle_project_task_in_pool, upsert_project_in_pool,
     UpsertProjectInput,
@@ -111,7 +111,21 @@ pub async fn run_server(state: Arc<NetworkState>) -> Result<(), String> {
 }
 
 async fn handle_mobile_page() -> impl IntoResponse {
-    Html(MOBILE_PWA_HTML)
+    let mut resp = Html(MOBILE_PWA_HTML).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, max-age=0"),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    resp
 }
 
 async fn handle_mobile_manifest() -> Response {
@@ -593,13 +607,10 @@ async fn handle_mobile_jarvis_chat(
             tree.map(|t| t.items.len()).unwrap_or(0)
         )
     } else {
-        let api_key: Option<(String,)> = sqlx::query_as(
-            "SELECT value FROM app_settings WHERE key = 'gemini_api_key' LIMIT 1",
-        )
-        .fetch_optional(&state.db_pool)
-        .await
-        .ok()
-        .flatten();
+        let api_key = load_gemini_api_key(&state.db_pool)
+            .await
+            .ok()
+            .filter(|k| !k.trim().is_empty());
 
         let model: Option<(String,)> = sqlx::query_as(
             "SELECT value FROM app_settings WHERE key = 'gemini_model' LIMIT 1",
@@ -609,7 +620,7 @@ async fn handle_mobile_jarvis_chat(
         .ok()
         .flatten();
 
-        if let Some((key,)) = api_key.filter(|(k,)| !k.trim().is_empty()) {
+        if let Some(key) = api_key {
             let tree = query_local_tree(&state).await.ok();
             let stats = state.hardware_monitor.snapshot();
             let sys_prompt = format!(
@@ -1308,11 +1319,16 @@ mod tests {
     use tower::ServiceExt;
 
     async fn setup_test_state() -> (Arc<NetworkState>, PathBuf) {
+        static TEST_DB_SEQ: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(1);
+        let seq = TEST_DB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let db_path = std::env::temp_dir().join(format!(
-            "jarvishub_net_test_{}_{}.db",
+            "jarvishub_net_test_{}_{}_{}.db",
             std::process::id(),
+            seq,
             Utc::now().timestamp_nanos_opt().unwrap_or(0)
         ));
+        let _ = fs::remove_file(&db_path);
         let pool = open_sqlite_pool(&db_path).await.unwrap();
 
         sqlx::query(

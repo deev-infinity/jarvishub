@@ -1,11 +1,17 @@
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
+use sqlx::SqlitePool;
+use tauri::{AppHandle, Manager, State};
+
+use crate::network::NetworkState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,6 +184,184 @@ pub async fn jarvis_resolve_live_model(api_key: String) -> Result<String, String
     Ok(fallback)
 }
 
+#[cfg(target_os = "macos")]
+const KEYCHAIN_SERVICE: &str = "com.jarvishub.app.gemini_api_key";
+#[cfg(target_os = "macos")]
+const KEYCHAIN_ACCOUNT: &str = "gemini_api_key";
+
+fn format_keychain_upsert_script(service: &str, account: &str, secret: &str) -> String {
+    let encoded_hex = hex::encode(secret.as_bytes());
+    format!(
+        "add-generic-password -U -a {} -s {} -T /usr/bin/security -X {}\n",
+        account, service, encoded_hex
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn read_gemini_key_from_keychain() -> Result<Option<String>, String> {
+    let output = Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-a",
+            KEYCHAIN_ACCOUNT,
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-w",
+        ])
+        .output()
+        .map_err(|e| format!("Не удалось обратиться к macOS Keychain: {}", e))?;
+
+    if !output.status.success() {
+        return Ok(None);
+    }
+
+    let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if val.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(val))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_gemini_key_to_keychain(api_key: &str) -> Result<(), String> {
+    let clean = api_key.trim();
+    if clean.is_empty() {
+        let _ = Command::new("/usr/bin/security")
+            .args([
+                "delete-generic-password",
+                "-a",
+                KEYCHAIN_ACCOUNT,
+                "-s",
+                KEYCHAIN_SERVICE,
+            ])
+            .output();
+        return Ok(());
+    }
+
+    let mut child = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить macOS security CLI: {}", e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let script = format_keychain_upsert_script(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, clean);
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(|e| format!("Ошибка записи ключа в Keychain stdin: {}", e))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Ошибка ожидания macOS security CLI: {}", e))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "Не удалось сохранить ключ в macOS Keychain: {}",
+            if err.is_empty() { "отказ доступа" } else { &err }
+        ));
+    }
+
+    Ok(())
+}
+
+/// Loads Gemini API key securely (migrating legacy plaintext SQLite entries to macOS Keychain).
+pub async fn load_gemini_api_key(pool: &SqlitePool) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(kc_val) = read_gemini_key_from_keychain()? {
+            let _ = sqlx::query("DELETE FROM app_settings WHERE key = 'gemini_api_key'")
+                .execute(pool)
+                .await;
+            return Ok(kc_val);
+        }
+
+        let legacy: Option<String> = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM app_settings WHERE key = 'gemini_api_key' LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+        if let Some(legacy_key) = legacy {
+            if write_gemini_key_to_keychain(&legacy_key).is_ok() {
+                let _ = sqlx::query("DELETE FROM app_settings WHERE key = 'gemini_api_key'")
+                    .execute(pool)
+                    .await;
+            }
+            return Ok(legacy_key);
+        }
+
+        Ok(String::new())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let stored: Option<String> = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM app_settings WHERE key = 'gemini_api_key' LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("Ошибка чтения настройки ключа: {}", e))?;
+        Ok(stored.map(|s| s.trim().to_string()).unwrap_or_default())
+    }
+}
+
+/// Stores Gemini API key into macOS Keychain (and removes plaintext entries from SQLite on macOS).
+pub async fn store_gemini_api_key(pool: &SqlitePool, api_key: &str) -> Result<(), String> {
+    let clean = api_key.trim();
+
+    #[cfg(target_os = "macos")]
+    {
+        write_gemini_key_to_keychain(clean)?;
+        sqlx::query("DELETE FROM app_settings WHERE key = 'gemini_api_key'")
+            .execute(pool)
+            .await
+            .map_err(|e| format!("Ошибка очистки устаревшего ключа в БД: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if clean.is_empty() {
+            sqlx::query("DELETE FROM app_settings WHERE key = 'gemini_api_key'")
+                .execute(pool)
+                .await
+                .map_err(|e| format!("Ошибка удаления ключа: {}", e))?;
+        } else {
+            sqlx::query(
+                "INSERT INTO app_settings (key, value) VALUES ('gemini_api_key', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(clean)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("Ошибка сохранения ключа: {}", e))?;
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn get_gemini_api_key(state: State<'_, Arc<NetworkState>>) -> Result<String, String> {
+    load_gemini_api_key(&state.db_pool).await
+}
+
+#[tauri::command]
+pub async fn save_gemini_api_key(
+    state: State<'_, Arc<NetworkState>>,
+    api_key: String,
+) -> Result<(), String> {
+    store_gemini_api_key(&state.db_pool, &api_key).await
+}
+
 pub fn sanitize_note_filename(title: &str) -> String {
     let cleaned: String = title
         .trim()
@@ -209,5 +393,19 @@ mod tests {
     fn sanitize_note_filename_handles_unicode_and_symbols() {
         assert_eq!(sanitize_note_filename("План релиза v2!"), "План-релиза-v2");
         assert_eq!(sanitize_note_filename("///..."), "jarvis-note");
+    }
+
+    #[test]
+    fn keychain_script_encodes_secret_as_hex_without_plaintext() {
+        let secret = "mock-secret-key-with-\"quotes\"-123";
+        let script = format_keychain_upsert_script(
+            "com.jarvishub.app.gemini_api_key",
+            "gemini_api_key",
+            secret,
+        );
+        assert!(script.contains("add-generic-password -U -a gemini_api_key"));
+        assert!(script.contains("-T /usr/bin/security -X "));
+        assert!(!script.contains(secret));
+        assert!(script.contains(&hex::encode(secret.as_bytes())));
     }
 }

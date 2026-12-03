@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Eye, EyeOff, KeyRound, Radio, Sparkles, X } from "lucide-react";
 import { getSetting, saveSetting } from "../../services/database";
+import { getGeminiApiKey, saveGeminiApiKey } from "../../services/tauri";
 import { useJarvisStore } from "../../store/useJarvisStore";
 
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
@@ -31,7 +32,7 @@ export function JarvisSettingsModal({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     void Promise.all([
-      getSetting("gemini_api_key"),
+      getGeminiApiKey().catch(() => ""),
       getSetting("gemini_model"),
       getSetting("gemini_live_voice"),
     ]).then(([savedKey, savedModel, savedLiveVoice]) => {
@@ -49,7 +50,7 @@ export function JarvisSettingsModal({ onClose }: { onClose: () => void }) {
     setSaving(true);
     try {
       const cleanLiveVoice = liveVoice.trim() || DEFAULT_LIVE_VOICE;
-      await saveSetting("gemini_api_key", apiKey.trim());
+      await saveGeminiApiKey(apiKey.trim());
       await saveSetting("gemini_model", model.trim() || DEFAULT_MODEL);
       await saveSetting("gemini_live_voice", cleanLiveVoice);
       setJarvisLiveVoice(cleanLiveVoice);
@@ -92,9 +93,9 @@ export function JarvisSettingsModal({ onClose }: { onClose: () => void }) {
 
         <form onSubmit={handleSave} className="p-5 space-y-4">
           <div className="rounded-lg bg-[#0B0D10] border border-[#1F2430] p-3 text-[11px] text-slate-400 leading-relaxed">
-            API-ключ сохраняется только локально в вашей базе SQLite (
-            <code className="text-sky-300">app_settings</code>). Используется как
-            для тихого текстового чата, так и для живой голосовой сессии Gemini
+            API-ключ сохраняется в защищённом системном хранилище{" "}
+            <code className="text-sky-300">macOS Keychain</code> и не хранится
+            в открытом виде на диске. Используется для текстового чата и Gemini
             Live.
           </div>
 

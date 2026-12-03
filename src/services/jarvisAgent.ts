@@ -14,6 +14,7 @@ import {
   controlPeerSession,
   copyToClipboard,
   createNoteFile,
+  getGeminiApiKey,
   jarvisGeminiGenerate,
   launchApp,
   notifyPeersTreeChanged,
@@ -1681,7 +1682,7 @@ export async function runJarvisAgentTurn(
   userText: string,
   history: JarvisMessageRecord[]
 ): Promise<AgentTurnResult> {
-  const apiKey = (await getSetting("gemini_api_key"))?.trim() ?? "";
+  const apiKey = (await getGeminiApiKey().catch(() => "")).trim();
   const model =
     (await getSetting("gemini_model"))?.trim() || "gemini-3.5-flash-lite";
 

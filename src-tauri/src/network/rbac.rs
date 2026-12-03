@@ -102,6 +102,19 @@ pub fn extract_token_from_request(headers: &HeaderMap, query_token: Option<&str>
         .map(str::to_string)
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let max_len = ab.len().max(bb.len());
+    let mut diff = ab.len() ^ bb.len();
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
+}
+
 pub async fn authenticate_request(
     state: &NetworkState,
     headers: &HeaderMap,
@@ -111,16 +124,13 @@ pub async fn authenticate_request(
     let token = extract_token_from_request(headers, query_token);
 
     let Some(token_val) = token else {
-        if pairing_secret.trim().is_empty() {
-            return Ok(AuthIdentity::PeerMesh);
-        }
         return Err(auth_err(
             StatusCode::UNAUTHORIZED,
             "Требуется токен доступа (Bearer jhm-... или x-jarvis-secret)",
         ));
     };
 
-    if !pairing_secret.trim().is_empty() && token_val == pairing_secret {
+    if !pairing_secret.trim().is_empty() && constant_time_eq(&token_val, &pairing_secret) {
         return Ok(AuthIdentity::PeerMesh);
     }
 
@@ -353,5 +363,12 @@ mod tests {
         assert!(t1.starts_with("jhm-"));
         assert_eq!(t1.len(), 36);
         assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn constant_time_eq_compares_bytes_accurately() {
+        assert!(constant_time_eq("jh-abc-123", "jh-abc-123"));
+        assert!(!constant_time_eq("jh-abc-123", "jh-abc-124"));
+        assert!(!constant_time_eq("jh-abc", "jh-abc-123"));
     }
 }
