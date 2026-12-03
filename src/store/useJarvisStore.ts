@@ -10,6 +10,7 @@ import {
   fetchAllPeers,
   fetchJarvisMessages,
   fetchRemoteCachedItems,
+  getSetting,
   initDatabase,
   insertItem,
   insertJarvisMessage,
@@ -84,6 +85,7 @@ interface JarvisState {
   jarvisMessages: JarvisMessageRecord[];
   jarvisPanelMode: JarvisPanelMode;
   jarvisThinking: boolean;
+  jarvisVoiceUri: string;
 
   hardwareStats: HardwareStats | null;
   accessProfiles: AccessProfile[];
@@ -153,6 +155,7 @@ interface JarvisState {
 
   setJarvisPanelMode: (mode: JarvisPanelMode) => void;
   toggleJarvisFullscreen: () => void;
+  setJarvisVoiceUri: (voiceUri: string) => void;
   sendJarvisPrompt: (text: string) => Promise<string | null>;
   clearJarvisHistory: () => Promise<void>;
   requestFileEditConfirmation: (
@@ -204,6 +207,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   jarvisMessages: [],
   jarvisPanelMode: "dock",
   jarvisThinking: false,
+  jarvisVoiceUri: "",
 
   hardwareStats: null,
   accessProfiles: [],
@@ -251,6 +255,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         hardwareStats,
         accessProfiles,
         projects,
+        savedVoiceUri,
       ] = await Promise.all([
         fetchAllNodes(),
         fetchAllItems(),
@@ -261,6 +266,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         getHardwareStats().catch(() => null),
         listAccessProfiles().catch(() => []),
         listProjects().catch(() => []),
+        getSetting("jarvis_voice_uri").catch(() => null),
       ]);
 
       const rootIds = nodes
@@ -289,6 +295,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         hardwareStats,
         accessProfiles,
         projects,
+        jarvisVoiceUri: savedVoiceUri?.trim() ?? "",
         expandedNodeIds: rootIds,
         selectedNodeId: initialSelected,
         isInitialized: true,
@@ -837,6 +844,10 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       });
       return null;
     }
+  },
+
+  setJarvisVoiceUri: (voiceUri) => {
+    set({ jarvisVoiceUri: voiceUri });
   },
 
   clearJarvisHistory: async () => {

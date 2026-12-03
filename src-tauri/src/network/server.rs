@@ -663,7 +663,17 @@ async fn handle_mobile_jarvis_chat(
         }
     };
 
-    Json(serde_json::json!({ "reply": reply })).into_response()
+    let voice_uri: Option<String> = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM app_settings WHERE key = 'jarvis_voice_uri' LIMIT 1",
+    )
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten()
+    .map(|v| v.trim().to_string())
+    .filter(|v| !v.is_empty());
+
+    Json(serde_json::json!({ "reply": reply, "voiceUri": voice_uri })).into_response()
 }
 
 /// Parses an HTTP `Range: bytes=start-end` header into inclusive `(start, end)` bounds.

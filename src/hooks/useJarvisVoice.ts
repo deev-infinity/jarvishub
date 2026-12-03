@@ -51,9 +51,56 @@ function stripMarkdownForSpeech(text: string): string {
     .trim();
 }
 
+export const TEST_SPEECH_PHRASE =
+  "Привет! Я Джарвис. Голосовой синтезатор настроен и готов к работе.";
+
+export function selectJarvisVoice(
+  voices: SpeechSynthesisVoice[],
+  targetLang: "ru" | "en",
+  preferredVoiceUri?: string | null
+): SpeechSynthesisVoice | undefined {
+  const cleanUri = preferredVoiceUri?.trim();
+  if (cleanUri) {
+    const manual = voices.find(
+      (v) => v.voiceURI === cleanUri || v.name === cleanUri
+    );
+    if (manual) return manual;
+  }
+
+  const langVoices = voices.filter((v) =>
+    v.lang.toLowerCase().startsWith(targetLang)
+  );
+
+  if (targetLang === "ru") {
+    const malePriority = [
+      /юрий|yuri/i,
+      /dmitry|дмитрий/i,
+      /pavel|павел/i,
+      /арт[её]м|artem|maxim|sergey|alexander|male/i,
+    ];
+    for (const pattern of malePriority) {
+      const match = langVoices.find((v) => pattern.test(v.name));
+      if (match) return match;
+    }
+    const nonFemale = langVoices.find(
+      (v) =>
+        !/milena|милена|irina|ирина|katya|катя|svetlana|светлана|elena|елена|female/i.test(
+          v.name
+        )
+    );
+    return nonFemale ?? langVoices[0];
+  }
+
+  return (
+    langVoices.find((v) => /daniel|alex|arthur|oliver|fred|male/i.test(v.name)) ??
+    langVoices[0]
+  );
+}
+
 export function useJarvisVoice(options: {
   lang: "ru-RU" | "en-US";
   voiceEnabled: boolean;
+  preferredVoiceUri?: string | null;
   onTranscriptFinal: (text: string) => void;
   onSpeechError?: (msg: string) => void;
 }) {
@@ -239,40 +286,17 @@ export function useJarvisVoice(options: {
       utterance.pitch = isCyrillic ? 0.92 : 0.94;
 
       const voices = window.speechSynthesis.getVoices();
-      const langVoices = voices.filter((v) =>
-        v.lang.toLowerCase().startsWith(targetLang)
+      const preferred = selectJarvisVoice(
+        voices,
+        targetLang,
+        options.preferredVoiceUri
       );
-
-      let preferred: SpeechSynthesisVoice | undefined;
-      if (isCyrillic) {
-        const malePriority = [
-          /юрий|yuri/i,
-          /dmitry|дмитрий/i,
-          /pavel|павел/i,
-          /арт[её]м|artem|maxim|sergey|alexander|male/i,
-        ];
-        for (const pattern of malePriority) {
-          preferred = langVoices.find((v) => pattern.test(v.name));
-          if (preferred) break;
-        }
-        if (!preferred) {
-          preferred = langVoices.find(
-            (v) =>
-              !/milena|милена|irina|ирина|katya|катя|svetlana|светлана|elena|елена|female/i.test(
-                v.name
-              )
-          );
-        }
-      } else {
-        preferred = langVoices.find((v) =>
-          /daniel|alex|arthur|oliver|fred|male/i.test(v.name)
-        );
-      }
-
-      preferred = preferred ?? langVoices[0];
 
       if (preferred) {
         utterance.voice = preferred;
+        if (preferred.lang) {
+          utterance.lang = preferred.lang;
+        }
       }
 
       utterance.onstart = () => setIsSpeaking(true);
@@ -293,7 +317,7 @@ export function useJarvisVoice(options: {
         setIsSpeaking(false);
       }, Math.min(30000, Math.max(4000, text.length * 85)));
     },
-    [options.voiceEnabled, stopSpeaking]
+    [options.preferredVoiceUri, options.voiceEnabled, stopSpeaking]
   );
 
   useEffect(() => {

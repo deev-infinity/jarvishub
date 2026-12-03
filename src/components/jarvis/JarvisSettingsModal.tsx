@@ -1,5 +1,9 @@
-import { useEffect, useState } from "react";
-import { Eye, EyeOff, KeyRound, Sparkles, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Eye, EyeOff, KeyRound, Sparkles, Volume2, X } from "lucide-react";
+import {
+  selectJarvisVoice,
+  TEST_SPEECH_PHRASE,
+} from "../../hooks/useJarvisVoice";
 import { getSetting, saveSetting } from "../../services/database";
 import { useJarvisStore } from "../../store/useJarvisStore";
 
@@ -14,9 +18,12 @@ const MODEL_OPTIONS = [
 
 export function JarvisSettingsModal({ onClose }: { onClose: () => void }) {
   const pushToast = useJarvisStore((s) => s.pushToast);
+  const setJarvisVoiceUri = useJarvisStore((s) => s.setJarvisVoiceUri);
 
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState(DEFAULT_MODEL);
+  const [voiceUri, setVoiceUri] = useState("");
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -24,19 +31,77 @@ export function JarvisSettingsModal({ onClose }: { onClose: () => void }) {
     void Promise.all([
       getSetting("gemini_api_key"),
       getSetting("gemini_model"),
-    ]).then(([savedKey, savedModel]) => {
+      getSetting("jarvis_voice_uri"),
+    ]).then(([savedKey, savedModel, savedVoice]) => {
       if (savedKey) setApiKey(savedKey);
       if (savedModel && savedModel.trim()) setModel(savedModel.trim());
+      if (savedVoice && savedVoice.trim()) setVoiceUri(savedVoice.trim());
     });
   }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      return;
+    }
+    const syncVoices = () => {
+      setVoices(window.speechSynthesis.getVoices());
+    };
+    syncVoices();
+    window.speechSynthesis.addEventListener?.("voiceschanged", syncVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener?.("voiceschanged", syncVoices);
+    };
+  }, []);
+
+  const sortedVoices = useMemo(() => {
+    const rank = (lang: string) => {
+      const l = lang.toLowerCase();
+      if (l.startsWith("ru")) return 0;
+      if (l.startsWith("en")) return 1;
+      return 2;
+    };
+    return [...voices].sort((a, b) => {
+      const diff = rank(a.lang) - rank(b.lang);
+      if (diff !== 0) return diff;
+      return a.name.localeCompare(b.name, "ru");
+    });
+  }, [voices]);
+
+  const handleTestVoice = () => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      pushToast({
+        type: "warning",
+        title: "Озвучка недоступна",
+        description: "WebView не поддерживает SpeechSynthesis API.",
+      });
+      return;
+    }
+
+    const available = window.speechSynthesis.getVoices();
+    const list = available.length > 0 ? available : voices;
+    window.speechSynthesis.cancel();
+
+    const chosen = selectJarvisVoice(list, "ru", voiceUri);
+    const utterance = new SpeechSynthesisUtterance(TEST_SPEECH_PHRASE);
+    utterance.lang = chosen?.lang || "ru-RU";
+    utterance.rate = 1.04;
+    utterance.pitch = 0.92;
+    if (chosen) {
+      utterance.voice = chosen;
+    }
+    window.speechSynthesis.speak(utterance);
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (saving) return;
     setSaving(true);
     try {
+      const cleanVoiceUri = voiceUri.trim();
       await saveSetting("gemini_api_key", apiKey.trim());
       await saveSetting("gemini_model", model.trim() || DEFAULT_MODEL);
+      await saveSetting("jarvis_voice_uri", cleanVoiceUri);
+      setJarvisVoiceUri(cleanVoiceUri);
       pushToast({
         type: "success",
         title: "Настройки Джарвиса сохранены",
@@ -124,6 +189,39 @@ export function JarvisSettingsModal({ onClose }: { onClose: () => void }) {
                 </option>
               ))}
             </select>
+          </div>
+
+          <div>
+            <label className="flex items-center gap-1.5 text-xs font-medium text-slate-400 mb-1.5">
+              <Volume2 className="w-3.5 h-3.5 text-sky-400" />
+              Голос озвучки (SpeechSynthesis)
+            </label>
+            <div className="flex gap-1.5">
+              <select
+                value={voiceUri}
+                onChange={(e) => setVoiceUri(e.target.value)}
+                className="flex-1 min-w-0 rounded-lg bg-[#0B0D10] border border-[#1F2430] px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500/60"
+              >
+                <option value="">Авто (Юрий / Dmitry / Pavel)</option>
+                {voiceUri &&
+                  !sortedVoices.some((v) => v.voiceURI === voiceUri) && (
+                    <option value={voiceUri}>{voiceUri}</option>
+                  )}
+                {sortedVoices.map((v) => (
+                  <option key={v.voiceURI} value={v.voiceURI}>
+                    {v.name} ({v.lang})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleTestVoice}
+                className="shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-sky-300 hover:text-sky-200 transition-colors"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                Тест голоса
+              </button>
+            </div>
           </div>
 
           <div className="flex justify-end gap-2 pt-2">

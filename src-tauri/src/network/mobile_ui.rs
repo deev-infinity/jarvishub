@@ -390,12 +390,23 @@ pub const MOBILE_PWA_HTML: &str = r##"<!doctype html>
               const u = new SpeechSynthesisUtterance(res.reply);
               u.lang = "ru-RU";
               u.pitch = 0.92;
-              const voices = window.speechSynthesis.getVoices().filter((v) => v.lang.toLowerCase().startsWith("ru"));
-              const male =
-                voices.find((v) => /юрий|yuri/i.test(v.name)) ||
-                voices.find((v) => /dmitry|дмитрий|pavel|павел/i.test(v.name)) ||
-                voices[0];
-              if (male) u.voice = male;
+              u.rate = 1.04;
+              const allVoices = window.speechSynthesis.getVoices();
+              const customVoice = res.voiceUri
+                ? allVoices.find((v) => v.voiceURI === res.voiceUri || v.name === res.voiceUri)
+                : null;
+              const ruVoices = allVoices.filter((v) => v.lang.toLowerCase().startsWith("ru"));
+              const chosen =
+                customVoice ||
+                ruVoices.find((v) => /юрий|yuri/i.test(v.name)) ||
+                ruVoices.find((v) => /dmitry|дмитрий/i.test(v.name)) ||
+                ruVoices.find((v) => /pavel|павел/i.test(v.name)) ||
+                ruVoices.find((v) => !/milena|милена|irina|ирина|katya|катя|svetlana|светлана|elena|елена|female/i.test(v.name)) ||
+                ruVoices[0];
+              if (chosen) {
+                u.voice = chosen;
+                if (chosen.lang) u.lang = chosen.lang;
+              }
               window.speechSynthesis.speak(u);
             }
           } catch (err) {

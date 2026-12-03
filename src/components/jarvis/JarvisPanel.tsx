@@ -75,9 +75,11 @@ export function JarvisPanel() {
   // Ref wrapper so STT callback always triggers latest speak function cleanly
   const speakProxyRef = useRef<(t: string) => void>(() => undefined);
 
+  const jarvisVoiceUri = useJarvisStore((s) => s.jarvisVoiceUri);
   const voice = useJarvisVoice({
     lang,
     voiceEnabled,
+    preferredVoiceUri: jarvisVoiceUri,
     onTranscriptFinal: (transcript) => {
       void handleSubmitPrompt(transcript, speakProxyRef.current);
     },
