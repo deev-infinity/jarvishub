@@ -200,7 +200,12 @@ export interface ToastMessage {
   action?: ToastAction;
 }
 
-export type JarvisCoreState = "idle" | "listening" | "thinking" | "speaking";
+export type JarvisCoreState =
+  | "idle"
+  | "wake_waiting"
+  | "listening"
+  | "thinking"
+  | "speaking";
 export type AssistantPersonaMode = "core" | "dev" | "ops" | "voice";
 
 export interface ScreenCaptureResult {

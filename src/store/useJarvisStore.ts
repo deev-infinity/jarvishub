@@ -18,6 +18,10 @@ import {
   saveSetting,
   updateItemMeta,
 } from "../services/database";
+import {
+  deriveDefaultWakePhrase,
+  normalizeWakeIdleTimeoutSec,
+} from "../services/wakeWord";
 import { runJarvisAgentTurn } from "../services/jarvisAgent";
 import {
   captureScreen,
@@ -144,6 +148,10 @@ interface JarvisState {
   pendingVisionCapture: ScreenCaptureResult | null;
   visionCapturing: boolean;
   visionAutoAnalyze: boolean;
+  wakeWordEnabled: boolean;
+  wakeWordPhrase: string;
+  wakeIdleTimeoutSec: number;
+  liveAutoStart: boolean;
 
   hardwareStats: HardwareStats | null;
   accessProfiles: AccessProfile[];
@@ -254,6 +262,10 @@ interface JarvisState {
   setActiveToolName: (toolName: string | null) => void;
   setPendingVisionCapture: (capture: ScreenCaptureResult | null) => void;
   setVisionAutoAnalyze: (enabled: boolean) => Promise<void>;
+  setWakeWordEnabled: (enabled: boolean) => Promise<void>;
+  setWakeWordPhrase: (phrase: string) => Promise<void>;
+  setWakeIdleTimeoutSec: (seconds: number) => Promise<void>;
+  setLiveAutoStart: (enabled: boolean) => Promise<void>;
   captureVisionScreenshot: (
     mode?: "screen" | "active_window",
     options?: { openPanel?: boolean; autoAnalyze?: boolean }
@@ -373,6 +385,10 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   pendingVisionCapture: null,
   visionCapturing: false,
   visionAutoAnalyze: false,
+  wakeWordEnabled: true,
+  wakeWordPhrase: "Привет Джарвис",
+  wakeIdleTimeoutSec: 18,
+  liveAutoStart: false,
 
   hardwareStats: null,
   accessProfiles: [],
@@ -435,6 +451,10 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         savedAssistantName,
         savedAssistantMode,
         savedVisionAutoAnalyze,
+        savedWakeEnabled,
+        savedWakePhrase,
+        savedWakeTimeout,
+        savedLiveAutoStart,
       ] = await Promise.all([
         fetchAllNodes(),
         fetchAllItems(),
@@ -453,6 +473,10 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         getSetting("jarvis_assistant_name").catch(() => null),
         getSetting("jarvis_assistant_mode").catch(() => null),
         getSetting("jarvis_vision_auto_analyze").catch(() => null),
+        getSetting("jarvis_wake_word_enabled").catch(() => null),
+        getSetting("jarvis_wake_word_phrase").catch(() => null),
+        getSetting("jarvis_wake_idle_timeout_sec").catch(() => null),
+        getSetting("jarvis_live_auto_start").catch(() => null),
       ]);
 
       const rootIds = nodes
@@ -474,6 +498,14 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
           ? rawMode
           : "core";
 
+      const resolvedAssistantName = savedAssistantName?.trim() || "Джарвис Ассистент";
+      const wakeWordEnabled =
+        savedWakeEnabled === null ? true : savedWakeEnabled !== "false";
+      const wakeWordPhrase =
+        savedWakePhrase?.trim() || deriveDefaultWakePhrase(resolvedAssistantName);
+      const wakeIdleTimeoutSec = normalizeWakeIdleTimeoutSec(savedWakeTimeout);
+      const liveAutoStart = savedLiveAutoStart === "true";
+
       set({
         deviceInfo,
         nodes,
@@ -492,9 +524,13 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         jobs,
         jobRuns,
         jarvisLiveVoice: savedLiveVoice?.trim() || "Charon",
-        assistantName: savedAssistantName?.trim() || "Джарвис Ассистент",
+        assistantName: resolvedAssistantName,
         assistantMode,
         visionAutoAnalyze: savedVisionAutoAnalyze === "true",
+        wakeWordEnabled,
+        wakeWordPhrase,
+        wakeIdleTimeoutSec,
+        liveAutoStart,
         expandedNodeIds: rootIds,
         selectedNodeId: initialSelected,
         isInitialized: true,
@@ -1254,10 +1290,23 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   },
 
   setAssistantName: async (name) => {
+    const prevName = get().assistantName;
+    const prevDefaultPhrase = deriveDefaultWakePhrase(prevName);
     const clean = name.trim() || "Джарвис Ассистент";
-    set({ assistantName: clean });
+    const nextDefaultPhrase = deriveDefaultWakePhrase(clean);
+    const shouldSyncPhrase =
+      !get().wakeWordPhrase.trim() ||
+      get().wakeWordPhrase.trim() === prevDefaultPhrase;
+
+    set({
+      assistantName: clean,
+      ...(shouldSyncPhrase ? { wakeWordPhrase: nextDefaultPhrase } : {}),
+    });
     try {
       await saveSetting("jarvis_assistant_name", clean);
+      if (shouldSyncPhrase) {
+        await saveSetting("jarvis_wake_word_phrase", nextDefaultPhrase);
+      }
     } catch {
       // ignore setting write outside Tauri
     }
@@ -1282,6 +1331,44 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       await saveSetting("jarvis_vision_auto_analyze", enabled ? "true" : "false");
     } catch {
       // ignore
+    }
+  },
+
+  setWakeWordEnabled: async (enabled) => {
+    set({ wakeWordEnabled: enabled });
+    try {
+      await saveSetting("jarvis_wake_word_enabled", enabled ? "true" : "false");
+    } catch {
+      // ignore setting write outside Tauri
+    }
+  },
+
+  setWakeWordPhrase: async (phrase) => {
+    const clean = phrase.trim() || deriveDefaultWakePhrase(get().assistantName);
+    set({ wakeWordPhrase: clean });
+    try {
+      await saveSetting("jarvis_wake_word_phrase", clean);
+    } catch {
+      // ignore setting write outside Tauri
+    }
+  },
+
+  setWakeIdleTimeoutSec: async (seconds) => {
+    const normalized = normalizeWakeIdleTimeoutSec(seconds);
+    set({ wakeIdleTimeoutSec: normalized });
+    try {
+      await saveSetting("jarvis_wake_idle_timeout_sec", String(normalized));
+    } catch {
+      // ignore setting write outside Tauri
+    }
+  },
+
+  setLiveAutoStart: async (enabled) => {
+    set({ liveAutoStart: enabled });
+    try {
+      await saveSetting("jarvis_live_auto_start", enabled ? "true" : "false");
+    } catch {
+      // ignore setting write outside Tauri
     }
   },
 

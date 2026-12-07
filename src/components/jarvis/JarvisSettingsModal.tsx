@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Mic,
   Pencil,
   Play,
   Plus,
@@ -19,6 +20,10 @@ import {
 } from "lucide-react";
 import { getSetting, saveSetting } from "../../services/database";
 import { getGeminiApiKey, saveGeminiApiKey } from "../../services/tauri";
+import {
+  deriveDefaultWakePhrase,
+  normalizeWakeIdleTimeoutSec,
+} from "../../services/wakeWord";
 import { useJarvisStore } from "../../store/useJarvisStore";
 import type {
   AssistantPersonaMode,
@@ -67,6 +72,10 @@ export function JarvisSettingsModal({
     assistantName,
     assistantMode,
     visionAutoAnalyze,
+    wakeWordEnabled,
+    wakeWordPhrase,
+    wakeIdleTimeoutSec,
+    liveAutoStart,
     skills,
     peers,
     localNodeCapabilities,
@@ -75,6 +84,10 @@ export function JarvisSettingsModal({
     setAssistantName,
     setAssistantMode,
     setVisionAutoAnalyze,
+    setWakeWordEnabled,
+    setWakeWordPhrase,
+    setWakeIdleTimeoutSec,
+    setLiveAutoStart,
     setJarvisLiveVoice,
     refreshSkills,
     saveSkill,
@@ -97,6 +110,10 @@ export function JarvisSettingsModal({
   const [draftName, setDraftName] = useState(assistantName);
   const [draftMode, setDraftMode] = useState<AssistantPersonaMode>(assistantMode);
   const [draftAutoVision, setDraftAutoVision] = useState(visionAutoAnalyze);
+  const [draftWakeEnabled, setDraftWakeEnabled] = useState(wakeWordEnabled);
+  const [draftWakePhrase, setDraftWakePhrase] = useState(wakeWordPhrase);
+  const [draftWakeTimeoutSec, setDraftWakeTimeoutSec] = useState(wakeIdleTimeoutSec);
+  const [draftLiveAutoStart, setDraftLiveAutoStart] = useState(liveAutoStart);
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -160,6 +177,10 @@ export function JarvisSettingsModal({
       await setAssistantName(draftName);
       await setAssistantMode(draftMode);
       await setVisionAutoAnalyze(draftAutoVision);
+      await setWakeWordEnabled(draftWakeEnabled);
+      await setWakeWordPhrase(draftWakePhrase);
+      await setWakeIdleTimeoutSec(draftWakeTimeoutSec);
+      await setLiveAutoStart(draftLiveAutoStart);
 
       pushToast({
         type: "success",
@@ -370,7 +391,17 @@ export function JarvisSettingsModal({
                 <input
                   type="text"
                   value={draftName}
-                  onChange={(e) => setDraftName(e.target.value)}
+                  onChange={(e) => {
+                    const nextName = e.target.value;
+                    const prevDefault = deriveDefaultWakePhrase(draftName);
+                    setDraftName(nextName);
+                    if (
+                      !draftWakePhrase.trim() ||
+                      draftWakePhrase.trim() === prevDefault
+                    ) {
+                      setDraftWakePhrase(deriveDefaultWakePhrase(nextName));
+                    }
+                  }}
                   placeholder="Джарвис Ассистент"
                   className="w-full rounded-lg bg-[#0B0D10] border border-[#1F2430] px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500/60"
                 />
@@ -413,6 +444,80 @@ export function JarvisSettingsModal({
                 </p>
               </div>
             </label>
+
+            {/* Hands-Free Wake Word & Auto-Return Settings */}
+            <div className="rounded-xl bg-[#0B0D10] border border-cyan-500/25 p-3.5 space-y-3">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-cyan-200">
+                <Mic className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Hands-Free активация по голосу</span>
+              </div>
+
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draftWakeEnabled}
+                  onChange={(e) => setDraftWakeEnabled(e.target.checked)}
+                  className="mt-0.5 accent-cyan-400"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-slate-200">
+                    Отзыв на «{draftWakePhrase.trim() || "Привет Джарвис"}»
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    По умолчанию ждёт фразу в фоне без нажатия кнопок и возвращает микрофон в ожидание после паузы тишины.
+                  </p>
+                </div>
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Фраза активации
+                  </label>
+                  <input
+                    type="text"
+                    value={draftWakePhrase}
+                    onChange={(e) => setDraftWakePhrase(e.target.value)}
+                    placeholder="Привет Джарвис"
+                    className="w-full rounded-lg bg-[#12151C] border border-[#1F2430] px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-500/60"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Таймаут возврата в ожидание (сек)
+                  </label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={120}
+                    value={draftWakeTimeoutSec}
+                    onChange={(e) =>
+                      setDraftWakeTimeoutSec(
+                        normalizeWakeIdleTimeoutSec(e.target.value)
+                      )
+                    }
+                    className="w-full rounded-lg bg-[#12151C] border border-[#1F2430] px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-500/60"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-start gap-2.5 cursor-pointer pt-1 border-t border-[#1F2430]/70">
+                <input
+                  type="checkbox"
+                  checked={draftLiveAutoStart}
+                  onChange={(e) => setDraftLiveAutoStart(e.target.checked)}
+                  className="mt-0.5 accent-cyan-400"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-slate-200">
+                    Запускать сразу в активном голосовом диалоге
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Если включено — сразу открывает Gemini Live при старте JarvisHub вместо режима ожидания фразы.
+                  </p>
+                </div>
+              </label>
+            </div>
 
             <div className="rounded-lg bg-[#0B0D10] border border-[#1F2430] p-3 text-[11px] text-slate-400 leading-relaxed">
               API-ключ сохраняется в защищённом системном хранилище{" "}

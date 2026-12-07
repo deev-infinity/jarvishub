@@ -7,6 +7,8 @@ import {
   Clipboard,
   Copy,
   Cpu,
+  Ear,
+  EarOff,
   FileWarning,
   Globe,
   Loader2,
@@ -29,6 +31,7 @@ import {
   X,
 } from "lucide-react";
 import { useGeminiLive } from "../../hooks/useGeminiLive";
+import { useWakeWord } from "../../hooks/useWakeWord";
 import { executeTool } from "../../services/jarvisAgent";
 import {
   copyToClipboard,
@@ -69,6 +72,11 @@ export function JarvisPanel() {
     pendingVisionCapture,
     visionCapturing,
     visionAutoAnalyze,
+    wakeWordEnabled,
+    wakeWordPhrase,
+    wakeIdleTimeoutSec,
+    liveAutoStart,
+    isInitialized,
     pendingActionConfirmation,
     pendingSkillProposal,
     setJarvisPanelMode,
@@ -77,6 +85,7 @@ export function JarvisPanel() {
     setAssistantMode,
     setPendingVisionCapture,
     setVisionAutoAnalyze,
+    setWakeWordEnabled,
     captureVisionScreenshot,
     sendJarvisPrompt,
     appendJarvisExchange,
@@ -97,6 +106,7 @@ export function JarvisPanel() {
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const autoStartedLiveRef = useRef(false);
 
   useEffect(() => {
     setNameDraft(assistantName);
@@ -115,6 +125,15 @@ export function JarvisPanel() {
 
   const live = useGeminiLive({
     voiceName: jarvisLiveVoice,
+    idleAutoReturn: wakeWordEnabled,
+    idleTimeoutSec: wakeIdleTimeoutSec,
+    onIdleTimeout: () => {
+      pushToast({
+        type: "info",
+        title: "Возврат в ожидание",
+        description: `Скажите «${wakeWordPhrase}», чтобы снова активировать голос.`,
+      });
+    },
     onCommitMessage: appendJarvisExchange,
     onError: (msg) => {
       pushToast({
@@ -124,6 +143,28 @@ export function JarvisPanel() {
       });
     },
   });
+
+  const wakeWord = useWakeWord({
+    enabled: wakeWordEnabled,
+    paused: live.isActive || live.isConnecting || live.isReconnecting,
+    phrase: wakeWordPhrase,
+    assistantName,
+    onDetected: (commandTail) => {
+      if (jarvisPanelMode === "collapsed") {
+        setJarvisPanelMode("dock");
+      }
+      void live.startSession(
+        commandTail ? { initialPrompt: commandTail } : undefined
+      );
+    },
+  });
+
+  useEffect(() => {
+    if (isInitialized && liveAutoStart && !autoStartedLiveRef.current) {
+      autoStartedLiveRef.current = true;
+      void live.startSession();
+    }
+  }, [isInitialized, liveAutoStart, live]);
 
   const handleClipboardAction = async (
     actionLabel: "Перевести" | "Выжимка" | "Ответить" | "Разобрать код"
@@ -298,6 +339,8 @@ export function JarvisPanel() {
       ? "speaking"
       : live.isListening
       ? "listening"
+      : wakeWordEnabled && wakeWord.isListening
+      ? "wake_waiting"
       : "idle";
 
   if (jarvisPanelMode === "collapsed") {
@@ -416,6 +459,8 @@ export function JarvisPanel() {
                 ? `LIVE • ${jarvisLiveVoice}`
                 : live.hasError
                 ? "Ошибка Live-соединения"
+                : wakeWordEnabled && wakeWord.isListening
+                ? `Жду «${wakeWordPhrase}»`
                 : isFullscreen
                 ? "Fullscreen HUD • Esc"
                 : `${assistantMode.toUpperCase()} • ⌘J • ⌘⇧J экран`}
@@ -436,6 +481,29 @@ export function JarvisPanel() {
               LIVE
             </span>
           )}
+
+          <button
+            type="button"
+            onClick={() => void setWakeWordEnabled(!wakeWordEnabled)}
+            title={
+              wakeWordEnabled
+                ? `Отзыв на «${wakeWordPhrase}» включён (нажмите, чтобы полностью отключить микрофон)`
+                : `Включить отзыв на «${wakeWordPhrase}»`
+            }
+            className={`p-1.5 rounded-md border transition-colors ${
+              wakeWordEnabled
+                ? wakeWord.status === "error"
+                  ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
+                  : "bg-cyan-500/15 border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/25"
+                : "bg-[#12151C] border-[#1F2430] text-slate-500 hover:text-slate-300"
+            }`}
+          >
+            {wakeWordEnabled ? (
+              <Ear className="w-3.5 h-3.5" />
+            ) : (
+              <EarOff className="w-3.5 h-3.5" />
+            )}
+          </button>
 
           <button
             type="button"
@@ -546,6 +614,7 @@ export function JarvisPanel() {
             audioLevel={live.audioLevel}
             size={isFullscreen ? 220 : 140}
             assistantName={assistantName}
+            wakeWordPhrase={wakeWordPhrase}
             activeToolName={activeToolName}
             isLiveActive={live.isActive}
             isCapturingScreen={visionCapturing}
@@ -632,6 +701,25 @@ export function JarvisPanel() {
               </button>
             </div>
           )}
+
+          {!live.isActive &&
+            wakeWordEnabled &&
+            wakeWord.status === "error" &&
+            wakeWord.errorMessage && (
+              <div className="mt-2 flex items-center gap-2 flex-wrap justify-center">
+                <span className="px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-200 max-w-[240px] truncate">
+                  {wakeWord.errorMessage}
+                </span>
+                <button
+                  type="button"
+                  onClick={wakeWord.retryWakeWord}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-cyan-500/15 border border-cyan-500/35 text-cyan-200 hover:bg-cyan-500/25"
+                >
+                  <RefreshCw className="w-2.5 h-2.5" />
+                  Повторить
+                </button>
+              </div>
+            )}
         </div>
 
         {/* Messages + Input */}

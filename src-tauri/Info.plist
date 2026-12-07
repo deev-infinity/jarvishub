@@ -3,6 +3,8 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>JarvisHub использует микрофон для живого голосового общения с Джарвисом через Gemini Multimodal Live API.</string>
+  <string>JarvisHub использует микрофон для живого голосового общения с Джарвисом через Gemini Multimodal Live API и голосовой активации.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>JarvisHub использует локальное распознавание речи для фонового ожидания фразы активации «Привет Джарвис».</string>
 </dict>
 </plist>

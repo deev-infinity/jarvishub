@@ -5,6 +5,11 @@ import {
   structureBlackboxMarkdown,
 } from "../src/services/blackbox.ts";
 import {
+  deriveDefaultWakePhrase,
+  matchWakeWordTranscript,
+  normalizeWakeIdleTimeoutSec,
+} from "../src/services/wakeWord.ts";
+import {
   buildCompactLiveUiSummary,
   buildHubStateSnapshot,
   buildLiveBriefingData,
@@ -327,4 +332,38 @@ test("buildHubStateSnapshot summarizes localNodeCapabilities and background jobs
   assert.deepEqual(snapshot.localCapabilities?.tags, ["apple-silicon", "workers"]);
   assert.equal(snapshot.jobs?.length, 1);
   assert.equal(snapshot.jobs?.[0].title, "Паук цен GPU");
+});
+
+test("wake-word matching handles punctuation, custom assistantName, and command tail extraction", () => {
+  assert.equal(deriveDefaultWakePhrase("Джарвис Ассистент"), "Привет Джарвис");
+  assert.equal(deriveDefaultWakePhrase("J.A.R.V.I.S."), "Привет Джарвис");
+  assert.equal(deriveDefaultWakePhrase("Пятница"), "Привет Пятница");
+
+  assert.equal(normalizeWakeIdleTimeoutSec(null), 18);
+  assert.equal(normalizeWakeIdleTimeoutSec("2"), 5);
+  assert.equal(normalizeWakeIdleTimeoutSec("200"), 120);
+  assert.equal(normalizeWakeIdleTimeoutSec("20"), 20);
+
+  const simpleHit = matchWakeWordTranscript("привет, джарвис!", "Привет Джарвис", "Джарвис Ассистент");
+  assert.equal(simpleHit.matched, true);
+  assert.equal(simpleHit.commandTail, "");
+
+  const tailHit = matchWakeWordTranscript(
+    "Привет Джарвис, открой раздел IT и покажи проекты",
+    "Привет Джарвис",
+    "Джарвис Ассистент"
+  );
+  assert.equal(tailHit.matched, true);
+  assert.equal(tailHit.commandTail, "открой раздел IT и покажи проекты");
+
+  const customNameHit = matchWakeWordTranscript(
+    "эй слушай Привет Пятница сделай брифинг",
+    "Привет Пятница",
+    "Пятница"
+  );
+  assert.equal(customNameHit.matched, true);
+  assert.equal(customNameHit.commandTail, "сделай брифинг");
+
+  const miss = matchWakeWordTranscript("просто обычный текст без ключевого слова", "Привет Джарвис", "Джарвис Ассистент");
+  assert.equal(miss.matched, false);
 });

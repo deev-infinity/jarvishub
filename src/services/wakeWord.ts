@@ -1,0 +1,125 @@
+export interface WakeWordMatchResult {
+  matched: boolean;
+  matchedPhrase: string;
+  commandTail: string;
+}
+
+const DEFAULT_WAKE_PHRASE = "Привет Джарвис";
+const DEFAULT_ASSISTANT_NAMES_RE =
+  /^(?:джарвис(?:\s+ассистент)?|j\.?a\.?r\.?v\.?i\.?s\.?)$/i;
+
+/**
+ * Computes the default wake phrase synced with `assistantName`.
+ * Keeps "Привет Джарвис" for default Jarvis identities and "Привет <Name>" otherwise.
+ */
+export function deriveDefaultWakePhrase(assistantName?: string | null): string {
+  const clean = (assistantName ?? "").trim();
+  if (!clean || DEFAULT_ASSISTANT_NAMES_RE.test(clean)) {
+    return DEFAULT_WAKE_PHRASE;
+  }
+  return `Привет ${clean}`;
+}
+
+export function normalizeWakeText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .replace(/[«»"'`.,!?;:—–\-()[\]{}]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function normalizeWakeIdleTimeoutSec(raw?: number | string | null): number {
+  const parsed =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string"
+      ? Number.parseInt(raw.trim(), 10)
+      : Number.NaN;
+  if (!Number.isFinite(parsed)) return 18;
+  return Math.max(5, Math.min(120, Math.round(parsed)));
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Builds deduplicated candidate wake phrases ordered from most specific to fallback.
+ */
+export function buildWakeWordCandidates(
+  configuredPhrase?: string | null,
+  assistantName?: string | null
+): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (phrase: string) => {
+    const norm = normalizeWakeText(phrase);
+    if (norm && !candidates.includes(norm)) {
+      candidates.push(norm);
+    }
+  };
+
+  if (configuredPhrase?.trim()) {
+    pushUnique(configuredPhrase);
+  }
+
+  const derived = deriveDefaultWakePhrase(assistantName);
+  pushUnique(derived);
+
+  const cleanName = (assistantName ?? "").trim();
+  if (cleanName) {
+    pushUnique(`привет ${cleanName}`);
+  }
+
+  pushUnique(DEFAULT_WAKE_PHRASE);
+  pushUnique("hey jarvis");
+
+  return candidates;
+}
+
+/**
+ * Matches wake-word phrases inside continuous SpeechRecognition transcripts
+ * (ignoring case, punctuation, and `ё`/`е`), and extracts any trailing command.
+ */
+export function matchWakeWordTranscript(
+  transcript: string,
+  configuredPhrase?: string | null,
+  assistantName?: string | null
+): WakeWordMatchResult {
+  const raw = transcript.trim();
+  if (!raw) {
+    return { matched: false, matchedPhrase: "", commandTail: "" };
+  }
+
+  // Fold ё -> е in a copy of raw of equal character length for boundary-safe regex matching
+  const rawFolded = raw.replace(/ё/g, "е").replace(/Ё/g, "Е");
+  const candidates = buildWakeWordCandidates(configuredPhrase, assistantName);
+
+  for (const candidate of candidates) {
+    const words = candidate.split(" ").filter(Boolean);
+    if (words.length === 0) continue;
+
+    // Allow arbitrary punctuation/spaces between wake phrase words (e.g. "Привет, Джарвис!")
+    const pattern = words.map(escapeRegExp).join("[\\s,.;:!?«»\"'—–-]+");
+    const regex = new RegExp(
+      `(?:^|[\\s,.;:!?«»"'—–-])${pattern}(?=$|[\\s,.;:!?«»"'—–-])`,
+      "i"
+    );
+    const hit = regex.exec(rawFolded);
+    if (!hit || hit.index === undefined) continue;
+
+    const matchEnd = hit.index + hit[0].length;
+    const rawTail = raw
+      .slice(matchEnd)
+      .replace(/^[\s,.;:!?—–-]+/, "")
+      .trim();
+
+    return {
+      matched: true,
+      matchedPhrase: candidate,
+      commandTail: rawTail,
+    };
+  }
+
+  return { matched: false, matchedPhrase: "", commandTail: "" };
+}

@@ -15,6 +15,7 @@ interface JarvisCoreProps {
   audioLevel: number;
   size?: number;
   assistantName?: string;
+  wakeWordPhrase?: string;
   activeToolName?: string | null;
   isLiveActive?: boolean;
   isCapturingScreen?: boolean;
@@ -26,6 +27,7 @@ interface JarvisCoreProps {
 
 const STATE_LABELS: Record<JarvisCoreState, { label: string; color: string }> = {
   idle: { label: "Ожидание", color: "text-sky-400" },
+  wake_waiting: { label: "Скажите «Привет Джарвис»...", color: "text-cyan-300" },
   listening: { label: "Слушаю", color: "text-cyan-300" },
   thinking: { label: "Думаю / Выполняю", color: "text-indigo-300" },
   speaking: { label: "Говорю", color: "text-emerald-300" },
@@ -36,6 +38,7 @@ export function JarvisCore({
   audioLevel,
   size = 148,
   assistantName = "J.A.R.V.I.S.",
+  wakeWordPhrase = "Привет Джарвис",
   activeToolName = null,
   isLiveActive = false,
   isCapturingScreen = false,
@@ -130,13 +133,20 @@ export function JarvisCore({
       ctx.arc(cx, cy, dynamicR * 1.48, 0, Math.PI * 2);
       ctx.fill();
 
-      // Expanding pulse ring when listening / speaking
-      if (currentState === "listening" || currentState === "speaking") {
-        const pulseProg = (phase * 0.6) % 1;
+      // Expanding pulse ring when wake_waiting / listening / speaking
+      if (
+        currentState === "wake_waiting" ||
+        currentState === "listening" ||
+        currentState === "speaking"
+      ) {
+        const pulseRate = currentState === "wake_waiting" ? 0.35 : 0.6;
+        const pulseProg = (phase * pulseRate) % 1;
         const pulseR = dynamicR * (0.95 + pulseProg * 0.45);
         ctx.strokeStyle =
           currentState === "speaking"
             ? `rgba(52, 211, 153, ${(1 - pulseProg) * 0.5})`
+            : currentState === "wake_waiting"
+            ? `rgba(56, 189, 248, ${(1 - pulseProg) * 0.36})`
             : `rgba(34, 211, 238, ${(1 - pulseProg) * 0.5})`;
         ctx.lineWidth = 1.2;
         ctx.beginPath();
@@ -154,6 +164,8 @@ export function JarvisCore({
           ? "rgba(165, 180, 252, 0.78)"
           : currentState === "listening"
           ? "rgba(34, 211, 238, 0.84)"
+          : currentState === "wake_waiting"
+          ? "rgba(34, 211, 238, 0.72)"
           : "rgba(56, 189, 248, 0.64)";
       for (let i = 0; i < 4; i++) {
         const start = phase + (i * Math.PI) / 2;
@@ -376,6 +388,8 @@ export function JarvisCore({
             className={`h-1.5 w-1.5 rounded-full ${
               state === "idle"
                 ? "bg-sky-400"
+                : state === "wake_waiting"
+                ? "bg-cyan-400 animate-pulse"
                 : state === "listening"
                 ? "bg-cyan-300 animate-ping"
                 : state === "thinking"
@@ -384,7 +398,9 @@ export function JarvisCore({
             }`}
           />
           <span className={`text-[11px] font-medium tracking-wide ${meta.color}`}>
-            {assistantName} • {meta.label}
+            {state === "wake_waiting"
+              ? `Скажите «${wakeWordPhrase}»...`
+              : `${assistantName} • ${meta.label}`}
           </span>
         </div>
 
