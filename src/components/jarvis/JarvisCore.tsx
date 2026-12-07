@@ -24,6 +24,7 @@ interface JarvisCoreProps {
   onCaptureScreen?: () => void;
   onCaptureWindow?: () => void;
   onBriefing?: () => void;
+  onToggleWakeWord?: () => void;
 }
 
 const STATE_LABELS: Record<JarvisCoreState, { label: string; color: string }> = {
@@ -48,6 +49,7 @@ export function JarvisCore({
   onCaptureScreen,
   onCaptureWindow,
   onBriefing,
+  onToggleWakeWord,
 }: JarvisCoreProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef<JarvisCoreState>(state);
@@ -384,31 +386,63 @@ export function JarvisCore({
         )}
       </div>
 
-      <div className="mt-1 flex flex-col items-center gap-1">
-        <div className="flex items-center gap-1.5">
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${
-              state === "idle"
-                ? wakeWordEnabled
+      <div className="mt-1.5 flex flex-col items-center gap-1">
+        {onToggleWakeWord && !isLiveActive && (state === "wake_waiting" || state === "idle") ? (
+          <button
+            type="button"
+            onClick={onToggleWakeWord}
+            title={
+              wakeWordEnabled
+                ? "Нажмите или ⌘⇧J / Ctrl+Shift+J, чтобы полностью выключить микрофон"
+                : "Нажмите или ⌘⇧J / Ctrl+Shift+J, чтобы включить фоновое ожидание"
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+              wakeWordEnabled && state === "wake_waiting"
+                ? "bg-cyan-500/10 border-cyan-500/35 text-cyan-200 hover:bg-cyan-500/20"
+                : "bg-[#12151C] border-[#1F2430] text-slate-300 hover:border-sky-500/40 hover:text-sky-200"
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                wakeWordEnabled && state === "wake_waiting"
+                  ? "bg-cyan-400 animate-pulse"
+                  : wakeWordEnabled
                   ? "bg-sky-400"
                   : "bg-slate-500"
-                : state === "wake_waiting"
-                ? "bg-cyan-400 animate-pulse"
-                : state === "listening"
-                ? "bg-cyan-300 animate-ping"
-                : state === "thinking"
-                ? "bg-indigo-400 animate-pulse"
-                : "bg-emerald-400 animate-pulse"
-            }`}
-          />
-          <span className={`text-[11px] font-medium tracking-wide ${meta.color}`}>
-            {state === "wake_waiting"
-              ? `Скажите «${wakeWordPhrase}»...`
-              : state === "idle" && !wakeWordEnabled
-              ? `${assistantName} • Микрофон выкл`
-              : `${assistantName} • ${meta.label}`}
-          </span>
-        </div>
+              }`}
+            />
+            <span>
+              {wakeWordEnabled
+                ? "Слушать: ВКЛ (Cmd+Shift+J)"
+                : "Микрофон выкл — включить"}
+            </span>
+          </button>
+        ) : (
+          <div className="flex items-center gap-1.5">
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                state === "idle"
+                  ? wakeWordEnabled
+                    ? "bg-sky-400"
+                    : "bg-slate-500"
+                  : state === "wake_waiting"
+                  ? "bg-cyan-400 animate-pulse"
+                  : state === "listening"
+                  ? "bg-cyan-300 animate-ping"
+                  : state === "thinking"
+                  ? "bg-indigo-400 animate-pulse"
+                  : "bg-emerald-400 animate-pulse"
+              }`}
+            />
+            <span className={`text-[11px] font-medium tracking-wide ${meta.color}`}>
+              {state === "wake_waiting"
+                ? `Скажите «${wakeWordPhrase}»...`
+                : state === "idle" && !wakeWordEnabled
+                ? "Микрофон выкл"
+                : `${assistantName} • ${meta.label}`}
+            </span>
+          </div>
+        )}
 
         {activeToolName && (
           <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-400/40 text-[10px] font-mono text-indigo-200 max-w-[260px] truncate">
