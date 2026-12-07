@@ -73,6 +73,35 @@ pub fn run() {
                 eprintln!("[JarvisHub Tray] setup error: {}", err);
             }
 
+            #[cfg(target_os = "windows")]
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.with_webview(|platform_webview| unsafe {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::{
+                        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+                        COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                    };
+                    use webview2_com::PermissionRequestedEventHandler;
+
+                    if let Ok(core) = platform_webview.controller().CoreWebView2() {
+                        let mut token: i64 = 0;
+                        let _ = core.add_PermissionRequested(
+                            &PermissionRequestedEventHandler::create(Box::new(|_, args| {
+                                let Some(args) = args else {
+                                    return Ok(());
+                                };
+                                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                                args.PermissionKind(&mut kind)?;
+                                if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+                                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+                                }
+                                Ok(())
+                            })),
+                            &mut token,
+                        );
+                    }
+                });
+            }
+
             Ok(())
         })
         .on_window_event(handle_window_close_to_tray)

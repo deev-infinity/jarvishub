@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { matchWakeWordTranscript } from "../services/wakeWord";
+import {
+  matchWakeWordTranscript,
+  normalizeWakeText,
+} from "../services/wakeWord";
 
 export type WakeWordStatus =
   | "disabled"
@@ -58,6 +61,7 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
 const TAIL_SETTLE_DELAY_MS = 380;
 const TAIL_MAX_WAIT_MS = 1000;
 const TRIGGER_COOLDOWN_MS = 2200;
+const MAX_CONSECUTIVE_ERROR_RESTARTS = 5;
 
 export function useWakeWord(options: {
   enabled: boolean;
@@ -90,6 +94,7 @@ export function useWakeWord(options: {
   onDetectedRef.current = options.onDetected;
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const startDelayTimerRef = useRef<number | null>(null);
   const restartTimerRef = useRef<number | null>(null);
   const tailTimerRef = useRef<number | null>(null);
   const tailMaxTimerRef = useRef<number | null>(null);
@@ -99,10 +104,15 @@ export function useWakeWord(options: {
   } | null>(null);
   const cooldownUntilRef = useRef(0);
   const retryDelayRef = useRef(350);
+  const consecutiveErrorsRef = useRef(0);
   const unmountedRef = useRef(false);
   const permissionBlockedRef = useRef(false);
 
   const clearTimers = useCallback(() => {
+    if (startDelayTimerRef.current !== null) {
+      window.clearTimeout(startDelayTimerRef.current);
+      startDelayTimerRef.current = null;
+    }
     if (restartTimerRef.current !== null) {
       window.clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
@@ -188,6 +198,7 @@ export function useWakeWord(options: {
     rec.onstart = () => {
       if (recognitionRef.current !== rec) return;
       retryDelayRef.current = 350;
+      consecutiveErrorsRef.current = 0;
       setErrorMessage(null);
       setStatus("listening");
     };
@@ -218,7 +229,9 @@ export function useWakeWord(options: {
       }
 
       const clean = combinedTranscript.trim();
-      if (!clean) return;
+      const normalized = normalizeWakeText(clean);
+      if (!normalized) return;
+      consecutiveErrorsRef.current = 0;
       setLastHeard(clean);
 
       const hit = matchWakeWordTranscript(
@@ -255,17 +268,34 @@ export function useWakeWord(options: {
     rec.onerror = (ev) => {
       if (recognitionRef.current !== rec) return;
       const errCode = ev?.error ?? "unknown";
-      if (errCode === "not-allowed" || errCode === "service-not-allowed") {
+      if (
+        errCode === "not-allowed" ||
+        errCode === "service-not-allowed" ||
+        errCode === "audio-capture"
+      ) {
         permissionBlockedRef.current = true;
         setErrorMessage(
-          "Нет доступа к микрофону или SpeechRecognition для ожидания фразы."
+          errCode === "audio-capture"
+            ? "Микрофон не найден или занят другим приложением."
+            : "Нет доступа к микрофону или SpeechRecognition для ожидания фразы."
         );
         setStatus("error");
         stopRecognition();
         return;
       }
       if (errCode !== "no-speech" && errCode !== "aborted") {
-        retryDelayRef.current = Math.min(3000, retryDelayRef.current * 2);
+        consecutiveErrorsRef.current += 1;
+        retryDelayRef.current = Math.min(4000, retryDelayRef.current * 2);
+        if (consecutiveErrorsRef.current >= MAX_CONSECUTIVE_ERROR_RESTARTS) {
+          permissionBlockedRef.current = true;
+          setErrorMessage(
+            errCode === "network"
+              ? "SpeechRecognition недоступен (ошибка сети). Нажмите «Повторить»."
+              : `Фоновое распознавание остановлено (${errCode}). Нажмите «Повторить».`
+          );
+          setStatus("error");
+          stopRecognition();
+        }
       }
     };
 
@@ -297,8 +327,16 @@ export function useWakeWord(options: {
       if (recognitionRef.current === rec) {
         recognitionRef.current = null;
       }
+      consecutiveErrorsRef.current += 1;
+      if (consecutiveErrorsRef.current >= MAX_CONSECUTIVE_ERROR_RESTARTS) {
+        permissionBlockedRef.current = true;
+        setErrorMessage("Не удалось перезапустить фоновый слушатель. Нажмите «Повторить».");
+        setStatus("error");
+        stopRecognition();
+        return;
+      }
       const delay = retryDelayRef.current;
-      retryDelayRef.current = Math.min(3000, delay * 2);
+      retryDelayRef.current = Math.min(4000, delay * 2);
       restartTimerRef.current = window.setTimeout(() => {
         restartTimerRef.current = null;
         startRecognition();
@@ -313,7 +351,9 @@ export function useWakeWord(options: {
     }
     if (!options.enabled) {
       permissionBlockedRef.current = false;
+      consecutiveErrorsRef.current = 0;
       setErrorMessage(null);
+      setLastHeard("");
       stopRecognition();
       setStatus("disabled");
       return;
@@ -325,14 +365,22 @@ export function useWakeWord(options: {
     }
 
     permissionBlockedRef.current = false;
+    consecutiveErrorsRef.current = 0;
     // Brief cooldown when returning from Gemini Live so OS audio input tracks finish releasing
     const delay = recognitionRef.current ? 0 : 450;
-    const timer = window.setTimeout(() => {
+    if (startDelayTimerRef.current !== null) {
+      window.clearTimeout(startDelayTimerRef.current);
+    }
+    startDelayTimerRef.current = window.setTimeout(() => {
+      startDelayTimerRef.current = null;
       startRecognition();
     }, delay);
 
     return () => {
-      window.clearTimeout(timer);
+      if (startDelayTimerRef.current !== null) {
+        window.clearTimeout(startDelayTimerRef.current);
+        startDelayTimerRef.current = null;
+      }
     };
   }, [isSupported, options.enabled, options.paused, startRecognition, stopRecognition]);
 
@@ -346,6 +394,7 @@ export function useWakeWord(options: {
 
   const retryWakeWord = useCallback(() => {
     permissionBlockedRef.current = false;
+    consecutiveErrorsRef.current = 0;
     setErrorMessage(null);
     stopRecognition();
     if (enabledRef.current && !pausedRef.current) {

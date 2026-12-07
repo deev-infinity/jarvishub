@@ -36,5 +36,8 @@ rand = "0.9"
 sysinfo = "0.33"
 starship-battery = "0.10"
 
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

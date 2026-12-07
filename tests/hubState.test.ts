@@ -5,10 +5,17 @@ import {
   structureBlackboxMarkdown,
 } from "../src/services/blackbox.ts";
 import {
+  acquireMicrophoneStreamWithRetry,
+  detectDesktopPlatform,
+  getVoiceAudioTimings,
+} from "../src/services/platformAudio.ts";
+import {
   buildWakeActivationTurn,
   deriveDefaultWakePhrase,
   matchWakeWordTranscript,
   normalizeWakeIdleTimeoutSec,
+  readStoredWakeWordEnabled,
+  writeStoredWakeWordEnabled,
 } from "../src/services/wakeWord.ts";
 import {
   buildCompactLiveUiSummary,
@@ -387,4 +394,88 @@ test("wake-word matching handles punctuation, custom assistantName, and command 
   assert.equal(tailTurn.text, "открой раздел IT");
 
   assert.equal(buildWakeActivationTurn({ triggeredByWakeWord: false }), null);
+});
+
+test("platformAudio preserves macOS timings, applies Windows WASAPI timings/retries, and wakeWord persists in localStorage", async () => {
+  assert.equal(detectDesktopPlatform({ userAgent: "Mozilla/5.0 (Macintosh)" }, null), "macos");
+  assert.equal(detectDesktopPlatform({ userAgent: "Mozilla/5.0 (Windows NT 10.0)" }, null), "windows");
+  assert.equal(detectDesktopPlatform(null, "windows"), "windows");
+
+  const mac = getVoiceAudioTimings("macos");
+  assert.equal(mac.abortToGetUserMediaDelayMs, 80);
+  assert.equal(mac.firstChunkLeadInSec, 0.08);
+  assert.equal(mac.getUserMediaRetryAttempts, 1);
+
+  const win = getVoiceAudioTimings("windows");
+  assert.ok(win.abortToGetUserMediaDelayMs >= 180 && win.abortToGetUserMediaDelayMs <= 200);
+  assert.equal(win.firstChunkLeadInSec, 0.1);
+  assert.equal(win.getUserMediaRetryAttempts, 3);
+  assert.ok(win.getUserMediaRetryDelayMs >= 80 && win.getUserMediaRetryDelayMs <= 100);
+
+  let attempts = 0;
+  const fakeStream = { getTracks: () => [] } as unknown as MediaStream;
+  const acquired = await acquireMicrophoneStreamWithRetry(
+    {
+      getUserMedia: async () => {
+        attempts += 1;
+        if (attempts < 3) {
+          const busy = new Error("WASAPI device busy");
+          busy.name = "NotReadableError";
+          throw busy;
+        }
+        return fakeStream;
+      },
+    },
+    { audio: true },
+    { getUserMediaRetryAttempts: win.getUserMediaRetryAttempts, getUserMediaRetryDelayMs: 5 }
+  );
+  assert.equal(acquired, fakeStream);
+  assert.equal(attempts, 3);
+
+  let deniedAttempts = 0;
+  await assert.rejects(
+    () =>
+      acquireMicrophoneStreamWithRetry(
+        {
+          getUserMedia: async () => {
+            deniedAttempts += 1;
+            const err = new Error("Permission denied");
+            err.name = "NotAllowedError";
+            throw err;
+          },
+        },
+        { audio: true },
+        { getUserMediaRetryAttempts: 3, getUserMediaRetryDelayMs: 5 }
+      ),
+    /Permission denied/
+  );
+  assert.equal(deniedAttempts, 1);
+
+  const storeMap = new Map<string, string>();
+  const g = globalThis as unknown as {
+    window?: {
+      localStorage?: {
+        getItem: (k: string) => string | null;
+        setItem: (k: string, v: string) => void;
+      };
+    };
+  };
+  const prevWin = g.window;
+  g.window = {
+    localStorage: {
+      getItem: (k) => storeMap.get(k) ?? null,
+      setItem: (k, v) => {
+        storeMap.set(k, v);
+      },
+    },
+  };
+  try {
+    assert.equal(readStoredWakeWordEnabled(true), true);
+    writeStoredWakeWordEnabled(false);
+    assert.equal(readStoredWakeWordEnabled(true), false);
+    writeStoredWakeWordEnabled(true);
+    assert.equal(readStoredWakeWordEnabled(false), true);
+  } finally {
+    g.window = prevWin;
+  }
 });

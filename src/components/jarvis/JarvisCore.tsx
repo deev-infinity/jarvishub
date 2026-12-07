@@ -16,6 +16,7 @@ interface JarvisCoreProps {
   size?: number;
   assistantName?: string;
   wakeWordPhrase?: string;
+  wakeWordEnabled?: boolean;
   activeToolName?: string | null;
   isLiveActive?: boolean;
   isCapturingScreen?: boolean;
@@ -26,7 +27,7 @@ interface JarvisCoreProps {
 }
 
 const STATE_LABELS: Record<JarvisCoreState, { label: string; color: string }> = {
-  idle: { label: "Ожидание", color: "text-sky-400" },
+  idle: { label: "Ожидание", color: "text-slate-400" },
   wake_waiting: { label: "Скажите «Привет Джарвис»...", color: "text-cyan-300" },
   listening: { label: "Слушаю", color: "text-cyan-300" },
   thinking: { label: "Думаю / Выполняю", color: "text-indigo-300" },
@@ -39,6 +40,7 @@ export function JarvisCore({
   size = 148,
   assistantName = "J.A.R.V.I.S.",
   wakeWordPhrase = "Привет Джарвис",
+  wakeWordEnabled = true,
   activeToolName = null,
   isLiveActive = false,
   isCapturingScreen = false,
@@ -271,7 +273,7 @@ export function JarvisCore({
                 type="button"
                 onClick={onCaptureScreen}
                 disabled={isCapturingScreen}
-                title="Глаза Джарвиса: скриншот экрана (⌘⇧J)"
+                title="Глаза Джарвиса: скриншот экрана (⌘⇧E)"
                 className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium bg-[#12151C] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/45 text-slate-300 hover:text-sky-300 disabled:opacity-45 transition-all"
               >
                 {isCapturingScreen ? (
@@ -387,7 +389,9 @@ export function JarvisCore({
           <span
             className={`h-1.5 w-1.5 rounded-full ${
               state === "idle"
-                ? "bg-sky-400"
+                ? wakeWordEnabled
+                  ? "bg-sky-400"
+                  : "bg-slate-500"
                 : state === "wake_waiting"
                 ? "bg-cyan-400 animate-pulse"
                 : state === "listening"
@@ -400,6 +404,8 @@ export function JarvisCore({
           <span className={`text-[11px] font-medium tracking-wide ${meta.color}`}>
             {state === "wake_waiting"
               ? `Скажите «${wakeWordPhrase}»...`
+              : state === "idle" && !wakeWordEnabled
+              ? `${assistantName} • Микрофон выкл`
               : `${assistantName} • ${meta.label}`}
           </span>
         </div>

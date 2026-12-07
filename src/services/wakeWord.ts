@@ -5,6 +5,34 @@ export interface WakeWordMatchResult {
 }
 
 const DEFAULT_WAKE_PHRASE = "Привет Джарвис";
+export const WAKE_WORD_ENABLED_STORAGE_KEY = "jarvishub_wake_word_enabled";
+
+export function readStoredWakeWordEnabled(fallback = true): boolean {
+  if (typeof window === "undefined" || !window.localStorage) {
+    return fallback;
+  }
+  try {
+    const raw = window.localStorage.getItem(WAKE_WORD_ENABLED_STORAGE_KEY);
+    if (raw === null) return fallback;
+    return raw !== "false";
+  } catch {
+    return fallback;
+  }
+}
+
+export function writeStoredWakeWordEnabled(enabled: boolean): void {
+  if (typeof window === "undefined" || !window.localStorage) {
+    return;
+  }
+  try {
+    window.localStorage.setItem(
+      WAKE_WORD_ENABLED_STORAGE_KEY,
+      enabled ? "true" : "false"
+    );
+  } catch {
+    // ignore storage write failures
+  }
+}
 const DEFAULT_ASSISTANT_NAMES_RE =
   /^(?:джарвис(?:\s+ассистент)?|j\.?a\.?r\.?v\.?i\.?s\.?)$/i;
 

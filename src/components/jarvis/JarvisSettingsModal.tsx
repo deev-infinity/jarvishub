@@ -437,7 +437,7 @@ export function JarvisSettingsModal({
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
                   <Camera className="w-3.5 h-3.5 text-sky-400" />
-                  Авто-анализ при хоткее «Глаза Джарвиса» (⌘⇧J)
+                  Авто-анализ при хоткее «Глаза Джарвиса» (⌘⇧E)
                 </div>
                 <p className="text-[11px] text-slate-400 mt-0.5">
                   Если включено — скриншот сразу отправляется на анализ. Если выключено — прикрепляется превью в поле ввода.
@@ -464,7 +464,7 @@ export function JarvisSettingsModal({
                     Отзыв на «{draftWakePhrase.trim() || "Привет Джарвис"}»
                   </div>
                   <p className="text-[11px] text-slate-400 mt-0.5">
-                    По умолчанию ждёт фразу в фоне без нажатия кнопок и возвращает микрофон в ожидание после паузы тишины.
+                    По умолчанию ждёт фразу в фоне без нажатия кнопок (переключатель ⌘⇧J / Ctrl+Shift+J) и возвращает микрофон в ожидание после паузы тишины.
                   </p>
                 </div>
               </label>

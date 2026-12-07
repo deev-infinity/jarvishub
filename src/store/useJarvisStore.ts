@@ -21,6 +21,8 @@ import {
 import {
   deriveDefaultWakePhrase,
   normalizeWakeIdleTimeoutSec,
+  readStoredWakeWordEnabled,
+  writeStoredWakeWordEnabled,
 } from "../services/wakeWord";
 import { runJarvisAgentTurn } from "../services/jarvisAgent";
 import {
@@ -385,7 +387,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   pendingVisionCapture: null,
   visionCapturing: false,
   visionAutoAnalyze: false,
-  wakeWordEnabled: true,
+  wakeWordEnabled: readStoredWakeWordEnabled(true),
   wakeWordPhrase: "Привет Джарвис",
   wakeIdleTimeoutSec: 18,
   liveAutoStart: false,
@@ -500,7 +502,10 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
 
       const resolvedAssistantName = savedAssistantName?.trim() || "Джарвис Ассистент";
       const wakeWordEnabled =
-        savedWakeEnabled === null ? true : savedWakeEnabled !== "false";
+        savedWakeEnabled !== null
+          ? savedWakeEnabled !== "false"
+          : readStoredWakeWordEnabled(true);
+      writeStoredWakeWordEnabled(wakeWordEnabled);
       const wakeWordPhrase =
         savedWakePhrase?.trim() || deriveDefaultWakePhrase(resolvedAssistantName);
       const wakeIdleTimeoutSec = normalizeWakeIdleTimeoutSec(savedWakeTimeout);
@@ -1336,6 +1341,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
 
   setWakeWordEnabled: async (enabled) => {
     set({ wakeWordEnabled: enabled });
+    writeStoredWakeWordEnabled(enabled);
     try {
       await saveSetting("jarvis_wake_word_enabled", enabled ? "true" : "false");
     } catch {

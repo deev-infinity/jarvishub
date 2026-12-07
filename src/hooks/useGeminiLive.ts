@@ -10,6 +10,11 @@ import {
 } from "../services/jarvisAgent";
 import { getGeminiApiKey, jarvisResolveLiveModel } from "../services/tauri";
 import {
+  acquireMicrophoneStreamWithRetry,
+  detectDesktopPlatform,
+  getVoiceAudioTimings,
+} from "../services/platformAudio";
+import {
   buildWakeActivationTurn,
   type WakeActivationTurn,
 } from "../services/wakeWord";
@@ -426,7 +431,15 @@ export function useGeminiLive(options: {
 
     const now = playCtx.currentTime;
     const isFreshUtterance = nextPlayTimeRef.current <= now;
-    const startAt = isFreshUtterance ? now + 0.08 : nextPlayTimeRef.current;
+    const timings = getVoiceAudioTimings(
+      detectDesktopPlatform(
+        typeof navigator !== "undefined" ? navigator : null,
+        useJarvisStore.getState().deviceInfo?.os
+      )
+    );
+    const startAt = isFreshUtterance
+      ? now + timings.firstChunkLeadInSec
+      : nextPlayTimeRef.current;
     nextPlayTimeRef.current = startAt + audioBuffer.duration;
 
     activeSourcesRef.current.add(source);
@@ -989,21 +1002,33 @@ export function useGeminiLive(options: {
       setStatus("connecting");
 
     try {
+      const timings = getVoiceAudioTimings(
+        detectDesktopPlatform(
+          typeof navigator !== "undefined" ? navigator : null,
+          useJarvisStore.getState().deviceInfo?.os
+        )
+      );
       const liveModelPromise = jarvisResolveLiveModel(apiKey);
       if (startOpts?.triggeredByWakeWord) {
-        // Give macOS WebKit SpeechRecognition.abort() a moment to release the audio input device
-        await new Promise((r) => window.setTimeout(r, 80));
+        // Give macOS WebKit (80 ms) or Windows WebView2/WASAPI (190 ms) time to release audio capture after abort()
+        await new Promise((r) =>
+          window.setTimeout(r, timings.abortToGetUserMediaDelayMs)
+        );
       }
       const [liveModel, stream] = await Promise.all([
         liveModelPromise,
-        navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            channelCount: 1,
+        acquireMicrophoneStreamWithRetry(
+          navigator.mediaDevices,
+          {
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              channelCount: 1,
+            },
           },
-        }),
+          timings
+        ),
       ]);
 
       liveModelRef.current = liveModel;
