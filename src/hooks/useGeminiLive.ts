@@ -9,6 +9,10 @@ import {
   TOOL_DECLARATIONS,
 } from "../services/jarvisAgent";
 import { getGeminiApiKey, jarvisResolveLiveModel } from "../services/tauri";
+import {
+  buildWakeActivationTurn,
+  type WakeActivationTurn,
+} from "../services/wakeWord";
 import { useJarvisStore } from "../store/useJarvisStore";
 import type { JarvisToolCallLog } from "../types";
 
@@ -178,7 +182,7 @@ export function useGeminiLive(options: {
   const rotatingRef = useRef(false);
   const reconnectAttemptsRef = useRef(0);
   const executingToolsCountRef = useRef(0);
-  const pendingInitialPromptRef = useRef("");
+  const pendingActivationTurnRef = useRef<WakeActivationTurn | null>(null);
   const lastSpeechBumpRef = useRef(0);
 
   const captureCtxRef = useRef<AudioContext | null>(null);
@@ -349,7 +353,7 @@ export function useGeminiLive(options: {
       flushModelTranscript();
       cancelledToolIdsRef.current.clear();
       executingToolsCountRef.current = 0;
-      pendingInitialPromptRef.current = "";
+      pendingActivationTurnRef.current = null;
       setAudioLevel(0);
       setErrorMessage(errText);
       setStatus(finalStatus);
@@ -421,7 +425,8 @@ export function useGeminiLive(options: {
     source.connect(playCtx.destination);
 
     const now = playCtx.currentTime;
-    const startAt = Math.max(now + 0.015, nextPlayTimeRef.current);
+    const isFreshUtterance = nextPlayTimeRef.current <= now;
+    const startAt = isFreshUtterance ? now + 0.08 : nextPlayTimeRef.current;
     nextPlayTimeRef.current = startAt + audioBuffer.duration;
 
     activeSourcesRef.current.add(source);
@@ -688,19 +693,26 @@ export function useGeminiLive(options: {
             if (isActiveRef.current) {
               setStatus(activeSourcesRef.current.size > 0 ? "speaking" : "listening");
               scheduleRotationTimer();
-              if (!isRotation && pendingInitialPromptRef.current) {
-                const initialPrompt = pendingInitialPromptRef.current;
-                pendingInitialPromptRef.current = "";
+              if (!isRotation && pendingActivationTurnRef.current) {
+                const activationTurn = pendingActivationTurnRef.current;
+                pendingActivationTurnRef.current = null;
                 try {
                   ws.send(
                     JSON.stringify({
                       clientContent: {
-                        turns: [{ role: "user", parts: [{ text: initialPrompt }] }],
+                        turns: [
+                          {
+                            role: "user",
+                            parts: [{ text: activationTurn.text }],
+                          },
+                        ],
                         turnComplete: true,
                       },
                     })
                   );
-                  void commitRef.current("user", initialPrompt);
+                  if (activationTurn.shouldCommitUser) {
+                    void commitRef.current("user", activationTurn.text);
+                  }
                 } catch {
                   // ignore transient send error
                 }
@@ -940,7 +952,11 @@ export function useGeminiLive(options: {
   );
 
   const startSession = useCallback(
-    async (startOpts?: { initialPrompt?: string }) => {
+    async (startOpts?: {
+      initialPrompt?: string;
+      triggeredByWakeWord?: boolean;
+      matchedPhrase?: string;
+    }) => {
       if (isActiveRef.current) {
         const cleanTail = startOpts?.initialPrompt?.trim();
         if (cleanTail) {
@@ -961,7 +977,7 @@ export function useGeminiLive(options: {
         return;
       }
 
-      pendingInitialPromptRef.current = startOpts?.initialPrompt?.trim() || "";
+      pendingActivationTurnRef.current = buildWakeActivationTurn(startOpts);
       manualStopRef.current = false;
       isActiveRef.current = true;
       setupReadyRef.current = false;
@@ -973,8 +989,13 @@ export function useGeminiLive(options: {
       setStatus("connecting");
 
     try {
+      const liveModelPromise = jarvisResolveLiveModel(apiKey);
+      if (startOpts?.triggeredByWakeWord) {
+        // Give macOS WebKit SpeechRecognition.abort() a moment to release the audio input device
+        await new Promise((r) => window.setTimeout(r, 80));
+      }
       const [liveModel, stream] = await Promise.all([
-        jarvisResolveLiveModel(apiKey),
+        liveModelPromise,
         navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
@@ -1003,6 +1024,16 @@ export function useGeminiLive(options: {
       playCtxRef.current = playCtx;
       if (playCtx.state === "suspended") {
         await playCtx.resume().catch(() => undefined);
+      }
+      try {
+        // Pre-warm audio output hardware so the first syllable of wake greeting is never clipped
+        const warmBuf = playCtx.createBuffer(1, 128, playCtx.sampleRate);
+        const warmSrc = playCtx.createBufferSource();
+        warmSrc.buffer = warmBuf;
+        warmSrc.connect(playCtx.destination);
+        warmSrc.start();
+      } catch {
+        // ignore warmup errors
       }
 
       const captureCtx = new AudioCtx();

@@ -55,8 +55,8 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
-const TAIL_SETTLE_DELAY_MS = 550;
-const TAIL_MAX_WAIT_MS = 1350;
+const TAIL_SETTLE_DELAY_MS = 380;
+const TAIL_MAX_WAIT_MS = 1000;
 const TRIGGER_COOLDOWN_MS = 2200;
 
 export function useWakeWord(options: {
@@ -128,10 +128,10 @@ export function useWakeWord(options: {
     rec.onerror = null;
     rec.onresult = null;
     try {
-      rec.stop();
+      rec.abort();
     } catch {
       try {
-        rec.abort();
+        rec.stop();
       } catch {
         // ignore cleanup error
       }
@@ -200,10 +200,10 @@ export function useWakeWord(options: {
         return;
       }
 
-      // Inspect from latest resultIndex to the end so trailing words inside the same utterance accumulate
+      // Include up to 4 recent SpeechRecognition segments so split utterances like "Привет" + "Джарвис" still match on the first attempt
       let combinedTranscript = "";
       let allFinal = true;
-      const startIdx = Math.max(0, ev.resultIndex);
+      const startIdx = Math.max(0, ev.results.length - 4);
       for (let i = startIdx; i < ev.results.length; i++) {
         const res = ev.results[i];
         const piece = res?.[0]?.transcript ?? "";

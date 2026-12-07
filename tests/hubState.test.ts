@@ -5,6 +5,7 @@ import {
   structureBlackboxMarkdown,
 } from "../src/services/blackbox.ts";
 import {
+  buildWakeActivationTurn,
   deriveDefaultWakePhrase,
   matchWakeWordTranscript,
   normalizeWakeIdleTimeoutSec,
@@ -366,4 +367,24 @@ test("wake-word matching handles punctuation, custom assistantName, and command 
 
   const miss = matchWakeWordTranscript("просто обычный текст без ключевого слова", "Привет Джарвис", "Джарвис Ассистент");
   assert.equal(miss.matched, false);
+
+  const greetingTurn = buildWakeActivationTurn({
+    triggeredByWakeWord: true,
+    matchedPhrase: "привет джарвис",
+  });
+  assert.ok(greetingTurn);
+  assert.equal(greetingTurn.shouldCommitUser, false);
+  assert.ok(greetingTurn.text.includes("привет джарвис"));
+  assert.ok(greetingTurn.text.includes("поприветствуй"));
+
+  const tailTurn = buildWakeActivationTurn({
+    initialPrompt: "открой раздел IT",
+    triggeredByWakeWord: true,
+    matchedPhrase: "привет джарвис",
+  });
+  assert.ok(tailTurn);
+  assert.equal(tailTurn.shouldCommitUser, true);
+  assert.equal(tailTurn.text, "открой раздел IT");
+
+  assert.equal(buildWakeActivationTurn({ triggeredByWakeWord: false }), null);
 });

@@ -123,3 +123,36 @@ export function matchWakeWordTranscript(
 
   return { matched: false, matchedPhrase: "", commandTail: "" };
 }
+
+export interface WakeActivationTurn {
+  text: string;
+  shouldCommitUser: boolean;
+}
+
+/**
+ * Builds the immediate `clientContent` turn (`turnComplete: true`) sent right after `setupComplete`
+ * when Gemini Live is woken up via voice wake-word.
+ */
+export function buildWakeActivationTurn(options?: {
+  initialPrompt?: string | null;
+  triggeredByWakeWord?: boolean;
+  matchedPhrase?: string | null;
+}): WakeActivationTurn | null {
+  const cleanCommand = (options?.initialPrompt ?? "").trim();
+  if (cleanCommand) {
+    return {
+      text: cleanCommand,
+      shouldCommitUser: true,
+    };
+  }
+
+  if (options?.triggeredByWakeWord) {
+    const phraseLabel = (options.matchedPhrase ?? "").trim() || DEFAULT_WAKE_PHRASE;
+    return {
+      text: `Пользователь только что активировал тебя голосовой фразой «${phraseLabel}». Немедленно, с первого слова поприветствуй его вслух коротким ответом (например: «Здравствуйте, сэр. Чем могу помочь?» или в стиле твоей текущей роли) и жди следующую команду.`,
+      shouldCommitUser: false,
+    };
+  }
+
+  return null;
+}

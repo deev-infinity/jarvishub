@@ -149,13 +149,15 @@ export function JarvisPanel() {
     paused: live.isActive || live.isConnecting || live.isReconnecting,
     phrase: wakeWordPhrase,
     assistantName,
-    onDetected: (commandTail) => {
+    onDetected: (commandTail, matchedPhrase) => {
       if (jarvisPanelMode === "collapsed") {
         setJarvisPanelMode("dock");
       }
-      void live.startSession(
-        commandTail ? { initialPrompt: commandTail } : undefined
-      );
+      void live.startSession({
+        initialPrompt: commandTail || undefined,
+        triggeredByWakeWord: true,
+        matchedPhrase,
+      });
     },
   });
 
