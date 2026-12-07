@@ -1,25 +1,48 @@
 import { useEffect, useRef } from "react";
+import {
+  Activity,
+  AppWindow,
+  Camera,
+  Loader2,
+  Mic,
+  Square,
+  Wrench,
+} from "lucide-react";
 import type { JarvisCoreState } from "../../types";
 
 interface JarvisCoreProps {
   state: JarvisCoreState;
   audioLevel: number;
   size?: number;
+  assistantName?: string;
+  activeToolName?: string | null;
+  isLiveActive?: boolean;
+  isCapturingScreen?: boolean;
   onClick?: () => void;
+  onCaptureScreen?: () => void;
+  onCaptureWindow?: () => void;
+  onBriefing?: () => void;
 }
 
 const STATE_LABELS: Record<JarvisCoreState, { label: string; color: string }> = {
-  idle: { label: "J.A.R.V.I.S. • Ожидание", color: "text-sky-400" },
-  listening: { label: "Слушаю голос...", color: "text-cyan-300" },
-  thinking: { label: "Обработка запроса...", color: "text-indigo-300" },
-  speaking: { label: "Отвечаю...", color: "text-emerald-300" },
+  idle: { label: "Ожидание", color: "text-sky-400" },
+  listening: { label: "Слушаю", color: "text-cyan-300" },
+  thinking: { label: "Думаю / Выполняю", color: "text-indigo-300" },
+  speaking: { label: "Говорю", color: "text-emerald-300" },
 };
 
 export function JarvisCore({
   state,
   audioLevel,
-  size = 180,
+  size = 148,
+  assistantName = "J.A.R.V.I.S.",
+  activeToolName = null,
+  isLiveActive = false,
+  isCapturingScreen = false,
   onClick,
+  onCaptureScreen,
+  onCaptureWindow,
+  onBriefing,
 }: JarvisCoreProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef<JarvisCoreState>(state);
@@ -56,27 +79,27 @@ export function JarvisCore({
       const currentState = stateRef.current;
       const targetAudio =
         currentState === "listening"
-          ? Math.min(1, Math.max(0.08, audioRef.current))
+          ? Math.min(1, Math.max(0.1, audioRef.current))
           : currentState === "speaking"
-          ? 0.38 + 0.28 * Math.abs(Math.sin(phase * 4.5)) * Math.cos(phase * 2.1)
+          ? 0.4 + 0.3 * Math.abs(Math.sin(phase * 4.5)) * Math.cos(phase * 2.1)
           : currentState === "thinking"
-          ? 0.25 + 0.15 * Math.sin(phase * 6.0)
+          ? 0.28 + 0.16 * Math.sin(phase * 6.5)
           : 0.05;
 
       smoothedLevel += (targetAudio - smoothedLevel) * 0.22;
 
       const speed =
         currentState === "thinking"
-          ? 0.055
+          ? 0.062
           : currentState === "speaking"
-          ? 0.036
+          ? 0.04
           : currentState === "listening"
-          ? 0.028
+          ? 0.03
           : 0.012;
       phase += speed;
 
       const breathe = Math.sin(phase * 1.4) * (baseR * 0.045);
-      const dynamicR = baseR + breathe + smoothedLevel * (baseR * 0.22);
+      const dynamicR = baseR + breathe + smoothedLevel * (baseR * 0.24);
 
       // Ambient holographic radial glow
       const glow = ctx.createRadialGradient(
@@ -85,32 +108,53 @@ export function JarvisCore({
         dynamicR * 0.1,
         cx,
         cy,
-        dynamicR * 1.45
+        dynamicR * 1.48
       );
-      const primaryAlpha =
-        currentState === "listening"
-          ? 0.36
-          : currentState === "thinking"
-          ? 0.34
-          : currentState === "speaking"
-          ? 0.38
-          : 0.2;
-      glow.addColorStop(0, `rgba(56, 189, 248, ${primaryAlpha})`);
-      glow.addColorStop(0.55, "rgba(6, 182, 212, 0.08)");
+      if (currentState === "thinking") {
+        glow.addColorStop(0, "rgba(129, 140, 248, 0.38)");
+        glow.addColorStop(0.55, "rgba(56, 189, 248, 0.12)");
+      } else if (currentState === "speaking") {
+        glow.addColorStop(0, "rgba(52, 211, 153, 0.40)");
+        glow.addColorStop(0.55, "rgba(34, 211, 238, 0.12)");
+      } else if (currentState === "listening") {
+        glow.addColorStop(0, "rgba(34, 211, 238, 0.42)");
+        glow.addColorStop(0.55, "rgba(14, 165, 233, 0.12)");
+      } else {
+        glow.addColorStop(0, "rgba(56, 189, 248, 0.20)");
+        glow.addColorStop(0.55, "rgba(6, 182, 212, 0.07)");
+      }
       glow.addColorStop(1, "rgba(11, 13, 16, 0)");
 
       ctx.fillStyle = glow;
       ctx.beginPath();
-      ctx.arc(cx, cy, dynamicR * 1.45, 0, Math.PI * 2);
+      ctx.arc(cx, cy, dynamicR * 1.48, 0, Math.PI * 2);
       ctx.fill();
+
+      // Expanding pulse ring when listening / speaking
+      if (currentState === "listening" || currentState === "speaking") {
+        const pulseProg = (phase * 0.6) % 1;
+        const pulseR = dynamicR * (0.95 + pulseProg * 0.45);
+        ctx.strokeStyle =
+          currentState === "speaking"
+            ? `rgba(52, 211, 153, ${(1 - pulseProg) * 0.5})`
+            : `rgba(34, 211, 238, ${(1 - pulseProg) * 0.5})`;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, pulseR, 0, Math.PI * 2);
+        ctx.stroke();
+      }
 
       // Outer segmented arc ring
       const outerR = dynamicR * 1.08;
       ctx.lineWidth = 1.6;
       ctx.strokeStyle =
         currentState === "speaking"
-          ? "rgba(52, 211, 153, 0.72)"
-          : "rgba(56, 189, 248, 0.68)";
+          ? "rgba(52, 211, 153, 0.78)"
+          : currentState === "thinking"
+          ? "rgba(165, 180, 252, 0.78)"
+          : currentState === "listening"
+          ? "rgba(34, 211, 238, 0.84)"
+          : "rgba(56, 189, 248, 0.64)";
       for (let i = 0; i < 4; i++) {
         const start = phase + (i * Math.PI) / 2;
         ctx.beginPath();
@@ -118,7 +162,7 @@ export function JarvisCore({
         ctx.stroke();
       }
 
-      // Audio-reactive radial spectrum bars (active during listening / speaking)
+      // Audio-reactive radial spectrum bars
       const bars = 48;
       for (let i = 0; i < bars; i++) {
         const angle = (i / bars) * Math.PI * 2 + phase * 0.5;
@@ -127,17 +171,19 @@ export function JarvisCore({
           Math.cos(i * 1.3 - phase * 3.2) * 0.5;
         const barLen =
           currentState === "idle"
-            ? 2.5 + Math.max(0, harmonic) * 2
-            : 3 + smoothedLevel * (baseR * 0.36) * (0.45 + 0.55 * Math.abs(harmonic));
+            ? 2.4 + Math.max(0, harmonic) * 2
+            : 3 + smoothedLevel * (baseR * 0.38) * (0.45 + 0.55 * Math.abs(harmonic));
 
         const r1 = dynamicR * 0.88;
         const r2 = r1 + barLen;
         ctx.strokeStyle =
           currentState === "thinking"
-            ? "rgba(129, 140, 248, 0.75)"
+            ? "rgba(129, 140, 248, 0.8)"
             : currentState === "speaking"
-            ? "rgba(34, 211, 238, 0.82)"
-            : "rgba(56, 189, 248, 0.75)";
+            ? "rgba(52, 211, 153, 0.84)"
+            : currentState === "listening"
+            ? "rgba(34, 211, 238, 0.88)"
+            : "rgba(56, 189, 248, 0.72)";
         ctx.lineWidth = 1.4;
         ctx.beginPath();
         ctx.moveTo(cx + Math.cos(angle) * r1, cy + Math.sin(angle) * r1);
@@ -151,16 +197,19 @@ export function JarvisCore({
       ctx.rotate(-phase * 1.35);
       ctx.setLineDash([6, 8]);
       ctx.lineWidth = 1.5;
-      ctx.strokeStyle = "rgba(34, 211, 238, 0.65)";
+      ctx.strokeStyle =
+        currentState === "thinking"
+          ? "rgba(165, 180, 252, 0.7)"
+          : "rgba(34, 211, 238, 0.65)";
       ctx.beginPath();
       ctx.arc(0, 0, dynamicR * 0.66, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
 
-      // Thinking orbital pulses
+      // Thinking orbital nodes
       if (currentState === "thinking") {
         for (let k = 0; k < 3; k++) {
-          const orbAngle = phase * 2.4 + (k * Math.PI * 2) / 3;
+          const orbAngle = phase * 2.6 + (k * Math.PI * 2) / 3;
           const ox = cx + Math.cos(orbAngle) * (dynamicR * 0.85);
           const oy = cy + Math.sin(orbAngle) * (dynamicR * 0.85);
           ctx.fillStyle = "#A5B4FC";
@@ -173,8 +222,15 @@ export function JarvisCore({
       // Inner neural nucleus
       const coreR = dynamicR * 0.34;
       const coreGrad = ctx.createRadialGradient(cx, cy, 1, cx, cy, coreR);
-      coreGrad.addColorStop(0, "rgba(224, 242, 254, 0.95)");
-      coreGrad.addColorStop(0.45, "rgba(56, 189, 248, 0.75)");
+      coreGrad.addColorStop(0, "rgba(224, 242, 254, 0.96)");
+      coreGrad.addColorStop(
+        0.45,
+        currentState === "speaking"
+          ? "rgba(52, 211, 153, 0.8)"
+          : currentState === "thinking"
+          ? "rgba(129, 140, 248, 0.82)"
+          : "rgba(56, 189, 248, 0.78)"
+      );
       coreGrad.addColorStop(1, "rgba(2, 132, 199, 0.12)");
       ctx.fillStyle = coreGrad;
       ctx.beginPath();
@@ -190,69 +246,154 @@ export function JarvisCore({
   }, [size]);
 
   const meta = STATE_LABELS[state];
+  const hasFlanks = Boolean(onCaptureScreen || onBriefing || onCaptureWindow);
 
   return (
-    <div className="flex flex-col items-center justify-center select-none">
-      <button
-        type="button"
-        onClick={onClick}
-        title={
-          state === "listening"
-            ? "Нажмите, чтобы остановить прослушивание"
-            : "Нажмите, чтобы активировать голосовой ввод"
-        }
-        style={{ width: size, height: size }}
-        className="relative flex items-center justify-center rounded-full focus:outline-none group cursor-pointer"
-      >
-        <svg
-          viewBox="0 0 200 200"
-          className="absolute inset-0 w-full h-full pointer-events-none opacity-45 group-hover:opacity-70 transition-opacity"
-        >
-          <circle
-            cx="100"
-            cy="100"
-            r="94"
-            fill="none"
-            stroke="#1F2430"
-            strokeWidth="1"
-          />
-          <circle
-            cx="100"
-            cy="100"
-            r="86"
-            fill="none"
-            stroke="#0EA5E9"
-            strokeWidth="0.6"
-            strokeDasharray="2 6"
-          />
-          <line x1="100" y1="2" x2="100" y2="12" stroke="#38BDF8" strokeWidth="1.2" />
-          <line x1="100" y1="188" x2="100" y2="198" stroke="#38BDF8" strokeWidth="1.2" />
-          <line x1="2" y1="100" x2="12" y2="100" stroke="#38BDF8" strokeWidth="1.2" />
-          <line x1="188" y1="100" x2="198" y2="100" stroke="#38BDF8" strokeWidth="1.2" />
-        </svg>
+    <div className="flex flex-col items-center justify-center select-none w-full">
+      <div className="flex items-center justify-center gap-2.5 w-full">
+        {/* Left Orbital Triggers */}
+        {hasFlanks && (
+          <div className="flex flex-col gap-1.5 w-[78px] shrink-0 items-end">
+            {onCaptureScreen && (
+              <button
+                type="button"
+                onClick={onCaptureScreen}
+                disabled={isCapturingScreen}
+                title="Глаза Джарвиса: скриншот экрана (⌘⇧J)"
+                className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium bg-[#12151C] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/45 text-slate-300 hover:text-sky-300 disabled:opacity-45 transition-all"
+              >
+                {isCapturingScreen ? (
+                  <Loader2 className="w-3 h-3 animate-spin text-sky-400" />
+                ) : (
+                  <Camera className="w-3 h-3 text-sky-400" />
+                )}
+                <span>Экран</span>
+              </button>
+            )}
+            {onBriefing && (
+              <button
+                type="button"
+                onClick={onBriefing}
+                title="Быстрый системный брифинг (устройства, пиры, CRM)"
+                className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium bg-[#12151C] hover:bg-cyan-500/15 border border-[#1F2430] hover:border-cyan-500/45 text-slate-300 hover:text-cyan-300 transition-all"
+              >
+                <Activity className="w-3 h-3 text-cyan-400" />
+                <span>Брифинг</span>
+              </button>
+            )}
+          </div>
+        )}
 
-        <canvas
-          ref={canvasRef}
+        {/* Central Interactive Neural Core */}
+        <button
+          type="button"
+          onClick={onClick}
+          title={
+            isLiveActive
+              ? "Нажмите, чтобы завершить голосовой режим Gemini Live"
+              : "Нажмите, чтобы переключить в голосовой режим Gemini Live"
+          }
           style={{ width: size, height: size }}
-          className="block"
-        />
-      </button>
+          className="relative flex items-center justify-center rounded-full focus:outline-none group cursor-pointer shrink-0"
+        >
+          <svg
+            viewBox="0 0 200 200"
+            className="absolute inset-0 w-full h-full pointer-events-none opacity-45 group-hover:opacity-75 transition-opacity"
+          >
+            <circle
+              cx="100"
+              cy="100"
+              r="94"
+              fill="none"
+              stroke="#1F2430"
+              strokeWidth="1"
+            />
+            <circle
+              cx="100"
+              cy="100"
+              r="86"
+              fill="none"
+              stroke="#0EA5E9"
+              strokeWidth="0.6"
+              strokeDasharray="2 6"
+            />
+            <line x1="100" y1="2" x2="100" y2="12" stroke="#38BDF8" strokeWidth="1.2" />
+            <line x1="100" y1="188" x2="100" y2="198" stroke="#38BDF8" strokeWidth="1.2" />
+            <line x1="2" y1="100" x2="12" y2="100" stroke="#38BDF8" strokeWidth="1.2" />
+            <line x1="188" y1="100" x2="198" y2="100" stroke="#38BDF8" strokeWidth="1.2" />
+          </svg>
 
-      <div className="mt-1 flex items-center gap-1.5">
-        <span
-          className={`h-1.5 w-1.5 rounded-full ${
-            state === "idle"
-              ? "bg-sky-400"
-              : state === "listening"
-              ? "bg-cyan-300 animate-ping"
-              : state === "thinking"
-              ? "bg-indigo-400 animate-pulse"
-              : "bg-emerald-400 animate-pulse"
-          }`}
-        />
-        <span className={`text-[11px] font-medium tracking-wide ${meta.color}`}>
-          {meta.label}
-        </span>
+          <canvas
+            ref={canvasRef}
+            style={{ width: size, height: size }}
+            className="block"
+          />
+        </button>
+
+        {/* Right Orbital Triggers */}
+        {hasFlanks && (
+          <div className="flex flex-col gap-1.5 w-[78px] shrink-0 items-start">
+            <button
+              type="button"
+              onClick={onClick}
+              title={
+                isLiveActive
+                  ? "Выключить голосовой режим"
+                  : "Включить живой голос Gemini Live"
+              }
+              className={`w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium border transition-all ${
+                isLiveActive
+                  ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.28)]"
+                  : "bg-[#12151C] hover:bg-cyan-500/15 border-[#1F2430] hover:border-cyan-500/45 text-slate-300 hover:text-cyan-300"
+              }`}
+            >
+              {isLiveActive ? (
+                <Square className="w-3 h-3 text-cyan-300" />
+              ) : (
+                <Mic className="w-3 h-3 text-cyan-400" />
+              )}
+              <span>{isLiveActive ? "Стоп" : "Голос"}</span>
+            </button>
+            {onCaptureWindow && (
+              <button
+                type="button"
+                onClick={onCaptureWindow}
+                disabled={isCapturingScreen}
+                title="Скриншот активного окна"
+                className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium bg-[#12151C] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/45 text-slate-300 hover:text-sky-300 disabled:opacity-45 transition-all"
+              >
+                <AppWindow className="w-3 h-3 text-sky-400" />
+                <span>Окно</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="mt-1 flex flex-col items-center gap-1">
+        <div className="flex items-center gap-1.5">
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              state === "idle"
+                ? "bg-sky-400"
+                : state === "listening"
+                ? "bg-cyan-300 animate-ping"
+                : state === "thinking"
+                ? "bg-indigo-400 animate-pulse"
+                : "bg-emerald-400 animate-pulse"
+            }`}
+          />
+          <span className={`text-[11px] font-medium tracking-wide ${meta.color}`}>
+            {assistantName} • {meta.label}
+          </span>
+        </div>
+
+        {activeToolName && (
+          <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-400/40 text-[10px] font-mono text-indigo-200 max-w-[260px] truncate">
+            <Wrench className="w-2.5 h-2.5 text-indigo-300 shrink-0 animate-spin" />
+            <span className="truncate">Выполняю: {activeToolName}</span>
+          </div>
+        )}
       </div>
     </div>
   );

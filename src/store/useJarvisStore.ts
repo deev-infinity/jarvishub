@@ -15,49 +15,83 @@ import {
   insertItem,
   insertJarvisMessage,
   renameNode,
+  saveSetting,
   updateItemMeta,
 } from "../services/database";
 import { runJarvisAgentTurn } from "../services/jarvisAgent";
 import {
+  captureScreen,
   connectPeerManual,
   controlPeerSession,
+  createJarvisJob,
+  deleteJarvisJob,
+  deleteJarvisSkill,
   deleteProject,
   getDeviceInfo,
   getHardwareStats,
+  getLocalNodeCapabilities,
   getNetworkSettings,
   inspectPath,
   listAccessProfiles,
   listDiscoveredPeers,
+  listJarvisJobRuns,
+  listJarvisJobs,
+  listJarvisSkills,
   listProjects,
   notifyPeersTreeChanged,
+  remoteFsList,
+  remoteFsRoots,
+  remoteFsSearch,
+  runJarvisJobNow,
   sendClipboardToPeer,
+  setLocalNodeCapabilities,
   syncPeer,
+  toggleJarvisJob,
+  toggleJarvisSkill,
   toggleProjectTask,
   updateNetworkSettings,
   updatePeerMac,
+  upsertJarvisSkill,
   upsertProject,
   wakePeer,
 } from "../services/tauri";
 import type {
   AccessProfile,
+  ActiveModalType,
+  AssistantPersonaMode,
+  CreateJarvisJobInput,
   DeviceInfo,
   DiscoveredPeer,
   HardwareStats,
   ItemRecord,
   ItemType,
+  JarvisJobRecord,
+  JarvisJobRunRecord,
+  JarvisMessageAttachment,
   JarvisMessageRecord,
+  JarvisSkillKind,
+  JarvisSkillRecord,
   JarvisToolCallLog,
   MainSectionView,
   NetworkSettings,
+  NodeCapabilities,
   NodeRecord,
   PathInspection,
   PeerRecord,
+  PendingActionConfirmation,
   PendingFileEditRequest,
+  PendingSkillProposal,
   ProjectRecord,
   RemoteCachedItem,
+  RemoteFsEntry,
+  RemoteFsListResponse,
+  RemoteFsSearchResponse,
+  RemoteRootInfo,
+  ScreenCaptureResult,
   SourceViewMode,
   ToastMessage,
   TransferProgressEvent,
+  UpsertJarvisSkillInput,
   UpsertProjectInput,
   ViewMode,
 } from "../types";
@@ -70,11 +104,28 @@ interface JarvisState {
   items: ItemRecord[];
   inspections: Record<string, PathInspection>;
   selectedNodeId: number | null;
+  selectedItemId: number | null;
   expandedNodeIds: number[];
   searchQuery: string;
   selectedTag: string | null;
   viewMode: ViewMode;
   sourceViewMode: SourceViewMode;
+  activeModal: ActiveModalType;
+
+  drivesDeviceId: number | null;
+  drivesDeviceInitialized: boolean;
+  drivesRoots: RemoteRootInfo[];
+  drivesRootPath: string;
+  drivesCurrentPath: string;
+  drivesParentPath: string | null;
+  drivesSelectedEntryPath: string | null;
+  drivesEntries: RemoteFsEntry[];
+  drivesLoadingRoots: boolean;
+  drivesLoadingList: boolean;
+  drivesError: string | null;
+  drivesSearchResults: RemoteFsEntry[] | null;
+  drivesSearchTruncated: boolean;
+  drivesSearching: boolean;
 
   peers: PeerRecord[];
   activePeerId: number | null;
@@ -87,13 +138,26 @@ interface JarvisState {
   jarvisPanelMode: JarvisPanelMode;
   jarvisThinking: boolean;
   jarvisLiveVoice: string;
+  assistantName: string;
+  assistantMode: AssistantPersonaMode;
+  activeToolName: string | null;
+  pendingVisionCapture: ScreenCaptureResult | null;
+  visionCapturing: boolean;
+  visionAutoAnalyze: boolean;
 
   hardwareStats: HardwareStats | null;
   accessProfiles: AccessProfile[];
   pendingFileEdit: PendingFileEditRequest | null;
   pendingFileEditResolver: ((confirmed: boolean) => void) | null;
+  pendingActionConfirmation: PendingActionConfirmation | null;
+  pendingActionConfirmationResolver: ((confirmed: boolean) => void) | null;
   mainView: MainSectionView;
   projects: ProjectRecord[];
+  skills: JarvisSkillRecord[];
+  pendingSkillProposal: PendingSkillProposal | null;
+  localNodeCapabilities: NodeCapabilities | null;
+  jobs: JarvisJobRecord[];
+  jobRuns: JarvisJobRunRecord[];
 
   toasts: ToastMessage[];
   isLoading: boolean;
@@ -101,11 +165,38 @@ interface JarvisState {
 
   initialize: () => Promise<void>;
   selectNode: (nodeId: number | null) => void;
+  selectItem: (itemId: number | null) => void;
   toggleExpandNode: (nodeId: number) => void;
+  expandNode: (nodeId: number) => void;
   setSearchQuery: (query: string) => void;
   setSelectedTag: (tag: string | null) => void;
   setViewMode: (mode: ViewMode) => void;
   setSourceViewMode: (mode: SourceViewMode) => void;
+  setActiveModal: (modal: ActiveModalType) => void;
+
+  setDrivesDevice: (deviceId: number | null) => Promise<void>;
+  selectDriveEntry: (path: string | null) => void;
+  loadDrivesRoots: (deviceId: number | null) => Promise<RemoteRootInfo[]>;
+  openDrivesDirectory: (
+    targetPath: string,
+    deviceId?: number | null
+  ) => Promise<RemoteFsListResponse | null>;
+  searchDrives: (
+    query: string,
+    deviceId?: number | null,
+    rootPath?: string | null
+  ) => Promise<RemoteFsSearchResponse | null>;
+  clearDrivesSearch: () => void;
+  navigateDrives: (opts: {
+    path?: string | null;
+    rootPath?: string | null;
+    deviceId?: number | null;
+  }) => Promise<{
+    deviceId: number | null;
+    rootPath: string;
+    currentPath: string;
+    entriesCount: number;
+  }>;
 
   addNode: (
     parentId: number | null,
@@ -149,7 +240,8 @@ interface JarvisState {
   refreshAccessProfiles: () => Promise<void>;
   saveNetworkSettings: (
     pairingSecret: string,
-    defaultTransferDir: string
+    defaultTransferDir: string,
+    allowedRemoteRoots?: string[]
   ) => Promise<void>;
   sendClipboard: (peerId: number) => Promise<void>;
   setActiveTransfer: (evt: TransferProgressEvent | null) => void;
@@ -157,23 +249,67 @@ interface JarvisState {
   setJarvisPanelMode: (mode: JarvisPanelMode) => void;
   toggleJarvisFullscreen: () => void;
   setJarvisLiveVoice: (voice: string) => void;
+  setAssistantName: (name: string) => Promise<void>;
+  setAssistantMode: (mode: AssistantPersonaMode) => Promise<void>;
+  setActiveToolName: (toolName: string | null) => void;
+  setPendingVisionCapture: (capture: ScreenCaptureResult | null) => void;
+  setVisionAutoAnalyze: (enabled: boolean) => Promise<void>;
+  captureVisionScreenshot: (
+    mode?: "screen" | "active_window",
+    options?: { openPanel?: boolean; autoAnalyze?: boolean }
+  ) => Promise<ScreenCaptureResult | null>;
   appendJarvisExchange: (
     role: "user" | "assistant",
     content: string,
-    toolCalls?: JarvisToolCallLog[]
+    toolCalls?: JarvisToolCallLog[],
+    attachment?: JarvisMessageAttachment | null
   ) => Promise<void>;
-  sendJarvisPrompt: (text: string) => Promise<string | null>;
+  sendJarvisPrompt: (
+    text: string,
+    explicitAttachment?: JarvisMessageAttachment | null
+  ) => Promise<string | null>;
   clearJarvisHistory: () => Promise<void>;
   requestFileEditConfirmation: (
     req: PendingFileEditRequest
   ) => Promise<boolean>;
   resolveFileEditConfirmation: (confirmed: boolean) => void;
+  requestActionConfirmation: (
+    req: PendingActionConfirmation
+  ) => Promise<boolean>;
+  resolveActionConfirmation: (confirmed: boolean) => void;
 
   setMainView: (view: MainSectionView) => void;
   refreshProjects: () => Promise<void>;
   saveProject: (input: UpsertProjectInput) => Promise<ProjectRecord | null>;
   removeProject: (id: number) => Promise<void>;
   toggleTaskInProject: (projectId: number, taskId: string) => Promise<void>;
+
+  refreshSkills: () => Promise<void>;
+  saveSkill: (input: UpsertJarvisSkillInput) => Promise<JarvisSkillRecord | null>;
+  setSkillEnabled: (id: number, enabled: boolean) => Promise<void>;
+  removeSkill: (id: number) => Promise<void>;
+  proposeSkillSave: (proposal: {
+    title: string;
+    kind: JarvisSkillKind;
+    content: string;
+    triggerHint?: string;
+  }) => PendingSkillProposal;
+  approvePendingSkillProposal: () => Promise<JarvisSkillRecord | null>;
+  rejectPendingSkillProposal: () => void;
+
+  refreshJobsAndRuns: () => Promise<void>;
+  createJob: (input: CreateJarvisJobInput) => Promise<JarvisJobRecord | null>;
+  toggleJob: (id: number, enabled: boolean) => Promise<void>;
+  removeJob: (id: number) => Promise<void>;
+  runJobNow: (id: number) => Promise<JarvisJobRunRecord | null>;
+  updateLocalNodeTags: (
+    tags: string[],
+    opts?: {
+      supportsHeavyTasks?: boolean;
+      supportsLocalModels?: boolean;
+      supportsWorkers?: boolean;
+    }
+  ) => Promise<NodeCapabilities | null>;
 
   pushToast: (toast: Omit<ToastMessage, "id">) => void;
   dismissToast: (id: string) => void;
@@ -197,11 +333,28 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   items: [],
   inspections: {},
   selectedNodeId: null,
+  selectedItemId: null,
   expandedNodeIds: [],
   searchQuery: "",
   selectedTag: null,
   viewMode: "grid",
   sourceViewMode: "local",
+  activeModal: "none",
+
+  drivesDeviceId: null,
+  drivesDeviceInitialized: false,
+  drivesRoots: [],
+  drivesRootPath: "",
+  drivesCurrentPath: "",
+  drivesParentPath: null,
+  drivesSelectedEntryPath: null,
+  drivesEntries: [],
+  drivesLoadingRoots: false,
+  drivesLoadingList: false,
+  drivesError: null,
+  drivesSearchResults: null,
+  drivesSearchTruncated: false,
+  drivesSearching: false,
 
   peers: [],
   activePeerId: null,
@@ -214,13 +367,26 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   jarvisPanelMode: "dock",
   jarvisThinking: false,
   jarvisLiveVoice: "Charon",
+  assistantName: "Джарвис Ассистент",
+  assistantMode: "core",
+  activeToolName: null,
+  pendingVisionCapture: null,
+  visionCapturing: false,
+  visionAutoAnalyze: false,
 
   hardwareStats: null,
   accessProfiles: [],
   pendingFileEdit: null,
   pendingFileEditResolver: null,
+  pendingActionConfirmation: null,
+  pendingActionConfirmationResolver: null,
   mainView: "explorer",
   projects: [],
+  skills: [],
+  pendingSkillProposal: null,
+  localNodeCapabilities: null,
+  jobs: [],
+  jobRuns: [],
 
   toasts: [],
   isLoading: false,
@@ -261,7 +427,14 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         hardwareStats,
         accessProfiles,
         projects,
+        skills,
+        localNodeCapabilities,
+        jobs,
+        jobRuns,
         savedLiveVoice,
+        savedAssistantName,
+        savedAssistantMode,
+        savedVisionAutoAnalyze,
       ] = await Promise.all([
         fetchAllNodes(),
         fetchAllItems(),
@@ -272,7 +445,14 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         getHardwareStats().catch(() => null),
         listAccessProfiles().catch(() => []),
         listProjects().catch(() => []),
+        listJarvisSkills().catch(() => []),
+        getLocalNodeCapabilities().catch(() => null),
+        listJarvisJobs().catch(() => []),
+        listJarvisJobRuns(undefined, 20).catch(() => []),
         getSetting("gemini_live_voice").catch(() => null),
+        getSetting("jarvis_assistant_name").catch(() => null),
+        getSetting("jarvis_assistant_mode").catch(() => null),
+        getSetting("jarvis_vision_auto_analyze").catch(() => null),
       ]);
 
       const rootIds = nodes
@@ -288,6 +468,12 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
           ? await fetchRemoteCachedItems(initialPeerId)
           : [];
 
+      const rawMode = (savedAssistantMode ?? "").trim().toLowerCase();
+      const assistantMode: AssistantPersonaMode =
+        rawMode === "dev" || rawMode === "ops" || rawMode === "voice"
+          ? rawMode
+          : "core";
+
       set({
         deviceInfo,
         nodes,
@@ -301,7 +487,14 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         hardwareStats,
         accessProfiles,
         projects,
+        skills,
+        localNodeCapabilities,
+        jobs,
+        jobRuns,
         jarvisLiveVoice: savedLiveVoice?.trim() || "Charon",
+        assistantName: savedAssistantName?.trim() || "Джарвис Ассистент",
+        assistantMode,
+        visionAutoAnalyze: savedVisionAutoAnalyze === "true",
         expandedNodeIds: rootIds,
         selectedNodeId: initialSelected,
         isInitialized: true,
@@ -329,8 +522,10 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   },
 
   selectNode: (nodeId) => {
-    set({ selectedNodeId: nodeId, selectedTag: null });
+    set({ selectedNodeId: nodeId, selectedTag: null, selectedItemId: null });
   },
+
+  selectItem: (itemId) => set({ selectedItemId: itemId }),
 
   toggleExpandNode: (nodeId) => {
     set((state) => {
@@ -343,10 +538,191 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
     });
   },
 
+  expandNode: (nodeId) => {
+    set((state) =>
+      state.expandedNodeIds.includes(nodeId)
+        ? state
+        : { expandedNodeIds: [...state.expandedNodeIds, nodeId] }
+    );
+  },
+
   setSearchQuery: (query) => set({ searchQuery: query }),
   setSelectedTag: (tag) => set({ selectedTag: tag }),
   setViewMode: (mode) => set({ viewMode: mode }),
   setSourceViewMode: (mode) => set({ sourceViewMode: mode }),
+  setActiveModal: (modal) => set({ activeModal: modal }),
+
+  selectDriveEntry: (path) => set({ drivesSelectedEntryPath: path }),
+
+  clearDrivesSearch: () =>
+    set({ drivesSearchResults: null, drivesSearchTruncated: false }),
+
+  openDrivesDirectory: async (targetPath, deviceIdOverride) => {
+    const deviceId =
+      deviceIdOverride !== undefined ? deviceIdOverride : get().drivesDeviceId;
+    set({
+      drivesLoadingList: true,
+      drivesError: null,
+      drivesSearchResults: null,
+      drivesSelectedEntryPath: null,
+    });
+    try {
+      const res = await remoteFsList(targetPath, deviceId);
+      set({
+        drivesCurrentPath: res.currentPath,
+        drivesParentPath: res.parentPath ?? null,
+        drivesRootPath: res.rootPath,
+        drivesEntries: res.entries,
+        drivesLoadingList: false,
+      });
+      return res;
+    } catch (err) {
+      set({
+        drivesError: extractErrorMessage(err),
+        drivesEntries: [],
+        drivesLoadingList: false,
+      });
+      return null;
+    }
+  },
+
+  loadDrivesRoots: async (deviceId) => {
+    set({
+      drivesDeviceId: deviceId,
+      drivesDeviceInitialized: true,
+      drivesLoadingRoots: true,
+      drivesError: null,
+      drivesSearchResults: null,
+      drivesEntries: [],
+      drivesCurrentPath: "",
+      drivesParentPath: null,
+      drivesSelectedEntryPath: null,
+    });
+    try {
+      const roots = await remoteFsRoots(deviceId);
+      set({ drivesRoots: roots, drivesLoadingRoots: false });
+      if (roots.length > 0) {
+        set({ drivesRootPath: roots[0].path });
+        await get().openDrivesDirectory(roots[0].path, deviceId);
+      } else {
+        set({ drivesRootPath: "" });
+      }
+      return roots;
+    } catch (err) {
+      set({
+        drivesRoots: [],
+        drivesRootPath: "",
+        drivesError: extractErrorMessage(err),
+        drivesLoadingRoots: false,
+      });
+      return [];
+    }
+  },
+
+  setDrivesDevice: async (deviceId) => {
+    await get().loadDrivesRoots(deviceId);
+  },
+
+  searchDrives: async (query, deviceIdOverride, rootPathOverride) => {
+    const clean = query.trim();
+    if (!clean) {
+      set({ drivesSearchResults: null, drivesSearchTruncated: false });
+      return null;
+    }
+    const deviceId =
+      deviceIdOverride !== undefined ? deviceIdOverride : get().drivesDeviceId;
+    const rootPath =
+      rootPathOverride !== undefined
+        ? rootPathOverride
+        : get().drivesRootPath || null;
+
+    set({ drivesSearching: true, drivesError: null });
+    try {
+      const res = await remoteFsSearch(clean, deviceId, rootPath, 80);
+      set({
+        drivesSearchResults: res.results,
+        drivesSearchTruncated: res.truncated,
+        drivesSearching: false,
+      });
+      return res;
+    } catch (err) {
+      set({
+        drivesError: extractErrorMessage(err),
+        drivesSearching: false,
+      });
+      return null;
+    }
+  },
+
+  navigateDrives: async ({ path, rootPath, deviceId }) => {
+    const targetDeviceId =
+      deviceId !== undefined ? deviceId : get().drivesDeviceId;
+
+    set({
+      mainView: "explorer",
+      sourceViewMode: "drives",
+      activeModal: "none",
+      drivesDeviceId: targetDeviceId,
+      drivesDeviceInitialized: true,
+      drivesError: null,
+      drivesSearchResults: null,
+      drivesSelectedEntryPath: null,
+    });
+
+    let roots = get().drivesRoots;
+    if (deviceId !== undefined || roots.length === 0) {
+      set({ drivesLoadingRoots: true });
+      try {
+        roots = await remoteFsRoots(targetDeviceId);
+        set({ drivesRoots: roots, drivesLoadingRoots: false });
+      } catch (err) {
+        const msg = extractErrorMessage(err);
+        set({
+          drivesRoots: [],
+          drivesError: msg,
+          drivesLoadingRoots: false,
+        });
+        throw new Error(msg);
+      }
+    }
+
+    const desiredPath =
+      path?.trim() || rootPath?.trim() || roots[0]?.path || "";
+    if (!desiredPath) {
+      return {
+        deviceId: targetDeviceId,
+        rootPath: "",
+        currentPath: "",
+        entriesCount: 0,
+      };
+    }
+
+    set({ drivesLoadingList: true });
+    try {
+      const listed = await remoteFsList(desiredPath, targetDeviceId);
+      set({
+        drivesRootPath: listed.rootPath,
+        drivesCurrentPath: listed.currentPath,
+        drivesParentPath: listed.parentPath ?? null,
+        drivesEntries: listed.entries,
+        drivesLoadingList: false,
+      });
+      return {
+        deviceId: targetDeviceId,
+        rootPath: listed.rootPath,
+        currentPath: listed.currentPath,
+        entriesCount: listed.entries.length,
+      };
+    } catch (err) {
+      const msg = extractErrorMessage(err);
+      set({
+        drivesError: msg,
+        drivesEntries: [],
+        drivesLoadingList: false,
+      });
+      throw new Error(msg);
+    }
+  },
 
   addNode: async (parentId, title, icon = "folder") => {
     const cleanTitle = title.trim();
@@ -779,11 +1155,12 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
     }
   },
 
-  saveNetworkSettings: async (pairingSecret, defaultTransferDir) => {
+  saveNetworkSettings: async (pairingSecret, defaultTransferDir, allowedRemoteRoots) => {
     try {
       const updated = await updateNetworkSettings(
         pairingSecret,
-        defaultTransferDir
+        defaultTransferDir,
+        allowedRemoteRoots
       );
       set({ networkSettings: updated });
       get().pushToast({
@@ -827,18 +1204,36 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         state.jarvisPanelMode === "fullscreen" ? "dock" : "fullscreen",
     })),
 
-  sendJarvisPrompt: async (text) => {
-    const clean = text.trim();
+  sendJarvisPrompt: async (text, explicitAttachment) => {
+    const pendingCapture = get().pendingVisionCapture;
+    const attachment: JarvisMessageAttachment | null =
+      explicitAttachment !== undefined
+        ? explicitAttachment
+        : pendingCapture
+        ? {
+            kind: "image",
+            mimeType: pendingCapture.mimeType,
+            base64: pendingCapture.base64,
+            width: pendingCapture.width,
+            height: pendingCapture.height,
+            mode: pendingCapture.mode,
+            capturedAt: pendingCapture.capturedAt,
+          }
+        : null;
+
+    const clean =
+      text.trim() ||
+      (attachment ? "Проанализируй прикреплённый скриншот экрана." : "");
     if (!clean || get().jarvisThinking) return null;
 
-    set({ jarvisThinking: true });
+    set({ jarvisThinking: true, pendingVisionCapture: null });
     try {
       const historyBefore = get().jarvisMessages;
-      await insertJarvisMessage("user", clean);
+      await insertJarvisMessage("user", clean, [], attachment);
       const afterUser = await fetchJarvisMessages();
       set({ jarvisMessages: afterUser });
 
-      const result = await runJarvisAgentTurn(clean, historyBefore);
+      const result = await runJarvisAgentTurn(clean, historyBefore, attachment);
       await insertJarvisMessage("assistant", result.replyText, result.toolCalls);
       const afterAssistant = await fetchJarvisMessages();
       set({ jarvisMessages: afterAssistant, jarvisThinking: false });
@@ -858,11 +1253,86 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
     set({ jarvisLiveVoice: voice.trim() || "Charon" });
   },
 
-  appendJarvisExchange: async (role, content, toolCalls = []) => {
+  setAssistantName: async (name) => {
+    const clean = name.trim() || "Джарвис Ассистент";
+    set({ assistantName: clean });
+    try {
+      await saveSetting("jarvis_assistant_name", clean);
+    } catch {
+      // ignore setting write outside Tauri
+    }
+  },
+
+  setAssistantMode: async (mode) => {
+    set({ assistantMode: mode });
+    try {
+      await saveSetting("jarvis_assistant_mode", mode);
+    } catch {
+      // ignore setting write outside Tauri
+    }
+  },
+
+  setActiveToolName: (toolName) => set({ activeToolName: toolName }),
+
+  setPendingVisionCapture: (capture) => set({ pendingVisionCapture: capture }),
+
+  setVisionAutoAnalyze: async (enabled) => {
+    set({ visionAutoAnalyze: enabled });
+    try {
+      await saveSetting("jarvis_vision_auto_analyze", enabled ? "true" : "false");
+    } catch {
+      // ignore
+    }
+  },
+
+  captureVisionScreenshot: async (mode = "screen", options) => {
+    if (get().visionCapturing) return null;
+    set({ visionCapturing: true });
+    try {
+      const capture = await captureScreen(mode);
+      const shouldOpen = options?.openPanel ?? true;
+      set((state) => ({
+        pendingVisionCapture: capture,
+        visionCapturing: false,
+        jarvisPanelMode:
+          shouldOpen && state.jarvisPanelMode === "collapsed"
+            ? "dock"
+            : state.jarvisPanelMode,
+      }));
+
+      const shouldAutoAnalyze =
+        options?.autoAnalyze !== undefined
+          ? options.autoAnalyze
+          : get().visionAutoAnalyze;
+
+      if (shouldAutoAnalyze && !get().jarvisThinking) {
+        void get().sendJarvisPrompt(
+          "Посмотри на этот скриншот экрана и кратко объясни, что на нём происходит или есть ли ошибки."
+        );
+      } else {
+        get().pushToast({
+          type: "info",
+          title: "Скриншот готов для анализа",
+          description: `${capture.width}×${capture.height} • Введите вопрос или нажмите «Отправить».`,
+        });
+      }
+      return capture;
+    } catch (err) {
+      set({ visionCapturing: false });
+      get().pushToast({
+        type: "error",
+        title: "Не удалось снять скриншот",
+        description: extractErrorMessage(err),
+      });
+      return null;
+    }
+  },
+
+  appendJarvisExchange: async (role, content, toolCalls = [], attachment = null) => {
     const clean = content.trim();
     if (!clean) return;
     try {
-      await insertJarvisMessage(role, clean, toolCalls);
+      await insertJarvisMessage(role, clean, toolCalls, attachment);
       const updated = await fetchJarvisMessages();
       set({ jarvisMessages: updated });
     } catch (err) {
@@ -892,20 +1362,57 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   },
 
   requestFileEditConfirmation: (req) => {
-    const prev = get().pendingFileEditResolver;
-    if (prev) prev(false);
-
-    return new Promise<boolean>((resolve) => {
-      set({
-        pendingFileEdit: req,
-        pendingFileEditResolver: resolve,
-      });
+    return get().requestActionConfirmation({
+      toolName: "append_or_edit_file",
+      title: `Изменение файла (${req.mode === "append" ? "дописать" : "заменить"})`,
+      description: `Подтвердите ${req.mode === "append" ? "дозапись в" : "перезапись"} файла «${req.name}».`,
+      targetLabel: req.path,
+      dangerLevel: req.mode === "replace" ? "danger" : "warning",
+      preview: req.content,
     });
   },
 
   resolveFileEditConfirmation: (confirmed) => {
-    const resolver = get().pendingFileEditResolver;
+    get().resolveActionConfirmation(confirmed);
+  },
+
+  requestActionConfirmation: (req) => {
+    const prev = get().pendingActionConfirmationResolver;
+    if (prev) prev(false);
+
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (get().pendingActionConfirmationResolver === wrappedResolve) {
+          set({
+            pendingActionConfirmation: null,
+            pendingActionConfirmationResolver: null,
+          });
+        }
+        resolve(false);
+      }, 90_000);
+
+      const wrappedResolve = (confirmed: boolean) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(confirmed);
+      };
+
+      set({
+        pendingActionConfirmation: req,
+        pendingActionConfirmationResolver: wrappedResolve,
+      });
+    });
+  },
+
+  resolveActionConfirmation: (confirmed) => {
+    const resolver = get().pendingActionConfirmationResolver;
     set({
+      pendingActionConfirmation: null,
+      pendingActionConfirmationResolver: null,
       pendingFileEdit: null,
       pendingFileEditResolver: null,
     });
@@ -972,6 +1479,213 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         title: "Ошибка обновления задачи",
         description: extractErrorMessage(err),
       });
+    }
+  },
+
+  refreshSkills: async () => {
+    try {
+      const skills = await listJarvisSkills();
+      set({ skills });
+    } catch {
+      // ignore outside Tauri
+    }
+  },
+
+  saveSkill: async (input) => {
+    try {
+      const saved = await upsertJarvisSkill(input);
+      await get().refreshSkills();
+      get().pushToast({
+        type: "success",
+        title: input.id ? "Навык/правило обновлено" : "Навык/правило сохранено",
+        description: saved.title,
+      });
+      return saved;
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Не удалось сохранить навык",
+        description: extractErrorMessage(err),
+      });
+      return null;
+    }
+  },
+
+  setSkillEnabled: async (id, enabled) => {
+    try {
+      await toggleJarvisSkill(id, enabled);
+      await get().refreshSkills();
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Не удалось переключить навык",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  removeSkill: async (id) => {
+    try {
+      await deleteJarvisSkill(id);
+      await get().refreshSkills();
+      get().pushToast({
+        type: "info",
+        title: "Навык удалён из базы",
+      });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Ошибка удаления навыка",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  proposeSkillSave: ({ title, kind, content, triggerHint = "" }) => {
+    const proposal: PendingSkillProposal = {
+      id: `skill_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title: title.trim(),
+      kind,
+      triggerHint: triggerHint.trim(),
+      content: content.trim(),
+      createdAt: new Date().toISOString(),
+    };
+    set({ pendingSkillProposal: proposal });
+    return proposal;
+  },
+
+  approvePendingSkillProposal: async () => {
+    const proposal = get().pendingSkillProposal;
+    if (!proposal) return null;
+    const saved = await get().saveSkill({
+      title: proposal.title,
+      kind: proposal.kind,
+      triggerHint: proposal.triggerHint,
+      content: proposal.content,
+      enabled: true,
+    });
+    if (saved) {
+      set({ pendingSkillProposal: null });
+    }
+    return saved;
+  },
+
+  rejectPendingSkillProposal: () => {
+    const proposal = get().pendingSkillProposal;
+    set({ pendingSkillProposal: null });
+    if (proposal) {
+      get().pushToast({
+        type: "info",
+        title: "Предложение отклонено",
+        description: `«${proposal.title}» не сохранено в базу.`,
+      });
+    }
+  },
+
+  refreshJobsAndRuns: async () => {
+    try {
+      const [jobs, jobRuns] = await Promise.all([
+        listJarvisJobs(),
+        listJarvisJobRuns(undefined, 25),
+      ]);
+      set({ jobs, jobRuns });
+    } catch {
+      // ignore outside Tauri
+    }
+  },
+
+  createJob: async (input) => {
+    try {
+      const created = await createJarvisJob(input);
+      await get().refreshJobsAndRuns();
+      get().pushToast({
+        type: "success",
+        title: "Фоновая задача создана",
+        description: `${created.title} (${created.targetNode})`,
+      });
+      return created;
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Не удалось создать задачу",
+        description: extractErrorMessage(err),
+      });
+      return null;
+    }
+  },
+
+  toggleJob: async (id, enabled) => {
+    try {
+      await toggleJarvisJob(id, enabled);
+      await get().refreshJobsAndRuns();
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Ошибка переключения задачи",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  removeJob: async (id) => {
+    try {
+      await deleteJarvisJob(id);
+      await get().refreshJobsAndRuns();
+      get().pushToast({
+        type: "info",
+        title: "Фоновая задача удалена",
+      });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Ошибка удаления задачи",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  runJobNow: async (id) => {
+    try {
+      const run = await runJarvisJobNow(id);
+      await get().refreshJobsAndRuns();
+      get().pushToast({
+        type: run.status === "ok" ? "success" : "warning",
+        title: `Воркер завершён (${run.targetNode})`,
+        description: run.summary,
+      });
+      return run;
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Ошибка запуска задачи",
+        description: extractErrorMessage(err),
+      });
+      return null;
+    }
+  },
+
+  updateLocalNodeTags: async (tags, opts) => {
+    try {
+      const updated = await setLocalNodeCapabilities({
+        tags,
+        supportsHeavyTasks: opts?.supportsHeavyTasks,
+        supportsLocalModels: opts?.supportsLocalModels,
+        supportsWorkers: opts?.supportsWorkers,
+      });
+      set({ localNodeCapabilities: updated });
+      get().pushToast({
+        type: "success",
+        title: "Профиль узла обновлён",
+        description: updated.tags.join(", "),
+      });
+      return updated;
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Не удалось обновить профиль узла",
+        description: extractErrorMessage(err),
+      });
+      return null;
     }
   },
 }));

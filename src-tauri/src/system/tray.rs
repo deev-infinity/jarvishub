@@ -1,11 +1,18 @@
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 use crate::network::protocol::DEFAULT_SERVER_PORT;
 
 pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let open_item = MenuItem::with_id(app, "open", "Открыть JarvisHub", true, None::<&str>)?;
+    let vision_item = MenuItem::with_id(
+        app,
+        "vision_capture",
+        "Глаза Джарвиса (Скриншот)",
+        true,
+        Some("CmdOrCtrl+Shift+J"),
+    )?;
     let status_item = MenuItem::with_id(
         app,
         "status",
@@ -15,13 +22,17 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&open_item, &status_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&open_item, &vision_item, &status_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("jarvishub-tray")
         .menu(&menu)
         .tooltip("JarvisHub • 24/7 P2P Mesh & Mobile Portal")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main_window(app),
+            "vision_capture" => {
+                show_main_window(app);
+                let _ = app.emit("jarvis-vision-capture", ());
+            }
             "quit" => app.exit(0),
             _ => {}
         })

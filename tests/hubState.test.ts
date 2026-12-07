@@ -1,0 +1,330 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  classifyBlackboxContent,
+  structureBlackboxMarkdown,
+} from "../src/services/blackbox.ts";
+import {
+  buildCompactLiveUiSummary,
+  buildHubStateSnapshot,
+  buildLiveBriefingData,
+  buildPersonaSystemDirective,
+  formatActiveSkillsContext,
+  normalizeAssistantMode,
+  normalizeFilterArgs,
+  normalizeSourceViewMode,
+  planUiToggleModal,
+  resolveHubNodeFromState,
+  resolveRemotePeerFromState,
+  resolveTargetPeerOrLocalFromState,
+  type HubStateSnapshotInput,
+} from "../src/services/hubState.ts";
+import type {
+  ItemRecord,
+  JarvisSkillRecord,
+  NodeRecord,
+  PeerRecord,
+  ProjectRecord,
+} from "../src/types/index.ts";
+
+const sampleNodes: NodeRecord[] = [
+  { id: 1, parent_id: null, title: "IT", icon: "cpu", sort_order: 0, created_at: "2026-01-01" },
+  { id: 2, parent_id: 1, title: "Проекты", icon: "folder", sort_order: 0, created_at: "2026-01-01" },
+  { id: 3, parent_id: null, title: "Медиа", icon: "film", sort_order: 1, created_at: "2026-01-01" },
+  { id: 4, parent_id: 3, title: "Музыка", icon: "music", sort_order: 0, created_at: "2026-01-01" },
+];
+
+const sampleItems: ItemRecord[] = [
+  {
+    id: 10,
+    node_id: 2,
+    name: "roadmap.md",
+    physical_path: "/Users/adyl/Desktop/roadmap.md",
+    item_type: "file",
+    device_name: "MacBook-Pro",
+    tags: ["docs", "mvp"],
+    notes: "План релиза",
+    is_pinned: true,
+    added_at: "2026-01-02",
+  },
+  {
+    id: 11,
+    node_id: 4,
+    name: "mix.mp3",
+    physical_path: "/Users/adyl/Music/mix.mp3",
+    item_type: "file",
+    device_name: "MacBook-Pro",
+    tags: ["audio"],
+    notes: "",
+    is_pinned: false,
+    added_at: "2026-01-03",
+  },
+];
+
+const samplePeers: PeerRecord[] = [
+  {
+    id: 7,
+    device_name: "WORKSTATION-WIN",
+    os: "windows",
+    last_ip: "192.168.1.45",
+    port: 47821,
+    pairing_secret: "secret",
+    status: "online",
+    last_seen_at: "2026-01-05T10:00:00Z",
+    mac_address: "AA:BB:CC:DD:EE:FF",
+  },
+  {
+    id: 8,
+    device_name: "MEDIA-BOX",
+    os: "windows",
+    last_ip: "192.168.1.90",
+    port: 47821,
+    pairing_secret: "secret2",
+    status: "offline",
+    last_seen_at: "2026-01-04T10:00:00Z",
+    mac_address: null,
+  },
+];
+
+const sampleProjects: ProjectRecord[] = [
+  {
+    id: 1,
+    title: "JarvisHub",
+    description: "Desktop AI file hub",
+    status: "development",
+    stack: "Tauri, React, Rust",
+    localPath: "/Users/adyl/Desktop/Projects/jarvishub",
+    nodeId: 2,
+    githubUrl: null,
+    deployUrl: null,
+    devCommand: "npm run dev",
+    tasks: [
+      { id: "t1", text: "State awareness", done: false },
+      { id: "t2", text: "Drives Explorer", done: true },
+    ],
+    priority: 1,
+    updatedAt: "2026-01-05",
+  },
+];
+
+function createInput(): HubStateSnapshotInput {
+  return {
+    deviceInfo: { hostname: "MacBook-Pro", os: "macos", localIp: "192.168.1.10" },
+    mainView: "explorer",
+    sourceViewMode: "drives",
+    viewMode: "grid",
+    activeModal: "p2p_settings",
+    selectedNodeId: 4,
+    selectedItemId: 11,
+    searchQuery: "mix",
+    selectedTag: "audio",
+    activePeerId: 7,
+    drivesDeviceId: 7,
+    drivesRootPath: "D:\\Media",
+    drivesCurrentPath: "D:\\Media\\Sets",
+    drivesParentPath: "D:\\Media",
+    drivesSelectedEntryPath: "D:\\Media\\Sets\\live.wav",
+    drivesEntries: [
+      { name: "live.wav", path: "D:\\Media\\Sets\\live.wav", isDir: false, size: 1024 },
+    ],
+    nodes: sampleNodes,
+    items: sampleItems,
+    peers: samplePeers,
+    remoteItems: [],
+    projects: sampleProjects,
+  };
+}
+
+test("buildHubStateSnapshot captures full UI, Drives, peers, and active section state", () => {
+  const snapshot = buildHubStateSnapshot(createInput());
+
+  assert.equal(snapshot.ui.mainView, "explorer");
+  assert.equal(snapshot.ui.activeTab, "explorer");
+  assert.equal(snapshot.ui.sourceViewMode, "drives");
+  assert.equal(snapshot.ui.activeModal, "p2p_settings");
+  assert.equal(snapshot.ui.searchQuery, "mix");
+  assert.equal(snapshot.ui.selectedTag, "audio");
+
+  assert.equal(snapshot.activeSection?.nodeId, 4);
+  assert.equal(snapshot.activeSection?.path, "Медиа / Музыка");
+  assert.equal(snapshot.activeSection?.isSubsection, true);
+  assert.equal(snapshot.activeSection?.parentTitle, "Медиа");
+
+  assert.equal(snapshot.ui.selectedItem?.id, 11);
+  assert.equal(snapshot.ui.selectedItem?.sectionPath, "Медиа / Музыка");
+
+  assert.equal(snapshot.ui.drives.deviceId, 7);
+  assert.equal(snapshot.ui.drives.deviceName, "WORKSTATION-WIN");
+  assert.equal(snapshot.ui.drives.isLocal, false);
+  assert.equal(snapshot.ui.drives.currentPath, "D:\\Media\\Sets");
+  assert.equal(snapshot.ui.drives.selectedEntryPath, "D:\\Media\\Sets\\live.wav");
+  assert.equal(snapshot.ui.drives.visibleEntries.length, 1);
+
+  assert.equal(snapshot.peers.length, 2);
+  assert.equal(snapshot.peers[0].status, "online");
+  assert.equal(snapshot.peers[1].status, "offline");
+
+  const compact = JSON.parse(buildCompactLiveUiSummary(snapshot));
+  assert.equal(compact.ui.sourceViewMode, "drives");
+  assert.equal(compact.activeSection.nodeId, 4);
+});
+
+test("resolveHubNodeFromState handles 'сюда', path strings, and English aliases", () => {
+  assert.equal(resolveHubNodeFromState(sampleNodes, 4, "сюда")?.id, 4);
+  assert.equal(resolveHubNodeFromState(sampleNodes, 4, "Медиа / Музыка")?.id, 4);
+  assert.equal(resolveHubNodeFromState(sampleNodes, 2, "media", "music")?.id, 4);
+  assert.equal(resolveHubNodeFromState(sampleNodes, 2, "projects")?.id, 2);
+});
+
+test("peer resolution handles local keywords, ID, and OS matching", () => {
+  assert.equal(resolveTargetPeerOrLocalFromState(samplePeers, 7, "local"), null);
+  assert.equal(resolveTargetPeerOrLocalFromState(samplePeers, 7, "этот пк"), null);
+  assert.equal(resolveRemotePeerFromState(samplePeers, 7, "8").device_name, "MEDIA-BOX");
+  assert.equal(resolveRemotePeerFromState(samplePeers, 7, "windows").id, 7);
+});
+
+test("UI control planners validate view modes, modals, and filter resets", () => {
+  assert.equal(normalizeSourceViewMode("DRIVES"), "drives");
+  assert.throws(() => normalizeSourceViewMode("invalid_mode"));
+
+  const crmOpen = planUiToggleModal("crm", true);
+  assert.equal(crmOpen.mainView, "projects");
+  assert.equal(crmOpen.activeModal, "none");
+
+  const p2pOpen = planUiToggleModal("p2p_settings", true);
+  assert.equal(p2pOpen.mainView, "explorer");
+  assert.equal(p2pOpen.activeModal, "p2p_settings");
+
+  const filters = normalizeFilterArgs({ tag: "#All", search_query: "  test  " });
+  assert.equal(filters.hasTag, true);
+  assert.equal(filters.tag, null);
+  assert.equal(filters.hasSearchQuery, true);
+  assert.equal(filters.searchQuery, "test");
+});
+
+test("assistant persona directives and snapshot track custom name, mode, and active tool", () => {
+  assert.equal(normalizeAssistantMode("DEV"), "dev");
+  assert.equal(normalizeAssistantMode("unknown"), "core");
+
+  const devPersona = buildPersonaSystemDirective("FRIDAY", "dev");
+  assert.ok(devPersona.identityLine.includes("FRIDAY"));
+  assert.ok(devPersona.modeDirective.includes("Dev"));
+  assert.ok(devPersona.modeDirective.includes("vision_capture_screen"));
+
+  const voicePersona = buildPersonaSystemDirective("Atlas", "voice");
+  assert.ok(voicePersona.identityLine.includes("Atlas"));
+  assert.ok(voicePersona.modeDirective.includes("Voice"));
+
+  const snapshot = buildHubStateSnapshot({
+    ...createInput(),
+    assistantName: "FRIDAY",
+    assistantMode: "ops",
+    activeToolName: "vision_capture_screen",
+  });
+  assert.equal(snapshot.assistant?.name, "FRIDAY");
+  assert.equal(snapshot.assistant?.mode, "ops");
+  assert.equal(snapshot.assistant?.activeToolName, "vision_capture_screen");
+});
+
+test("formatActiveSkillsContext filters disabled skills and buildLiveBriefingData summarizes hub", () => {
+  const skills: JarvisSkillRecord[] = [
+    {
+      id: 1,
+      title: "Правило музыки",
+      kind: "rule",
+      triggerHint: "при добавлении mp3",
+      content: "Всегда привязывай в Медиа / Музыка",
+      enabled: true,
+      createdAt: "2026-01-01",
+      updatedAt: "2026-01-01",
+    },
+    {
+      id: 2,
+      title: "Отключённый плейбук",
+      kind: "skill",
+      triggerHint: "",
+      content: "Не должен попадать в промпт",
+      enabled: false,
+      createdAt: "2026-01-01",
+      updatedAt: "2026-01-01",
+    },
+  ];
+
+  const contextBlock = formatActiveSkillsContext(skills);
+  assert.ok(contextBlock.includes("Правило музыки"));
+  assert.ok(contextBlock.includes("Всегда привязывай в Медиа / Музыка"));
+  assert.equal(contextBlock.includes("Отключённый плейбук"), false);
+
+  const briefing = buildLiveBriefingData({
+    ...createInput(),
+    skills,
+  });
+  assert.equal(briefing.onlinePeersCount, 1);
+  assert.equal(briefing.offlinePeersCount, 1);
+  assert.equal(briefing.projectsCount, 1);
+  assert.equal(briefing.openTasksCount, 1);
+  assert.equal(briefing.activeSkillsCount, 1);
+  assert.ok(briefing.text.includes("State awareness"));
+});
+
+test("blackbox classifies url, json, code_error, checklist, and idea and renders Markdown", () => {
+  const urlCase = classifyBlackboxContent("https://tauri.app/v2/");
+  assert.equal(urlCase.detectedType, "url");
+  assert.deepEqual(urlCase.urls, ["https://tauri.app/v2/"]);
+
+  const jsonCase = structureBlackboxMarkdown('{"gpu":"RTX 5060","vram":8}');
+  assert.equal(jsonCase.classification.detectedType, "json");
+  assert.ok(jsonCase.markdown.includes("```json"));
+  assert.ok(jsonCase.markdown.includes("RTX 5060"));
+
+  const errorCase = classifyBlackboxContent(
+    "TypeError: Cannot read properties of undefined\n  at executeTool (jarvisAgent.ts:42:10)"
+  );
+  assert.equal(errorCase.detectedType, "code_error");
+
+  const checklistCase = structureBlackboxMarkdown(
+    "- Настроить P2P\n- Проверить WoL\n- Запустить Паука"
+  );
+  assert.equal(checklistCase.classification.detectedType, "checklist");
+  assert.equal(checklistCase.checklistItems.length, 3);
+  assert.ok(checklistCase.markdown.includes("- [ ] Настроить P2P"));
+
+  const ideaCase = structureBlackboxMarkdown(
+    "Нужно перенести тяжёлую индексацию на Windows с RTX 5060. Также добавить утренний отчёт в Чёрный ящик."
+  );
+  assert.equal(ideaCase.classification.detectedType, "idea");
+  assert.ok(ideaCase.checklistItems.length >= 2);
+});
+
+test("buildHubStateSnapshot summarizes localNodeCapabilities and background jobs", () => {
+  const snapshot = buildHubStateSnapshot({
+    ...createInput(),
+    localNodeCapabilities: {
+      hostname: "MacBook-Pro",
+      os: "macos",
+      tags: ["apple-silicon", "workers"],
+      supportsHeavyTasks: false,
+      supportsLocalModels: false,
+      supportsWorkers: true,
+    },
+    jobs: [
+      {
+        id: 1,
+        title: "Паук цен GPU",
+        jobKind: "spider_audit",
+        targetNode: "auto",
+        configJson: "{}",
+        intervalMinutes: 60,
+        enabled: true,
+        lastStatus: "ok",
+        lastSummary: "Найдено совпадений: 2",
+        createdAt: "2026-01-01",
+        updatedAt: "2026-01-01",
+      },
+    ],
+  });
+
+  assert.deepEqual(snapshot.localCapabilities?.tags, ["apple-silicon", "workers"]);
+  assert.equal(snapshot.jobs?.length, 1);
+  assert.equal(snapshot.jobs?.[0].title, "Паук цен GPU");
+});

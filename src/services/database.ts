@@ -2,6 +2,7 @@ import Database from "@tauri-apps/plugin-sql";
 import type {
   ItemRecord,
   ItemType,
+  JarvisMessageAttachment,
   JarvisMessageRecord,
   JarvisToolCallLog,
   NodeRecord,
@@ -327,13 +328,14 @@ interface RawJarvisMessageRow {
   role: "user" | "assistant" | "system";
   content: string;
   tool_calls_json: string | null;
+  attachment_json?: string | null;
   created_at: string;
 }
 
 export async function fetchJarvisMessages(): Promise<JarvisMessageRecord[]> {
   const db = await getDb();
   const rows = await db.select<RawJarvisMessageRow[]>(
-    "SELECT id, role, content, tool_calls_json, created_at FROM jarvis_messages ORDER BY id ASC LIMIT 200"
+    "SELECT id, role, content, tool_calls_json, attachment_json, created_at FROM jarvis_messages ORDER BY id ASC LIMIT 200"
   );
   return rows.map((row) => {
     let toolCalls: JarvisToolCallLog[] = [];
@@ -345,11 +347,23 @@ export async function fetchJarvisMessages(): Promise<JarvisMessageRecord[]> {
         toolCalls = [];
       }
     }
+    let attachment: JarvisMessageAttachment | null = null;
+    if (row.attachment_json) {
+      try {
+        const parsed = JSON.parse(row.attachment_json);
+        if (parsed && parsed.kind === "image" && typeof parsed.base64 === "string") {
+          attachment = parsed as JarvisMessageAttachment;
+        }
+      } catch {
+        attachment = null;
+      }
+    }
     return {
       id: row.id,
       role: row.role,
       content: row.content,
       tool_calls: toolCalls,
+      attachment,
       created_at: row.created_at,
     };
   });
@@ -358,15 +372,17 @@ export async function fetchJarvisMessages(): Promise<JarvisMessageRecord[]> {
 export async function insertJarvisMessage(
   role: "user" | "assistant" | "system",
   content: string,
-  toolCalls: JarvisToolCallLog[] = []
+  toolCalls: JarvisToolCallLog[] = [],
+  attachment: JarvisMessageAttachment | null = null
 ): Promise<number> {
   const db = await getDb();
   const res = await db.execute(
-    "INSERT INTO jarvis_messages (role, content, tool_calls_json) VALUES ($1, $2, $3)",
+    "INSERT INTO jarvis_messages (role, content, tool_calls_json, attachment_json) VALUES ($1, $2, $3, $4)",
     [
       role,
       content,
       toolCalls.length > 0 ? JSON.stringify(toolCalls) : null,
+      attachment ? JSON.stringify(attachment) : null,
     ]
   );
   return res.lastInsertId ?? 0;

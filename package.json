@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test": "node --experimental-strip-types --test tests/hubState.test.ts && ./node_modules/.bin/esbuild tests/agentUiActions.test.ts --bundle --platform=node --format=esm --outfile=/tmp/jarvishub-agentUiActions.test.mjs && node --test /tmp/jarvishub-agentUiActions.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

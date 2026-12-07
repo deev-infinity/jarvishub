@@ -3,6 +3,7 @@ import {
   Columns2,
   FilePlus2,
   FolderPlus,
+  HardDrive,
   Laptop,
   LayoutGrid,
   List,
@@ -125,6 +126,11 @@ export function Toolbar({ availableTags, visibleCount }: ToolbarProps) {
       label: "Два экрана",
       icon: <Columns2 className="w-3.5 h-3.5" />,
     },
+    {
+      id: "drives",
+      label: "Диски",
+      icon: <HardDrive className="w-3.5 h-3.5" />,
+    },
   ];
 
   return (
@@ -147,6 +153,13 @@ export function Toolbar({ availableTags, visibleCount }: ToolbarProps) {
               >
                 Сбросить
               </button>
+            </div>
+          ) : sourceViewMode === "drives" ? (
+            <div className="flex items-center gap-2 text-sm">
+              <HardDrive className="w-4 h-4 text-sky-400" />
+              <span className="font-semibold text-slate-100">
+                Проводник дисков
+              </span>
             </div>
           ) : sourceViewMode === "remote" ? (
             <div className="flex items-center gap-2 text-sm">

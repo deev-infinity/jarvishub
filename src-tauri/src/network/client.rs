@@ -24,6 +24,12 @@ use super::protocol::{
     PingResponse, PullRequest, TransferProgressEvent, UploadAckResponse,
 };
 use super::rbac::generate_mobile_token;
+use super::remote_fs::{
+    build_roots_response, canonicalize_roots, list_dir_within_roots,
+    load_or_init_allowed_remote_roots, pick_unique_dest, save_allowed_remote_roots,
+    search_within_roots, RemoteFsListResponse, RemoteFsPullResult, RemoteFsSearchResponse,
+    RemoteRootDto,
+};
 use super::NetworkState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +66,7 @@ pub struct NetworkSettingsDto {
     pub pairing_secret: String,
     pub default_transfer_dir: String,
     pub server_port: u16,
+    pub allowed_remote_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,10 +252,13 @@ pub async fn get_network_settings(
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| default_transfer_dir().to_string_lossy().to_string());
 
+    let allowed_remote_roots = load_or_init_allowed_remote_roots(&state.db_pool).await;
+
     Ok(NetworkSettingsDto {
         pairing_secret,
         default_transfer_dir: default_dir,
         server_port: state.port,
+        allowed_remote_roots,
     })
 }
 
@@ -257,6 +267,7 @@ pub async fn update_network_settings(
     state: State<'_, Arc<NetworkState>>,
     pairing_secret: String,
     default_transfer_dir_val: String,
+    allowed_remote_roots: Option<Vec<String>>,
 ) -> Result<NetworkSettingsDto, String> {
     let clean_secret = pairing_secret.trim().to_string();
     let clean_dir = if default_transfer_dir_val.trim().is_empty() {
@@ -283,10 +294,16 @@ pub async fn update_network_settings(
 
     state.set_pairing_secret(clean_secret.clone()).await;
 
+    let saved_roots = match allowed_remote_roots {
+        Some(roots) => save_allowed_remote_roots(&state.db_pool, &roots).await?,
+        None => load_or_init_allowed_remote_roots(&state.db_pool).await,
+    };
+
     Ok(NetworkSettingsDto {
         pairing_secret: clean_secret,
         default_transfer_dir: clean_dir,
         server_port: state.port,
+        allowed_remote_roots: saved_roots,
     })
 }
 
@@ -983,7 +1000,7 @@ async fn attach_local_item(
     name: &str,
     path: &Path,
     item_type: &str,
-) {
+) -> Option<i64> {
     let path_str = path.to_string_lossy().to_string();
     let exists: Option<(i64,)> = sqlx::query_as(
         "SELECT id FROM items WHERE node_id = ?1 AND physical_path = ?2 LIMIT 1",
@@ -995,15 +1012,15 @@ async fn attach_local_item(
     .ok()
     .flatten();
 
-    if exists.is_some() {
-        return;
+    if let Some((id,)) = exists {
+        return Some(id);
     }
 
     let hostname = get_device_info()
         .map(|d| d.hostname)
         .unwrap_or_else(|_| "Local-Device".to_string());
 
-    let _ = sqlx::query(
+    let inserted_id = sqlx::query(
         "INSERT INTO items (node_id, name, physical_path, item_type, device_name, tags, notes, is_pinned) VALUES (?1, ?2, ?3, ?4, ?5, '[\"transfer\"]', 'Скачано с удалённого ПК', 0)",
     )
     .bind(node_id)
@@ -1012,9 +1029,323 @@ async fn attach_local_item(
     .bind(item_type)
     .bind(&hostname)
     .execute(&state.db_pool)
-    .await;
+    .await
+    .ok()
+    .map(|r| r.last_insert_rowid());
 
     state.emit_event("local-items-updated", path_str);
+    inserted_id
+}
+
+async fn resolve_peer_connection(
+    state: &NetworkState,
+    peer_id: i64,
+) -> Result<(String, u16, String, String), String> {
+    let row: (String, String, i64, String) = sqlx::query_as(
+        "SELECT device_name, last_ip, port, pairing_secret FROM peers WHERE id = ?1 LIMIT 1",
+    )
+    .bind(peer_id)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|_| "Устройство не найдено".to_string())?;
+
+    let (device_name, ip, port, secret) = row;
+    let effective_secret = if secret.trim().is_empty() {
+        state.get_pairing_secret().await
+    } else {
+        secret
+    };
+    Ok((device_name, port as u16, ip, effective_secret))
+}
+
+#[tauri::command]
+pub async fn remote_fs_roots(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: Option<i64>,
+) -> Result<Vec<RemoteRootDto>, String> {
+    if let Some(pid) = peer_id {
+        let (device_name, port, ip, secret) = resolve_peer_connection(&state, pid).await?;
+        let url = format!("http://{}:{}/api/p2p/fs/roots", ip, port);
+        let resp = http_client()
+            .post(&url)
+            .header("x-jarvis-secret", &secret)
+            .send()
+            .await
+            .map_err(|e| format!("Устройство {} недоступно: {}", device_name, e))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            return Err(format!("Ошибка {} ({}): {}", device_name, status, err_txt));
+        }
+
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Некорректный ответ roots: {}", e))?;
+        let roots: Vec<RemoteRootDto> = serde_json::from_value(body["roots"].clone())
+            .map_err(|e| format!("Ошибка разбора списка корней: {}", e))?;
+        return Ok(roots);
+    }
+
+    let raw_roots = load_or_init_allowed_remote_roots(&state.db_pool).await;
+    let canon = canonicalize_roots(&raw_roots);
+    Ok(build_roots_response(&canon))
+}
+
+#[tauri::command]
+pub async fn remote_fs_list(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: Option<i64>,
+    path: String,
+) -> Result<RemoteFsListResponse, String> {
+    if let Some(pid) = peer_id {
+        let (device_name, port, ip, secret) = resolve_peer_connection(&state, pid).await?;
+        let url = format!("http://{}:{}/api/p2p/fs/list", ip, port);
+        let resp = http_client()
+            .post(&url)
+            .header("x-jarvis-secret", &secret)
+            .json(&serde_json::json!({ "path": path }))
+            .send()
+            .await
+            .map_err(|e| format!("Устройство {} недоступно: {}", device_name, e))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            return Err(format!("Ошибка {} ({}): {}", device_name, status, err_txt));
+        }
+
+        return resp
+            .json::<RemoteFsListResponse>()
+            .await
+            .map_err(|e| format!("Ошибка разбора списка папки: {}", e));
+    }
+
+    let raw_roots = load_or_init_allowed_remote_roots(&state.db_pool).await;
+    let canon = canonicalize_roots(&raw_roots);
+    list_dir_within_roots(&path, &canon)
+}
+
+#[tauri::command]
+pub async fn remote_fs_search(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: Option<i64>,
+    query: String,
+    root_path: Option<String>,
+    limit: Option<usize>,
+) -> Result<RemoteFsSearchResponse, String> {
+    if let Some(pid) = peer_id {
+        let (device_name, port, ip, secret) = resolve_peer_connection(&state, pid).await?;
+        let url = format!("http://{}:{}/api/p2p/fs/search", ip, port);
+        let resp = http_client()
+            .post(&url)
+            .header("x-jarvis-secret", &secret)
+            .json(&serde_json::json!({
+                "query": query,
+                "rootPath": root_path,
+                "limit": limit,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("Устройство {} недоступно: {}", device_name, e))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            return Err(format!("Ошибка поиска на {} ({}): {}", device_name, status, err_txt));
+        }
+
+        return resp
+            .json::<RemoteFsSearchResponse>()
+            .await
+            .map_err(|e| format!("Ошибка разбора результатов поиска: {}", e));
+    }
+
+    let raw_roots = load_or_init_allowed_remote_roots(&state.db_pool).await;
+    let canon = canonicalize_roots(&raw_roots);
+    search_within_roots(&query, root_path.as_deref(), &canon, limit)
+}
+
+#[tauri::command]
+pub async fn remote_fs_pull(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: i64,
+    remote_path: String,
+    local_dest_dir: Option<String>,
+    attach_to_node_id: Option<i64>,
+) -> Result<RemoteFsPullResult, String> {
+    let (_device_name, port, ip, secret) = resolve_peer_connection(&state, peer_id).await?;
+    let pull_url = format!("http://{}:{}/api/p2p/fs/pull", ip, port);
+
+    let dest_root = match local_dest_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => expand_user_path(dir)?,
+        None => {
+            let saved: Option<(String,)> = sqlx::query_as(
+                "SELECT value FROM app_settings WHERE key = 'default_transfer_dir' LIMIT 1",
+            )
+            .fetch_optional(&state.db_pool)
+            .await
+            .ok()
+            .flatten();
+
+            saved
+                .map(|(v,)| v)
+                .filter(|v| !v.trim().is_empty())
+                .map(|raw| expand_user_path(&raw).unwrap_or_else(|_| PathBuf::from(raw)))
+                .unwrap_or_else(default_transfer_dir)
+        }
+    };
+
+    tokio::fs::create_dir_all(&dest_root)
+        .await
+        .map_err(|e| format!("Не удалось создать папку назначения '{}': {}", dest_root.display(), e))?;
+
+    let started_at = Instant::now();
+    let transfer_id = format!("rfs-{}", Utc::now().timestamp_millis());
+    let fallback_name = remote_path
+        .replace('\\', "/")
+        .split('/')
+        .last()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("downloaded_file")
+        .to_string();
+
+    let resp = http_client()
+        .post(&pull_url)
+        .header("x-jarvis-secret", &secret)
+        .json(&serde_json::json!({ "path": remote_path }))
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка скачивания '{}': {}", remote_path, e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Удалённый ПК вернул {}: {}", status, text));
+    }
+
+    let header_sha = resp
+        .headers()
+        .get("x-jarvis-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let header_size = resp
+        .headers()
+        .get("x-jarvis-size")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let actual_name = resp
+        .headers()
+        .get("x-jarvis-name")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| decode_header_value(s).ok())
+        .unwrap_or(fallback_name);
+
+    let safe_name = sanitize_relative_path(&actual_name)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| PathBuf::from(n)))
+        .unwrap_or_else(|| PathBuf::from("downloaded_file"));
+    let final_dest = pick_unique_dest(&dest_root, &safe_name);
+    let part_path = final_dest.with_extension(format!("jarvispart.{}", Utc::now().timestamp_millis()));
+
+    let mut file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|e| format!("Ошибка создания файла '{}': {}", part_path.display(), e))?;
+
+    let mut hasher = Sha256::new();
+    let mut downloaded_bytes = 0u64;
+    let mut stream = resp.bytes_stream();
+    let mut last_emit = Instant::now();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("Ошибка потока скачивания: {}", e))?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("Ошибка записи файла: {}", e))?;
+        hasher.update(&chunk);
+        downloaded_bytes += chunk.len() as u64;
+
+        if last_emit.elapsed().as_millis() >= 180 {
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+            let speed_mbps = (downloaded_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+            state.emit_event(
+                "transfer-progress",
+                TransferProgressEvent {
+                    transfer_id: transfer_id.clone(),
+                    direction: "download".to_string(),
+                    item_name: actual_name.clone(),
+                    current_file: actual_name.clone(),
+                    files_done: 0,
+                    files_total: 1,
+                    bytes_transferred: downloaded_bytes,
+                    total_bytes: header_size.max(downloaded_bytes),
+                    speed_mbps,
+                    percent: compute_percent(downloaded_bytes, header_size),
+                    status: "in_progress".to_string(),
+                    message: None,
+                },
+            );
+            last_emit = Instant::now();
+        }
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| format!("Ошибка сброса файла: {}", e))?;
+    drop(file);
+
+    let actual_sha = hex::encode(hasher.finalize());
+    if let Some(ref exp) = header_sha {
+        if !verify_sha256(exp, &actual_sha) {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err("SHA-256 скачанного файла не совпал с источником".to_string());
+        }
+    }
+
+    tokio::fs::rename(&part_path, &final_dest)
+        .await
+        .map_err(|e| format!("Ошибка сохранения файла: {}", e))?;
+
+    let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+    let speed_mbps = (downloaded_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+
+    state.emit_event(
+        "transfer-progress",
+        TransferProgressEvent {
+            transfer_id,
+            direction: "download".to_string(),
+            item_name: actual_name.clone(),
+            current_file: actual_name.clone(),
+            files_done: 1,
+            files_total: 1,
+            bytes_transferred: downloaded_bytes,
+            total_bytes: downloaded_bytes,
+            speed_mbps,
+            percent: 100.0,
+            status: "completed".to_string(),
+            message: None,
+        },
+    );
+
+    let attached_item_id = if let Some(nid) = attach_to_node_id {
+        let id = attach_local_item(&state, nid, &actual_name, &final_dest, "file").await;
+        if id.is_some() {
+            state.broadcast_ws("tree_changed");
+        }
+        id
+    } else {
+        None
+    };
+
+    Ok(RemoteFsPullResult {
+        saved_path: final_dest.to_string_lossy().to_string(),
+        file_name: actual_name,
+        size_bytes: downloaded_bytes,
+        sha256: actual_sha,
+        attached_item_id,
+    })
 }
 
 fn compute_percent(done: u64, total: u64) -> f64 {
@@ -1273,4 +1604,65 @@ pub async fn delete_access_profile(
         .await
         .map_err(|e| format!("Ошибка удаления профиля: {}", e))?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_local_node_capabilities(
+    state: State<'_, Arc<NetworkState>>,
+) -> Result<super::distributed::NodeCapabilitiesDto, String> {
+    Ok(super::distributed::load_local_capabilities(&state.db_pool).await)
+}
+
+#[tauri::command]
+pub async fn set_local_node_capabilities(
+    state: State<'_, Arc<NetworkState>>,
+    input: super::distributed::UpdateNodeCapabilitiesInput,
+) -> Result<super::distributed::NodeCapabilitiesDto, String> {
+    super::distributed::save_local_capabilities(&state.db_pool, input).await
+}
+
+#[tauri::command]
+pub async fn get_peer_capabilities(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: Option<i64>,
+) -> Result<super::distributed::NodeCapabilitiesDto, String> {
+    if let Some(pid) = peer_id {
+        let (device_name, port, ip, secret) = resolve_peer_connection(&state, pid).await?;
+        let url = format!("http://{}:{}/api/p2p/capabilities", ip, port);
+        let resp = http_client()
+            .get(&url)
+            .header("x-jarvis-secret", &secret)
+            .send()
+            .await
+            .map_err(|e| format!("Устройство {} недоступно: {}", device_name, e))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            return Err(format!("Ошибка {} ({}): {}", device_name, status, err_txt));
+        }
+
+        return resp
+            .json::<super::distributed::NodeCapabilitiesDto>()
+            .await
+            .map_err(|e| format!("Некорректный ответ capabilities: {}", e));
+    }
+
+    Ok(super::distributed::load_local_capabilities(&state.db_pool).await)
+}
+
+#[tauri::command]
+pub async fn run_distributed_task(
+    state: State<'_, Arc<NetworkState>>,
+    target_node: String,
+    request: super::distributed::DistributedTaskRequest,
+) -> Result<super::distributed::DistributedTaskResult, String> {
+    let secret = state.get_pairing_secret().await;
+    crate::commands::jobs::dispatch_distributed_task(
+        &state.db_pool,
+        &secret,
+        &target_node,
+        request,
+    )
+    .await
 }

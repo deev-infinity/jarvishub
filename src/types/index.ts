@@ -80,6 +80,43 @@ export interface NetworkSettings {
   pairingSecret: string;
   defaultTransferDir: string;
   serverPort: number;
+  allowedRemoteRoots: string[];
+}
+
+export interface RemoteRootInfo {
+  label: string;
+  path: string;
+  totalBytes: number;
+  availableBytes: number;
+}
+
+export interface RemoteFsEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  modifiedAt?: string | null;
+}
+
+export interface RemoteFsListResponse {
+  currentPath: string;
+  parentPath?: string | null;
+  rootPath: string;
+  entries: RemoteFsEntry[];
+}
+
+export interface RemoteFsSearchResponse {
+  query: string;
+  results: RemoteFsEntry[];
+  truncated: boolean;
+}
+
+export interface RemoteFsPullResult {
+  savedPath: string;
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  attachedItemId?: number | null;
 }
 
 export interface RemoteTreeNode {
@@ -146,8 +183,9 @@ export interface ClipboardReceivedEvent {
 }
 
 export type ViewMode = "grid" | "list";
-export type SourceViewMode = "local" | "remote" | "split";
+export type SourceViewMode = "local" | "remote" | "split" | "drives";
 export type EditorType = "code" | "cursor";
+export type ActiveModalType = "none" | "p2p_settings" | "mobile_access";
 
 export interface ToastAction {
   label: string;
@@ -163,12 +201,56 @@ export interface ToastMessage {
 }
 
 export type JarvisCoreState = "idle" | "listening" | "thinking" | "speaking";
+export type AssistantPersonaMode = "core" | "dev" | "ops" | "voice";
+
+export interface ScreenCaptureResult {
+  mimeType: string;
+  base64: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  mode: "screen" | "active_window" | string;
+  capturedAt: string;
+}
+
+export interface JarvisMessageAttachment {
+  kind: "image";
+  mimeType: string;
+  base64: string;
+  width?: number;
+  height?: number;
+  mode?: string;
+  capturedAt?: string;
+}
+
+export interface JarvisToolOpenTarget {
+  kind: "section" | "path" | "drives" | "url" | "crm" | "modal";
+  value?: string;
+  nodeId?: number;
+  peerId?: number | null;
+  rootPath?: string;
+  modal?: ActiveModalType;
+}
 
 export interface JarvisToolCallLog {
   name: string;
   args: Record<string, unknown>;
   resultSummary: string;
   ok: boolean;
+  actionLabel?: string;
+  targetLabel?: string;
+  requiresConfirmation?: boolean;
+  cancelled?: boolean;
+  openTarget?: JarvisToolOpenTarget;
+}
+
+export interface PendingActionConfirmation {
+  toolName: string;
+  title: string;
+  description: string;
+  targetLabel: string;
+  dangerLevel: "warning" | "danger";
+  preview?: string;
 }
 
 export interface JarvisMessageRecord {
@@ -176,6 +258,7 @@ export interface JarvisMessageRecord {
   role: "user" | "assistant" | "system";
   content: string;
   tool_calls: JarvisToolCallLog[];
+  attachment?: JarvisMessageAttachment | null;
   created_at: string;
 }
 
@@ -284,3 +367,144 @@ export interface UpsertProjectInput {
 }
 
 export type MainSectionView = "explorer" | "projects";
+
+export type JarvisSkillKind = "skill" | "rule";
+
+export interface JarvisSkillRecord {
+  id: number;
+  title: string;
+  kind: JarvisSkillKind;
+  triggerHint: string;
+  content: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpsertJarvisSkillInput {
+  id?: number | null;
+  title: string;
+  kind: JarvisSkillKind;
+  triggerHint?: string;
+  content: string;
+  enabled?: boolean;
+}
+
+export interface PendingSkillProposal {
+  id: string;
+  title: string;
+  kind: JarvisSkillKind;
+  triggerHint: string;
+  content: string;
+  createdAt: string;
+}
+
+export interface NodeCapabilities {
+  hostname: string;
+  os: string;
+  arch: string;
+  cpuCores: number;
+  ramTotalGb: number;
+  tags: string[];
+  supportsHeavyTasks: boolean;
+  supportsLocalModels: boolean;
+  supportsWorkers: boolean;
+}
+
+export type DistributedTaskKind =
+  | "system_probe"
+  | "url_check"
+  | "spider_audit"
+  | "shell_command";
+
+export interface DistributedTaskRequest {
+  taskKind: DistributedTaskKind | string;
+  commandOrUrl?: string | null;
+  urls?: string[] | null;
+  criteria?: string[] | null;
+  cwd?: string | null;
+  timeoutSecs?: number | null;
+}
+
+export interface DistributedTaskResult {
+  ok: boolean;
+  executedOn: string;
+  taskKind: string;
+  exitCode?: number | null;
+  output: string;
+  stderr: string;
+  durationMs: number;
+  executedAt: string;
+}
+
+export type JarvisJobKind = "url_monitor" | "spider_audit" | "distributed_task";
+
+export interface JarvisJobConfig {
+  urls?: string[];
+  criteria?: string[];
+  taskKind?: string;
+  commandOrUrl?: string;
+  saveReportToNodeId?: number | null;
+}
+
+export interface JarvisJobRecord {
+  id: number;
+  title: string;
+  jobKind: JarvisJobKind | string;
+  targetNode: string;
+  configJson: string;
+  intervalMinutes: number;
+  enabled: boolean;
+  lastRunAt?: string | null;
+  nextRunAt?: string | null;
+  lastStatus: "idle" | "running" | "ok" | "error" | string;
+  lastSummary: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface JarvisJobRunRecord {
+  id: number;
+  jobId: number;
+  status: "ok" | "error" | string;
+  targetNode: string;
+  summary: string;
+  reportText: string;
+  durationMs: number;
+  ranAt: string;
+}
+
+export interface CreateJarvisJobInput {
+  title: string;
+  jobKind: JarvisJobKind | string;
+  targetNode?: string;
+  config?: JarvisJobConfig;
+  intervalMinutes?: number;
+  enabled?: boolean;
+}
+
+export interface BrowserAutomationStep {
+  action: "fetch_inspect" | "open_tab" | "read_active_tab" | "submit_form" | string;
+  url?: string;
+  keywords?: string[];
+  method?: string;
+  fields?: Record<string, string>;
+}
+
+export interface BrowserStepResult {
+  stepIndex: number;
+  action: string;
+  ok: boolean;
+  url?: string | null;
+  status?: number | null;
+  latencyMs: number;
+  summary: string;
+  details: Record<string, unknown>;
+}
+
+export interface BrowserAutomationReport {
+  ok: boolean;
+  stepsTotal: number;
+  stepsSucceeded: number;
+  results: BrowserStepResult[];
+}

@@ -1,16 +1,38 @@
 import { useJarvisStore } from "../store/useJarvisStore";
 import type {
+  ItemRecord,
+  JarvisMessageAttachment,
   JarvisMessageRecord,
   JarvisToolCallLog,
-  NodeRecord,
+  PendingActionConfirmation,
   ProjectRecord,
   ProjectStatus,
 } from "../types";
+import {
+  classifyBlackboxContent,
+  structureBlackboxMarkdown,
+} from "./blackbox";
 import { getSetting, insertItem } from "./database";
+import {
+  buildHubStateSnapshot,
+  buildHubStructureData,
+  buildLiveBriefingData,
+  buildPersonaSystemDirective,
+  formatActiveSkillsContext,
+  formatHubNodePath as formatNodePathFromList,
+  normalizeFilterArgs,
+  normalizeSourceViewMode,
+  planUiToggleModal,
+  resolveHubNodeFromState,
+  resolveRemotePeerFromState,
+  resolveTargetPeerOrLocalFromState,
+} from "./hubState";
 import {
   assistantCreateFile,
   assistantEditFile,
   assistantReadFile,
+  browserAutomate,
+  captureScreen,
   controlLocalSession,
   controlPeerSession,
   copyToClipboard,
@@ -18,6 +40,7 @@ import {
   fsCreateDirectory,
   fsMoveOrCopy,
   getGeminiApiKey,
+  getPeerCapabilities,
   inspectPath,
   jarvisGeminiGenerate,
   launchApp,
@@ -28,6 +51,11 @@ import {
   openUrl,
   readActiveBrowserTab,
   readLocalClipboard,
+  remoteFsList,
+  remoteFsPull,
+  remoteFsRoots,
+  remoteFsSearch,
+  runDistributedTask,
   runProjectDevServer,
   sendClipboardToPeer,
   transferToPeer,
@@ -36,6 +64,10 @@ import {
 
 interface GeminiPart {
   text?: string;
+  inlineData?: {
+    mimeType: string;
+    data: string;
+  };
   functionCall?: {
     name: string;
     args?: Record<string, unknown>;
@@ -135,6 +167,10 @@ export const TOOL_DECLARATIONS = [
           type: "INTEGER",
           description: "Числовой ID локального элемента из таблицы items.",
         },
+        peer_name_or_id: {
+          type: "STRING",
+          description: "Необязательное имя, IP или ID второго ПК.",
+        },
       },
       required: ["item_id"],
     },
@@ -142,16 +178,19 @@ export const TOOL_DECLARATIONS = [
   {
     name: "send_clipboard",
     description:
-      "Отправить текст или сниппет в системный буфер обмена подключённого второго компьютера.",
+      "Отправить текст (или текущий локальный буфер обмена, если text не указан) в системный буфер обмена подключённого второго компьютера.",
     parameters: {
       type: "OBJECT",
       properties: {
         text: {
           type: "STRING",
-          description: "Текст для отправки в буфер обмена второго ПК.",
+          description: "Необязательный текст для отправки в буфер обмена второго ПК. Если не задан — отправляется текущий буфер этого ПК.",
+        },
+        peer_name_or_id: {
+          type: "STRING",
+          description: "Необязательное имя, IP или ID второго ПК.",
         },
       },
-      required: ["text"],
     },
   },
   {
@@ -180,7 +219,7 @@ export const TOOL_DECLARATIONS = [
   {
     name: "lock_pc",
     description:
-      "Мгновенно заблокировать экран компьютера (текущего или удалённого второго ПК).",
+      "Мгновенно заблокировать экран компьютера (требует подтверждения пользователя в UI).",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -188,6 +227,10 @@ export const TOOL_DECLARATIONS = [
           type: "STRING",
           enum: ["peer", "local"],
           description: "Кого заблокировать: peer (второй ПК, по умолчанию) или local (этот ПК).",
+        },
+        requires_confirmation: {
+          type: "BOOLEAN",
+          description: "Системная блокировка экрана всегда проходит через подтверждение пользователя.",
         },
       },
     },
@@ -567,110 +610,678 @@ export const TOOL_DECLARATIONS = [
       required: ["section_name_or_id", "name"],
     },
   },
-];
+  {
+    name: "remote_fs_roots",
+    description:
+      "Получить список доступных дисков и разрешённых корневых папок (например Desktop, Downloads, D:\\) на втором ПК (или локальном устройстве, если указано 'local').",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        peer_name_or_id: {
+          type: "STRING",
+          description: "Необязательное имя, IP, ID второго ПК (или 'local' для текущего устройства).",
+        },
+      },
+    },
+  },
+  {
+    name: "remote_fs_list",
+    description:
+      "Посмотреть список файлов и папок по указанному пути внутри разрешённых дисков второго ПК (или текущего ПК).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path: {
+          type: "STRING",
+          description: "Полный путь к папке на целевом устройстве (из remote_fs_roots или предыдущего list).",
+        },
+        peer_name_or_id: {
+          type: "STRING",
+          description: "Необязательное имя, IP, ID второго ПК (по умолчанию активный пир).",
+        },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "remote_fs_search",
+    description:
+      "Найти файл или папку по названию внутри разрешённых дисков/корней второго ПК (или текущего ПК).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        query: {
+          type: "STRING",
+          description: "Часть имени файла или папки для поиска.",
+        },
+        peer_name_or_id: {
+          type: "STRING",
+          description: "Необязательное имя, IP или ID второго ПК.",
+        },
+        root_path: {
+          type: "STRING",
+          description: "Необязательный путь корневой папки/диска для ограничения поиска.",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "remote_fs_pull",
+    description:
+      "Скачать файл со второго ПК по локальной сети на этот компьютер (в папку загрузок или указанную папку) и при необходимости привязать его в раздел хаба.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        remote_path: {
+          type: "STRING",
+          description: "Полный путь к файлу на втором ПК (из remote_fs_list или remote_fs_search).",
+        },
+        local_dest_dir: {
+          type: "STRING",
+          description: "Необязательная локальная папка назначения (поддерживает ~; по умолчанию JarvisTransfer).",
+        },
+        attach_to_section: {
+          type: "STRING",
+          description: "Необязательное название или ID раздела/подраздела хаба (или «сюда») для привязки скачанного файла.",
+        },
+        peer_name_or_id: {
+          type: "STRING",
+          description: "Необязательное имя, IP или ID второго ПК.",
+        },
+      },
+      required: ["remote_path"],
+    },
+  },
+  {
+    name: "network_wake_peer",
+    description:
+      "Разбудить выключенный или спящий второй ПК по сети (отправить Wake-on-LAN Magic Packet по сохранённому MAC-адресу).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        peer_name_or_id: {
+          type: "STRING",
+          description: "Имя, IP или ID пира (если не указано, используется активный второй ПК).",
+        },
+      },
+    },
+  },
+  {
+    name: "ui_set_view_mode",
+    description:
+      "Переключить режим центральной панели JarvisHub: 'local' (Этот ПК), 'remote' (Второй ПК), 'split' (Два экрана) или 'drives' (Диски).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        mode: {
+          type: "STRING",
+          enum: ["local", "remote", "split", "drives"],
+          description: "Режим центральной области.",
+        },
+      },
+      required: ["mode"],
+    },
+  },
+  {
+    name: "ui_open_section",
+    description:
+      "Открыть и выбрать нужный раздел или подраздел в интерфейсе JarvisHub (переключает вкладку на Проводник и активирует раздел).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        section_name_or_id: {
+          type: "STRING",
+          description: "Название, путь (например 'Медиа / Музыка') или числовой ID раздела.",
+        },
+      },
+      required: ["section_name_or_id"],
+    },
+  },
+  {
+    name: "ui_set_filters",
+    description:
+      "Установить или сбросить фильтр по тегу и/или поисковый запрос в интерфейсе JarvisHub.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        tag: {
+          type: "STRING",
+          description: "Тег для фильтрации (без # или с #). Передай 'all' или '' для сброса тега.",
+        },
+        search_query: {
+          type: "STRING",
+          description: "Поисковая строка для фильтрации элементов. Передай '' для сброса поиска.",
+        },
+      },
+    },
+  },
+  {
+    name: "ui_toggle_modal",
+    description:
+      "Открыть или закрыть модальные окна и вкладки интерфейса JarvisHub: настройки P2P-сети ('p2p_settings'), мобильный доступ QR ('mobile_access'), CRM-доску проектов ('crm') или закрыть все ('none').",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        modal: {
+          type: "STRING",
+          enum: ["p2p_settings", "mobile_access", "crm", "none"],
+          description: "Целевое окно или вкладка интерфейса.",
+        },
+        open: {
+          type: "BOOLEAN",
+          description: "true — открыть (по умолчанию), false — закрыть/вернуться в проводник.",
+        },
+      },
+      required: ["modal"],
+    },
+  },
+  {
+    name: "ui_drives_navigate",
+    description:
+      "Открыть режим «Диски» в интерфейсе JarvisHub и перейти к выбранному устройству, корню или конкретной папке.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path: {
+          type: "STRING",
+          description: "Полный путь к папке внутри разрешённых дисков/корней.",
+        },
+        root_path: {
+          type: "STRING",
+          description: "Путь корневого диска/папки (если path не указан).",
+        },
+        peer_name_or_id: {
+          type: "STRING",
+          description: "Имя, IP, ID второго ПК или 'local' для текущего устройства.",
+        },
+      },
+    },
+  },
+  {
+    name: "hub_rename_section",
+    description:
+      "Переименовать существующий раздел или подраздел в структуре JarvisHub.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        section_name_or_id: {
+          type: "STRING",
+          description: "Текущее название, путь или ID раздела (или «сюда» для активного).",
+        },
+        new_name: {
+          type: "STRING",
+          description: "Новое название раздела.",
+        },
+      },
+      required: ["section_name_or_id", "new_name"],
+    },
+  },
+  {
+    name: "hub_delete_section",
+    description:
+      "Удалить раздел или подраздел из структуры JarvisHub (физические файлы на диске сохраняются). Требует подтверждения пользователя в UI.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        section_name_or_id: {
+          type: "STRING",
+          description: "Название, путь или ID удаляемого раздела.",
+        },
+        requires_confirmation: {
+          type: "BOOLEAN",
+          description: "Удаление раздела всегда запрашивает подтверждение пользователя.",
+        },
+      },
+      required: ["section_name_or_id"],
+    },
+  },
+  {
+    name: "hub_update_item",
+    description:
+      "Обновить метаданные привязанного элемента в JarvisHub: теги (полностью или добавить/удалить), заметки и закрепление (pin).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        item_id_or_name: {
+          type: "STRING",
+          description: "Числовой ID элемента, его имя или физический путь (или «этот» для выделенного элемента).",
+        },
+        tags: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+          description: "Полный новый список тегов (заменяет текущие теги).",
+        },
+        add_tags: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+          description: "Теги, которые нужно добавить к существующим.",
+        },
+        remove_tags: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+          description: "Теги, которые нужно убрать.",
+        },
+        notes: {
+          type: "STRING",
+          description: "Новый текст заметки к элементу.",
+        },
+        is_pinned: {
+          type: "BOOLEAN",
+          description: "Закрепить (true) или открепить (false) элемент сверху раздела.",
+        },
+      },
+      required: ["item_id_or_name"],
+    },
+  },
+  {
+    name: "crm_toggle_task",
+    description:
+      "Переключить статус выполнения задачи (чекбокс done) в проекте на CRM-доске JarvisHub.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        project_title_or_id: {
+          type: "STRING",
+          description: "Название (или часть названия) либо числовой ID проекта.",
+        },
+        task_id_or_text: {
+          type: "STRING",
+          description: "ID задачи или часть её текста.",
+        },
+      },
+      required: ["project_title_or_id", "task_id_or_text"],
+    },
+  },
+  {
+    name: "crm_delete_project",
+    description:
+      "Удалить проект с CRM-доски JarvisHub. Требует подтверждения пользователя в UI.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        project_title_or_id: {
+          type: "STRING",
+          description: "Название (или часть названия) либо числовой ID проекта.",
+        },
+        requires_confirmation: {
+          type: "BOOLEAN",
+          description: "Удаление проекта всегда запрашивает подтверждение пользователя.",
+        },
+      },
+      required: ["project_title_or_id"],
+    },
+  },
+  {
+    name: "network_sync_peer",
+    description:
+      "Синхронизировать дерево разделов и кэш файлов со вторым ПК по локальной сети.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        peer_name_or_id: {
+          type: "STRING",
+          description: "Необязательное имя, IP или ID второго ПК (по умолчанию активный пир).",
+        },
+      },
+    },
+  },
+  {
+    name: "system_power_action",
+    description:
+      "Выполнить системное действие питания/блокировки компьютера: 'lock' (блокировка экрана), 'sleep' (сон) или 'shutdown' (выключение). Всегда требует подтверждения пользователя в UI.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: {
+          type: "STRING",
+          enum: ["lock", "sleep", "shutdown"],
+          description: "Действие: lock, sleep или shutdown.",
+        },
+        target: {
+          type: "STRING",
+          enum: ["peer", "local"],
+          description: "Целевой ПК: peer (второй ПК, по умолчанию) или local (текущий ПК).",
+        },
+        peer_name_or_id: {
+          type: "STRING",
+          description: "Необязательное имя, IP или ID второго ПК.",
+        },
+        requires_confirmation: {
+          type: "BOOLEAN",
+          description: "Системные действия питания и блокировки всегда требуют подтверждения.",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "vision_capture_screen",
+    description:
+      "Сделать снимок экрана или активного окна («Глаза Джарвиса») для визуального анализа в Gemini Vision. Используй при вопросах «посмотри на экран», «что за ошибка на экране», «прочитай/подскажи по тому, что открыто».",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        mode: {
+          type: "STRING",
+          enum: ["screen", "active_window"],
+          description:
+            "Режим захвата: screen (весь экран, по умолчанию) или active_window (текущее активное окно).",
+        },
+          prompt_hint: {
+            type: "STRING",
+            description:
+              "Необязательная подсказка, на что именно обратить внимание на скриншоте.",
+          },
+        },
+      },
+    },
+    {
+      name: "skill_propose_save",
+      description:
+        "Предложить пользователю сохранить новый локальный навык (повторяющийся сценарий/плейбук) или правило поведения в базу JarvisHub. ВАЖНО: этот инструмент НЕ сохраняет в базу самостоятельно — он показывает в чате карточку с кнопками «Сохранить» и «Отклонить», и запись происходит строго после явного нажатия пользователя «Сохранить».",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          title: {
+            type: "STRING",
+            description: "Короткое понятное название навыка или правила.",
+          },
+          kind: {
+            type: "STRING",
+            enum: ["skill", "rule"],
+            description: "Тип записи: 'skill' (сценарий/плейбук действий) или 'rule' (правило стиля/ограничение).",
+          },
+          content: {
+            type: "STRING",
+            description: "Точная инструкция, порядок шагов или правило.",
+          },
+          trigger_hint: {
+            type: "STRING",
+            description: "Когда применять (например: 'при запросе разбор музыки' или 'в голосовом режиме').",
+          },
+        },
+        required: ["title", "kind", "content"],
+      },
+    },
+    {
+      name: "distributed_node_capabilities",
+      description:
+        "Получить возможности (capabilities, теги вроде rtx5060/gpu, поддержку тяжёлых задач и воркеров) локального ПК или удалённого пира в сети.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          target_node: {
+            type: "STRING",
+            description: "Необязательно: 'local', 'all' или имя/ID пира (например: 'WIN-PC'). По умолчанию 'all'.",
+          },
+        },
+      },
+    },
+    {
+      name: "distributed_run_task",
+      description:
+        "Выполнить задачу распределённо на локальном ПК, автовыбранном подходящем узле ('auto') или указанном пире (например, Windows-ПК с RTX 5060). ВНИМАНИЕ: task_kind='shell_command' требует подтверждения пользователя.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          target_node: {
+            type: "STRING",
+            description: "'local', 'auto' (автовыбор онлайн-пира с gpu/heavy-тегами) или имя/ID пира.",
+          },
+          task_kind: {
+            type: "STRING",
+            enum: ["system_probe", "url_check", "spider_audit", "shell_command"],
+            description: "Тип распределённой задачи.",
+          },
+          command_or_url: {
+            type: "STRING",
+            description: "URL для проверки/аудита или shell-команда (для shell_command).",
+          },
+          urls: {
+            type: "ARRAY",
+            items: { type: "STRING" },
+            description: "Список URL для url_check или spider_audit.",
+          },
+          criteria: {
+            type: "ARRAY",
+            items: { type: "STRING" },
+            description: "Критерии поиска/аудита (ключевые слова) для spider_audit.",
+          },
+          cwd: {
+            type: "STRING",
+            description: "Рабочая директория для shell_command.",
+          },
+        },
+        required: ["task_kind"],
+      },
+    },
+    {
+      name: "job_create",
+      description:
+        "Создать фоновую задачу / воркера по расписанию (мониторинг URL, аудит сайтов Пауком или распределённая задача на пире).",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          title: {
+            type: "STRING",
+            description: "Понятное название фоновой задачи.",
+          },
+          job_kind: {
+            type: "STRING",
+            enum: ["url_monitor", "spider_audit", "distributed_task"],
+            description: "Тип воркера.",
+          },
+          target_node: {
+            type: "STRING",
+            description: "'local', 'auto' или имя/ID пира.",
+          },
+          interval_minutes: {
+            type: "INTEGER",
+            description: "Интервал запуска в минутах (по умолчанию 30).",
+          },
+          urls: {
+            type: "ARRAY",
+            items: { type: "STRING" },
+            description: "URL для мониторинга или паука.",
+          },
+          criteria: {
+            type: "ARRAY",
+            items: { type: "STRING" },
+            description: "Ключевые слова / критерии аудита для Паука.",
+          },
+          command_or_url: {
+            type: "STRING",
+            description: "Одиночный URL или команда для distributed_task.",
+          },
+          task_kind: {
+            type: "STRING",
+            enum: ["system_probe", "url_check", "spider_audit"],
+            description: "Подтип задачи для job_kind='distributed_task'.",
+          },
+          run_immediately: {
+            type: "BOOLEAN",
+            description: "Если true — сразу запустить созданный воркер один раз.",
+          },
+        },
+        required: ["title", "job_kind"],
+      },
+    },
+    {
+      name: "job_run_now",
+      description:
+        "Немедленно выполнить фоновую задачу (воркер / Паук) по ID или названию и вернуть отчёт о выполнении.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          job_id_or_title: {
+            type: "STRING",
+            description: "ID или название фоновой задачи.",
+          },
+        },
+        required: ["job_id_or_title"],
+      },
+    },
+    {
+      name: "job_toggle",
+      description:
+        "Включить или поставить на паузу фоновую задачу / воркера по ID или названию.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          job_id_or_title: {
+            type: "STRING",
+            description: "ID или название фоновой задачи.",
+          },
+          enabled: {
+            type: "BOOLEAN",
+            description: "true — включить расписание, false — поставить на паузу.",
+          },
+        },
+        required: ["job_id_or_title", "enabled"],
+      },
+    },
+    {
+      name: "job_list",
+      description:
+        "Показать список всех фоновых задач (воркеров) и последних отчётов их запусков.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          limit_runs: {
+            type: "INTEGER",
+            description: "Сколько последних отчётов вернуть (по умолчанию 10).",
+          },
+        },
+      },
+    },
+    {
+      name: "browser_automate",
+      description:
+        "«Руки» для браузерных сценариев: проверка веб-страниц (fetch_inspect — статус, title, наличие ключевых слов, формы), открытие URL (open_tab), чтение активной вкладки браузера (read_active_tab) и безопасная отправка форм (submit_form — строго после подтверждения пользователя).",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          steps: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                action: {
+                  type: "STRING",
+                  enum: ["fetch_inspect", "open_tab", "read_active_tab", "submit_form"],
+                  description: "Шаг сценария.",
+                },
+                url: {
+                  type: "STRING",
+                  description: "HTTP/HTTPS URL для шага.",
+                },
+                keywords: {
+                  type: "ARRAY",
+                  items: { type: "STRING" },
+                  description: "Ключевые слова для проверки на странице (fetch_inspect).",
+                },
+                method: {
+                  type: "STRING",
+                  description: "HTTP-метод для submit_form (GET или POST).",
+                },
+                fields_json: {
+                  type: "STRING",
+                  description: "JSON-строка полей формы для submit_form, например '{\"q\":\"jarvis\"}'.",
+                },
+              },
+              required: ["action"],
+            },
+            description: "Последовательность шагов браузерного сценария.",
+          },
+        },
+        required: ["steps"],
+      },
+    },
+    {
+      name: "blackbox_process_note",
+      description:
+        "«Чёрный ящик»: разобрать сырую голосовую заметку, фрагмент кода/ошибки, JSON, ссылки или текст из буфера обмена, классифицировать тип и превратить в структурированный Markdown-конспект / чек-лист / техзадание (при save_as_note=true — сохранить .md в выбранный или текущий раздел JarvisHub).",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          text: {
+            type: "STRING",
+            description: "Исходный текст или заметка. Если пусто и source='clipboard' — прочитает буфер обмена.",
+          },
+          source: {
+            type: "STRING",
+            enum: ["inline", "clipboard"],
+            description: "Источник входных данных ('inline' или 'clipboard').",
+          },
+          output_kind: {
+            type: "STRING",
+            enum: ["auto", "note", "spec", "checklist"],
+            description: "Формат итогового документа.",
+          },
+          title: {
+            type: "STRING",
+            description: "Необязательный заголовок документа.",
+          },
+          save_as_note: {
+            type: "BOOLEAN",
+            description: "Если true — сохранить итоговый Markdown-файл в хаб.",
+          },
+          section_name_or_id: {
+            type: "STRING",
+            description: "Целевой раздел/подраздел при save_as_note=true (или 'сюда').",
+          },
+        },
+      },
+    },
+  ];
 
 export function buildSystemInstruction(): string {
   const state = useJarvisStore.getState();
-  const nodeMap = new Map(state.nodes.map((n) => [n.id, n]));
-
-  const formatNodePath = (nodeId: number): string => {
-    const parts: string[] = [];
-    let cur = nodeMap.get(nodeId);
-    let guard = 0;
-    while (cur && guard < 8) {
-      parts.unshift(cur.title);
-      cur = cur.parent_id !== null ? nodeMap.get(cur.parent_id) : undefined;
-      guard++;
-    }
-    return parts.join(" / ");
-  };
-
-  const activeNode =
-    state.selectedNodeId !== null ? nodeMap.get(state.selectedNodeId) : undefined;
-  const activeSection = activeNode
-    ? {
-        nodeId: activeNode.id,
-        title: activeNode.title,
-        path: formatNodePath(activeNode.id),
-        isSubsection: activeNode.parent_id !== null,
-        parentTitle:
-          activeNode.parent_id !== null
-            ? nodeMap.get(activeNode.parent_id)?.title ?? null
-            : null,
-      }
-    : null;
-
-  const contextSnapshot = {
-    localDevice: state.deviceInfo,
-    mainView: state.mainView,
-    selectedNodeId: state.selectedNodeId,
-    activeSection,
-    sections: state.nodes.map((n) => ({
-      id: n.id,
-      parentId: n.parent_id,
-      title: n.title,
-      path: formatNodePath(n.id),
-    })),
-    localItems: state.items.slice(0, 120).map((i) => ({
-      id: i.id,
-      name: i.name,
-      type: i.item_type,
-      nodeId: i.node_id,
-      section: formatNodePath(i.node_id),
-      tags: i.tags,
-      notes: i.notes.slice(0, 120),
-      path: i.physical_path,
-    })),
-    peers: state.peers.map((p) => ({
-      id: p.id,
-      name: p.device_name,
-      os: p.os,
-      ip: p.last_ip,
-      status: p.status,
-      lastSeenAt: p.last_seen_at,
-    })),
-    remoteCachedItems: state.remoteItems.slice(0, 80).map((r) => ({
-      remoteItemId: r.remote_item_id,
-      name: r.name,
-      type: r.item_type,
-      section: r.node_path,
-      tags: r.tags,
-      path: r.physical_path,
-    })),
-    projects: state.projects.map((p) => ({
-      id: p.id,
-      title: p.title,
-      status: p.status,
-      stack: p.stack,
-      localPath: p.localPath ?? null,
-      githubUrl: p.githubUrl ?? null,
-      deployUrl: p.deployUrl ?? null,
-      devCommand: p.devCommand ?? null,
-      openTasks: p.tasks.filter((t) => !t.done).map((t) => t.text),
-      doneTasksCount: p.tasks.filter((t) => t.done).length,
-      totalTasksCount: p.tasks.length,
-    })),
-  };
+  const contextSnapshot = buildHubStateSnapshot(state);
+  const { identityLine, modeDirective } = buildPersonaSystemDirective(
+    state.assistantName,
+    state.assistantMode
+  );
+  const activeSkillsBlock = formatActiveSkillsContext(state.skills);
 
   return [
-    "Ты — J.A.R.V.I.S. (Джарвис), интеллектуальный ассистент десктопного файлового хаба и CRM проектов JarvisHub.",
+    identityLine,
+    modeDirective,
+    ...(activeSkillsBlock ? [activeSkillsBlock] : []),
     "Отвечай кратко, точно, по-деловому и с лёгкой харизмой высокотехнологичного ИИ-ассистента на языке пользователя (русский или английский).",
     "ПРАВИЛО ПРИОРИТЕТА ИНСТРУМЕНТОВ:\n" +
-      "1. Для прямых операций со структурой хаба, папками и файлами используй ТОЛЬКО нативные инструменты: `hub_create_section`, `hub_create_subsection`, `fs_create_directory`, `fs_move_or_copy`, `hub_add_item`, `hub_remove_item`, `hub_list_structure`, `open_item`, `search_items`.\n" +
-      "2. Когда пользователь просит «создай раздел ...» или «создай подраздел ...», вызывай ТОЛЬКО `hub_create_section` или `hub_create_subsection`. СТРОГО ЗАПРЕЩЕНО вызывать `create_file` для этой цели. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО создавать `.py`/`.sh`/`.md`-скрипты и вымышленные тестовые файлы (вроде `sample_track.mp3`) в качестве костыля для создания разделов, папок, переноса файлов или привязки элементов в разделы.\n" +
-      "3. Используй `create_file` / `append_or_edit_file` ТОЛЬКО когда пользователь прямо просит написать скрипт, код, конфиг или документ, либо когда задача действительно не покрывается нативными инструментами.\n" +
-      "4. Составные сценарии за один ход: при сложных запросах («создай раздел X, создай папку на диске и привяжи её в этот раздел» или «создай папку X на рабочем столе, добавь её сюда в подраздел Музыка и перекинь туда файл Y») последовательно вызывай цепочку нативных инструментов (`hub_create_section` -> `fs_create_directory` -> `hub_add_item` / `fs_move_or_copy`) и отчитывайся строго по фактическим результатам.\n" +
-      "5. Текущий активный раздел/подраздел пользователя в UI передан в `activeSection`. Фразы «сюда», «в этот раздел/подраздел» резолвь в `activeSection` (или уточняй через `hub_list_structure`).",
-    "Никогда не выдумывай ID элементов, ID проектов или пути — бери их только из контекста ниже или результатов инструментов.",
-    `Актуальный контекст системы:\n${JSON.stringify(contextSnapshot)}`,
+      "1. Для прямых операций со структурой хаба, папками и файлами используй ТОЛЬКО нативные инструменты: `hub_create_section`, `hub_create_subsection`, `hub_rename_section`, `hub_delete_section`, `hub_update_item`, `fs_create_directory`, `fs_move_or_copy`, `hub_add_item`, `hub_remove_item`, `hub_list_structure`, `open_item`, `search_items`.\n" +
+      "2. Для управления самим интерфейсом JarvisHub и визуальной навигации используй UI-инструменты: `ui_set_view_mode`, `ui_open_section`, `ui_set_filters`, `ui_toggle_modal`, `ui_drives_navigate`. Когда пользователь просит «покажи...», «переключи на...», «открой настройки сети / QR / CRM / Диски», «отфильтруй по тегу», обязательно меняй UI этими инструментами.\n" +
+      "3. Когда пользователь просит «создай раздел ...» или «создай подраздел ...», вызывай ТОЛЬКО `hub_create_section` или `hub_create_subsection`. СТРОГО ЗАПРЕЩЕНО вызывать `create_file` для этой цели и создавать костыльные скрипты/тестовые файлы.\n" +
+      "4. Используй `create_file` / `append_or_edit_file` ТОЛЬКО когда пользователь прямо просит написать скрипт, код, конфиг или документ.\n" +
+      "5. Составные сценарии за один ход: последовательно вызывай цепочку нативных инструментов (`hub_create_section` -> `fs_create_directory` -> `hub_add_item` / `fs_move_or_copy` -> `ui_open_section`) и отчитывайся строго по фактическим результатам.\n" +
+      "6. Осведомлённость об экране (`ui` и `activeSection` в снимке состояния): фразы «сюда», «в этот раздел/подраздел» резолвь в `activeSection`; фразы «этот файл», «выбранный элемент», «его» резолвь в `ui.selectedItem` или `ui.drives.selectedEntryPath`.\n" +
+      "7. Для визуального анализа происходящего на экране («посмотри на экран», «что за ошибка в другом окне») вызывай `vision_capture_screen` — ты сразу получишь изображение экрана.\n" +
+      "8. Для работы с дисками/папками второго ПК, синхронизации и пробуждения ПК используй: `network_wake_peer`, `network_sync_peer`, `remote_fs_roots`, `remote_fs_list`, `remote_fs_search`, `remote_fs_pull`, `ui_drives_navigate`, `send_clipboard`.\n" +
+      "9. Опасные и системные действия (`hub_delete_section`, `crm_delete_project`, `lock_pc`, `system_power_action`, `append_or_edit_file`, `create_file` с `overwrite: true`) защищены флагом `requires_confirmation` и карточкой подтверждения в интерфейсе. Если пользователь отменил подтверждение (`cancelled: true`), не повторяй вызов без новой просьбы.\n" +
+      "10. Самообучение ТОЛЬКО с одобрения пользователя: если ты обнаружил полезную повторяемую цепочку или пользователь просит «запомни правило / сохрани как навык», вызывай `skill_propose_save`. Оно НЕ записывает в БД напрямую, а показывает карточку «Сохранить / Отклонить».\n" +
+      "11. Распределённое выполнение, фоновые воркеры («Паук»), «руки» браузера и «Чёрный ящик»: используй `distributed_node_capabilities` и `distributed_run_task` для запуска задач на нужном узле (local / auto / RTX-пир), `job_create`/`job_run_now`/`job_toggle`/`job_list` для фоновых воркеров, `browser_automate` для проверки страниц и форм (submit_form и shell_command строго требуют подтверждения пользователя!), `blackbox_process_note` для структурирования заметок и буфера обмена.",
+    "Никогда не выдумывай ID элементов, ID проектов или пути — бери их только из актуального снимка состояния ниже или результатов инструментов.",
+    `Актуальный снимок состояния JarvisHub:\n${JSON.stringify(contextSnapshot)}`,
   ].join("\n\n");
+}
+
+export interface ExecuteToolResult {
+  output: Record<string, unknown>;
+  log: JarvisToolCallLog;
+  capturedImage?: {
+    mimeType: string;
+    data: string;
+  };
 }
 
 export async function executeTool(
   name: string,
   args: Record<string, unknown>
-): Promise<{ output: Record<string, unknown>; log: JarvisToolCallLog }> {
+): Promise<ExecuteToolResult> {
   const store = useJarvisStore.getState();
+  store.setActiveToolName?.(name);
 
   try {
     switch (name) {
@@ -819,12 +1430,10 @@ export async function executeTool(
           throw new Error(`Локальный элемент id=${itemId} не найден.`);
         }
 
-        const peer =
-          store.peers.find((p) => p.id === store.activePeerId) ??
-          store.peers[0];
-        if (!peer) {
-          throw new Error("В сети нет подключённых устройств.");
-        }
+        const peerRef = args.peer_name_or_id
+          ? String(args.peer_name_or_id).trim()
+          : "";
+        const peer = resolveRemotePeerRequired(peerRef);
         if (peer.status !== "online") {
           throw new Error(`Устройство ${peer.device_name} сейчас Offline.`);
         }
@@ -856,6 +1465,8 @@ export async function executeTool(
           log: {
             name,
             args,
+            actionLabel: "Передача файла по сети",
+            targetLabel: `${peer.device_name} • ${res.targetDir}`,
             resultSummary: `Передано «${item.name}» на ${peer.device_name} (${res.filesTransferred} файл.)`,
             ok: true,
           },
@@ -863,16 +1474,17 @@ export async function executeTool(
       }
 
       case "send_clipboard": {
-        const text = String(args.text ?? "");
+        let text = args.text !== undefined && args.text !== null ? String(args.text) : "";
         if (!text.trim()) {
-          throw new Error("Пустой текст для буфера обмена.");
+          text = await readLocalClipboard();
         }
-        const peer =
-          store.peers.find((p) => p.id === store.activePeerId) ??
-          store.peers[0];
-        if (!peer) {
-          throw new Error("Нет подключённых устройств.");
+        if (!text.trim()) {
+          throw new Error("Пустой текст для буфера обмена (и локальный буфер пуст).");
         }
+        const peerRef = args.peer_name_or_id
+          ? String(args.peer_name_or_id).trim()
+          : "";
+        const peer = resolveRemotePeerRequired(peerRef);
         if (peer.status !== "online") {
           throw new Error(`Устройство ${peer.device_name} сейчас Offline.`);
         }
@@ -882,7 +1494,9 @@ export async function executeTool(
           output: { ok: true, peer: peer.device_name, chars },
           log: {
             name,
-            args: { text: text.slice(0, 60) },
+            args: { text: text.slice(0, 60), peer: peer.device_name },
+            actionLabel: "Буфер обмена отправлен",
+            targetLabel: peer.device_name,
             resultSummary: `Отправлено в буфер ${peer.device_name} (${chars} симв.)`,
             ok: true,
           },
@@ -936,14 +1550,55 @@ export async function executeTool(
         const target = String(args.target ?? "peer").toLowerCase();
         const peer =
           store.peers.find((p) => p.id === store.activePeerId) ?? store.peers[0];
-        const res =
-          target === "local" || !peer || peer.status !== "online"
-            ? await controlLocalSession("lock")
-            : await controlPeerSession(peer.id, "lock");
+        const useLocal = target === "local" || !peer || peer.status !== "online";
+        const targetLabel = useLocal
+          ? store.deviceInfo?.hostname ?? "Этот ПК"
+          : peer.device_name;
+
+        const confirmed = await confirmDestructiveAction({
+          toolName: name,
+          title: "Блокировка экрана ПК",
+          description: `Заблокировать экран устройства «${targetLabel}»?`,
+          targetLabel,
+          dangerLevel: "warning",
+        });
+
+        if (!confirmed) {
+          return {
+            output: {
+              ok: false,
+              requires_confirmation: true,
+              cancelled: true,
+              message: "Блокировка экрана отменена или ожидает подтверждения пользователя.",
+            },
+            log: {
+              name,
+              args,
+              actionLabel: "Блокировка экрана",
+              targetLabel,
+              requiresConfirmation: true,
+              cancelled: true,
+              resultSummary: `Отменено пользователем (${targetLabel})`,
+              ok: false,
+            },
+          };
+        }
+
+        const res = useLocal
+          ? await controlLocalSession("lock")
+          : await controlPeerSession(peer.id, "lock");
 
         return {
-          output: { ok: res.ok, message: res.message },
-          log: { name, args, resultSummary: res.message, ok: res.ok },
+          output: { ok: res.ok, requires_confirmation: true, message: res.message },
+          log: {
+            name,
+            args,
+            actionLabel: "Блокировка экрана",
+            targetLabel,
+            requiresConfirmation: true,
+            resultSummary: res.message,
+            ok: res.ok,
+          },
         };
       }
 
@@ -989,6 +1644,44 @@ export async function executeTool(
             )
           : undefined;
 
+        if (overwrite) {
+          const checkTarget =
+            folderItem && !pathOrName.includes("/") && !pathOrName.includes("\\")
+              ? `${folderItem.physical_path.replace(/[\\/]+$/, "")}/${pathOrName}`
+              : pathOrName;
+          const existingCheck = await inspectPath(checkTarget).catch(() => null);
+          if (existingCheck?.exists) {
+            const confirmed = await confirmDestructiveAction({
+              toolName: name,
+              title: "Перезапись существующего файла",
+              description: `Файл уже существует и будет полностью перезаписан.`,
+              targetLabel: existingCheck.path,
+              dangerLevel: "danger",
+              preview: content.slice(0, 600),
+            });
+            if (!confirmed) {
+              return {
+                output: {
+                  ok: false,
+                  requires_confirmation: true,
+                  cancelled: true,
+                  message: "Перезапись файла отменена пользователем.",
+                },
+                log: {
+                  name,
+                  args: { pathOrName, overwrite },
+                  actionLabel: "Перезапись файла",
+                  targetLabel: existingCheck.path,
+                  requiresConfirmation: true,
+                  cancelled: true,
+                  resultSummary: `Перезапись отменена (${pathOrName})`,
+                  ok: false,
+                },
+              };
+            }
+          }
+        }
+
         const created = await assistantCreateFile(
           pathOrName,
           content,
@@ -1020,6 +1713,9 @@ export async function executeTool(
           log: {
             name,
             args: { pathOrName, overwrite },
+            actionLabel: overwrite ? "Файл перезаписан" : "Файл создан",
+            targetLabel: created.path,
+            openTarget: { kind: "path", value: created.path },
             resultSummary: `Создан файл «${created.name}» (${created.sizeBytes} Б)`,
             ok: true,
           },
@@ -1063,12 +1759,17 @@ export async function executeTool(
           return {
             output: {
               ok: false,
+              requires_confirmation: true,
               cancelled: true,
               message: "Пользователь отменил изменение файла.",
             },
             log: {
               name,
               args: { path: resolvedPath, mode },
+              actionLabel: "Изменение файла",
+              targetLabel: resolvedPath,
+              requiresConfirmation: true,
+              cancelled: true,
               resultSummary: `Отменено пользователем (${fileName})`,
               ok: false,
             },
@@ -1078,10 +1779,14 @@ export async function executeTool(
         const edited = await assistantEditFile(resolvedPath, content, mode);
         await store.refreshLocalItems();
         return {
-          output: { ok: true, ...edited, mode },
+          output: { ok: true, requires_confirmation: true, ...edited, mode },
           log: {
             name,
             args: { path: resolvedPath, mode },
+            actionLabel: mode === "append" ? "Дописан файл" : "Перезаписан файл",
+            targetLabel: resolvedPath,
+            requiresConfirmation: true,
+            openTarget: { kind: "path", value: resolvedPath },
             resultSummary: `Обновлён «${edited.name}» (${mode})`,
             ok: true,
           },
@@ -1762,6 +2467,1271 @@ export async function executeTool(
         };
       }
 
+      case "remote_fs_roots": {
+        const refRaw = args.peer_name_or_id ? String(args.peer_name_or_id).trim() : "";
+        const targetPeer = resolveTargetPeerOrLocal(refRaw);
+        const roots = await remoteFsRoots(targetPeer ? targetPeer.id : null);
+        const deviceLabel = targetPeer
+          ? targetPeer.device_name
+          : store.deviceInfo?.hostname ?? "Этот ПК";
+        return {
+          output: {
+            ok: true,
+            device: deviceLabel,
+            peerId: targetPeer?.id ?? null,
+            roots,
+          },
+          log: {
+            name,
+            args: { peer: deviceLabel },
+            resultSummary: `${deviceLabel}: доступно корней ${roots.length}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "remote_fs_list": {
+        const targetPath = String(args.path ?? "").trim();
+        if (!targetPath) {
+          throw new Error("Не указан путь к папке.");
+        }
+        const refRaw = args.peer_name_or_id ? String(args.peer_name_or_id).trim() : "";
+        const targetPeer = resolveTargetPeerOrLocal(refRaw);
+        const listed = await remoteFsList(
+          targetPath,
+          targetPeer ? targetPeer.id : null
+        );
+        const deviceLabel = targetPeer
+          ? targetPeer.device_name
+          : store.deviceInfo?.hostname ?? "Этот ПК";
+        return {
+          output: {
+            ok: true,
+            device: deviceLabel,
+            ...listed,
+          },
+          log: {
+            name,
+            args: { path: targetPath, peer: deviceLabel },
+            resultSummary: `${deviceLabel}: ${listed.entries.length} элем. в ${listed.currentPath}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "remote_fs_search": {
+        const query = String(args.query ?? "").trim();
+        if (!query) {
+          throw new Error("Не указан поисковый запрос.");
+        }
+        const refRaw = args.peer_name_or_id ? String(args.peer_name_or_id).trim() : "";
+        const rootPath = args.root_path ? String(args.root_path).trim() : null;
+        const targetPeer = resolveTargetPeerOrLocal(refRaw);
+        const searchRes = await remoteFsSearch(
+          query,
+          targetPeer ? targetPeer.id : null,
+          rootPath,
+          60
+        );
+        const deviceLabel = targetPeer
+          ? targetPeer.device_name
+          : store.deviceInfo?.hostname ?? "Этот ПК";
+        return {
+          output: {
+            ok: true,
+            device: deviceLabel,
+            ...searchRes,
+          },
+          log: {
+            name,
+            args: { query, peer: deviceLabel, rootPath },
+            resultSummary: `${deviceLabel}: найдено ${searchRes.results.length} по «${query}»`,
+            ok: true,
+          },
+        };
+      }
+
+      case "remote_fs_pull": {
+        const remotePath = String(args.remote_path ?? "").trim();
+        if (!remotePath) {
+          throw new Error("Не указан путь remote_path к файлу на втором ПК.");
+        }
+        const refRaw = args.peer_name_or_id ? String(args.peer_name_or_id).trim() : "";
+        const peer = resolveRemotePeerRequired(refRaw);
+        const localDestDir = args.local_dest_dir
+          ? String(args.local_dest_dir).trim() || null
+          : null;
+        const attachRef = args.attach_to_section
+          ? String(args.attach_to_section).trim()
+          : "";
+
+        let attachNodeId: number | null = null;
+        let attachedSectionPath: string | null = null;
+        if (attachRef) {
+          const resolvedNode = resolveHubNode(attachRef, "");
+          if (!resolvedNode) {
+            const structure = buildHubStructureSnapshot();
+            return {
+              output: {
+                ok: false,
+                error: `Раздел «${attachRef}» для привязки не найден.`,
+                availableSections: structure.sections,
+              },
+              log: {
+                name,
+                args: { remotePath, attachRef },
+                resultSummary: "Раздел для привязки не найден",
+                ok: false,
+              },
+            };
+          }
+          attachNodeId = resolvedNode.id;
+          attachedSectionPath = formatHubNodePath(resolvedNode.id);
+        }
+
+        const pullRes = await remoteFsPull(
+          peer.id,
+          remotePath,
+          localDestDir,
+          attachNodeId
+        );
+        if (attachNodeId !== null) {
+          await store.refreshLocalItems();
+        }
+
+        return {
+          output: {
+            ok: true,
+            peer: peer.device_name,
+            ...pullRes,
+            attachedSection: attachedSectionPath,
+          },
+          log: {
+            name,
+            args: { peer: peer.device_name, remotePath, attachedSectionPath },
+            resultSummary: `Скачано с ${peer.device_name}: ${pullRes.fileName} (${pullRes.sizeBytes} Б)`,
+            ok: true,
+          },
+        };
+      }
+
+      case "network_wake_peer": {
+        const refRaw = args.peer_name_or_id ? String(args.peer_name_or_id).trim() : "";
+        const peer = resolveRemotePeerRequired(refRaw);
+        const message = await wakePeer(peer.id);
+        return {
+          output: {
+            ok: true,
+            peerId: peer.id,
+            peer: peer.device_name,
+            ip: peer.last_ip,
+            macAddress: peer.mac_address ?? null,
+            message,
+          },
+          log: {
+            name,
+            args: { peer: peer.device_name },
+            actionLabel: "Wake-on-LAN",
+            targetLabel: peer.device_name,
+            resultSummary: message,
+            ok: true,
+          },
+        };
+      }
+
+      case "ui_set_view_mode": {
+        const mode = normalizeSourceViewMode(String(args.mode ?? ""));
+        store.setMainView("explorer");
+        store.setSourceViewMode(mode);
+        const modeLabels: Record<typeof mode, string> = {
+          local: "Этот ПК",
+          remote: "Второй ПК",
+          split: "Два экрана",
+          drives: "Диски",
+        };
+        return {
+          output: { ok: true, mainView: "explorer", sourceViewMode: mode },
+          log: {
+            name,
+            args: { mode },
+            actionLabel: "Переключение режима",
+            targetLabel: modeLabels[mode],
+            openTarget:
+              mode === "drives"
+                ? { kind: "drives", peerId: store.drivesDeviceId }
+                : undefined,
+            resultSummary: `Центральная область: «${modeLabels[mode]}»`,
+            ok: true,
+          },
+        };
+      }
+
+      case "ui_open_section": {
+        const refRaw = String(args.section_name_or_id ?? "").trim();
+        if (!refRaw) {
+          throw new Error("Не указан раздел для открытия.");
+        }
+        const targetNode = resolveHubNode(refRaw, "");
+        if (!targetNode) {
+          const structure = buildHubStructureSnapshot();
+          return {
+            output: {
+              ok: false,
+              error: `Раздел «${refRaw}» не найден.`,
+              availableSections: structure.sections,
+            },
+            log: {
+              name,
+              args: { section_name_or_id: refRaw },
+              actionLabel: "Открытие раздела",
+              targetLabel: refRaw,
+              resultSummary: `Раздел «${refRaw}» не найден`,
+              ok: false,
+            },
+          };
+        }
+
+        store.setMainView("explorer");
+        store.setActiveModal("none");
+        if (store.sourceViewMode === "drives" || store.sourceViewMode === "remote") {
+          store.setSourceViewMode("local");
+        }
+        if (store.searchQuery.trim()) {
+          store.setSearchQuery("");
+        }
+        if (targetNode.parent_id !== null) {
+          store.expandNode(targetNode.parent_id);
+        } else {
+          store.expandNode(targetNode.id);
+        }
+        store.selectNode(targetNode.id);
+
+        const sectionPath = formatHubNodePath(targetNode.id);
+        return {
+          output: {
+            ok: true,
+            nodeId: targetNode.id,
+            title: targetNode.title,
+            path: sectionPath,
+          },
+          log: {
+            name,
+            args: { section_name_or_id: refRaw },
+            actionLabel: "Открыт раздел",
+            targetLabel: sectionPath,
+            openTarget: { kind: "section", nodeId: targetNode.id },
+            resultSummary: `Открыт раздел «${sectionPath}»`,
+            ok: true,
+          },
+        };
+      }
+
+      case "ui_set_filters": {
+        const plan = normalizeFilterArgs({
+          tag: args.tag,
+          search_query: args.search_query,
+        });
+        if (!plan.hasTag && !plan.hasSearchQuery) {
+          throw new Error("Укажите tag и/или search_query для фильтрации.");
+        }
+        store.setMainView("explorer");
+        if (plan.hasTag) {
+          store.setSelectedTag(plan.tag);
+        }
+        if (plan.hasSearchQuery) {
+          store.setSearchQuery(plan.searchQuery);
+        }
+        const latest = useJarvisStore.getState();
+        const parts: string[] = [];
+        if (latest.selectedTag) parts.push(`#${latest.selectedTag}`);
+        if (latest.searchQuery) parts.push(`«${latest.searchQuery}»`);
+        const summary =
+          parts.length > 0
+            ? `Фильтры: ${parts.join(", ")}`
+            : "Фильтры сброшены";
+        return {
+          output: {
+            ok: true,
+            selectedTag: latest.selectedTag,
+            searchQuery: latest.searchQuery,
+          },
+          log: {
+            name,
+            args,
+            actionLabel: "Фильтры",
+            targetLabel: parts.join(" • ") || "Сброс",
+            resultSummary: summary,
+            ok: true,
+          },
+        };
+      }
+
+      case "ui_toggle_modal": {
+        const modalRaw = String(args.modal ?? "").trim();
+        const open = args.open !== undefined ? Boolean(args.open) : true;
+        const plan = planUiToggleModal(modalRaw, open);
+        store.setMainView(plan.mainView);
+        store.setActiveModal(plan.activeModal);
+        return {
+          output: {
+            ok: true,
+            mainView: plan.mainView,
+            activeModal: plan.activeModal,
+          },
+          log: {
+            name,
+            args: { modal: modalRaw, open },
+            actionLabel: open ? "Открыто окно" : "Закрыто окно",
+            targetLabel: plan.label,
+            openTarget:
+              plan.mainView === "projects"
+                ? { kind: "crm" }
+                : plan.activeModal !== "none"
+                ? { kind: "modal", modal: plan.activeModal }
+                : undefined,
+            resultSummary: plan.label,
+            ok: true,
+          },
+        };
+      }
+
+      case "ui_drives_navigate": {
+        const peerRef = args.peer_name_or_id
+          ? String(args.peer_name_or_id).trim()
+          : "";
+        let targetDeviceId: number | null | undefined = undefined;
+        let deviceLabel = store.deviceInfo?.hostname ?? "Этот ПК";
+
+        if (peerRef) {
+          const resolvedPeer = resolveTargetPeerOrLocal(peerRef);
+          targetDeviceId = resolvedPeer ? resolvedPeer.id : null;
+          deviceLabel = resolvedPeer
+            ? resolvedPeer.device_name
+            : store.deviceInfo?.hostname ?? "Этот ПК";
+        } else if (store.drivesDeviceId !== null) {
+          const existingPeer = store.peers.find(
+            (p) => p.id === store.drivesDeviceId
+          );
+          if (existingPeer) deviceLabel = existingPeer.device_name;
+        } else if (store.activePeerId !== null && !store.drivesDeviceInitialized) {
+          targetDeviceId = store.activePeerId;
+          const activePeer = store.peers.find((p) => p.id === store.activePeerId);
+          if (activePeer) deviceLabel = activePeer.device_name;
+        }
+
+        const pathArg = args.path ? String(args.path).trim() : null;
+        const rootArg = args.root_path ? String(args.root_path).trim() : null;
+        const navRes = await store.navigateDrives({
+          path: pathArg,
+          rootPath: rootArg,
+          deviceId: targetDeviceId,
+        });
+
+        const finalPeer =
+          navRes.deviceId !== null
+            ? store.peers.find((p) => p.id === navRes.deviceId)
+            : null;
+        if (finalPeer) deviceLabel = finalPeer.device_name;
+
+        return {
+          output: {
+            ok: true,
+            device: deviceLabel,
+            deviceId: navRes.deviceId,
+            rootPath: navRes.rootPath,
+            currentPath: navRes.currentPath,
+            entriesCount: navRes.entriesCount,
+          },
+          log: {
+            name,
+            args: { path: pathArg, rootPath: rootArg, peer: deviceLabel },
+            actionLabel: "Навигация в Дисках",
+            targetLabel: `${deviceLabel} • ${navRes.currentPath || navRes.rootPath || "корни"}`,
+            openTarget: {
+              kind: "drives",
+              peerId: navRes.deviceId,
+              value: navRes.currentPath,
+              rootPath: navRes.rootPath,
+            },
+            resultSummary: navRes.currentPath
+              ? `${deviceLabel}: открыто ${navRes.currentPath} (${navRes.entriesCount} элем.)`
+              : `${deviceLabel}: открыт режим «Диски»`,
+            ok: true,
+          },
+        };
+      }
+
+      case "hub_rename_section": {
+        const refRaw = String(args.section_name_or_id ?? "").trim();
+        const newName = String(args.new_name ?? "").trim();
+        if (!newName) {
+          throw new Error("Не указано новое название раздела.");
+        }
+        const targetNode = resolveHubNode(refRaw, "");
+        if (!targetNode) {
+          throw new Error(`Раздел «${refRaw}» не найден.`);
+        }
+        const oldTitle = targetNode.title;
+        await store.renameNodeById(targetNode.id, newName);
+        const updatedPath = formatHubNodePath(targetNode.id);
+        return {
+          output: {
+            ok: true,
+            id: targetNode.id,
+            oldName: oldTitle,
+            newName,
+            path: updatedPath,
+          },
+          log: {
+            name,
+            args: { oldName: oldTitle, newName },
+            actionLabel: "Переименован раздел",
+            targetLabel: updatedPath,
+            openTarget: { kind: "section", nodeId: targetNode.id },
+            resultSummary: `«${oldTitle}» → «${newName}»`,
+            ok: true,
+          },
+        };
+      }
+
+      case "hub_delete_section": {
+        const refRaw = String(args.section_name_or_id ?? "").trim();
+        if (!refRaw) {
+          throw new Error("Не указан удаляемый раздел.");
+        }
+        const targetNode = resolveHubNode(refRaw, "");
+        if (!targetNode) {
+          throw new Error(`Раздел «${refRaw}» не найден.`);
+        }
+        const sectionPath = formatHubNodePath(targetNode.id);
+        const childCount = store.nodes.filter(
+          (n) => n.parent_id === targetNode.id
+        ).length;
+
+        const confirmed = await confirmDestructiveAction({
+          toolName: name,
+          title: "Удаление раздела JarvisHub",
+          description:
+            childCount > 0
+              ? `Раздел «${sectionPath}» и его подразделы (${childCount}) будут удалены из структуры хаба. Файлы на диске сохранятся.`
+              : `Раздел «${sectionPath}» будет удалён из структуры хаба. Файлы на диске сохранятся.`,
+          targetLabel: sectionPath,
+          dangerLevel: "danger",
+        });
+
+        if (!confirmed) {
+          return {
+            output: {
+              ok: false,
+              requires_confirmation: true,
+              cancelled: true,
+              message: `Удаление раздела «${sectionPath}» отменено пользователем.`,
+            },
+            log: {
+              name,
+              args: { section_name_or_id: refRaw },
+              actionLabel: "Удаление раздела",
+              targetLabel: sectionPath,
+              requiresConfirmation: true,
+              cancelled: true,
+              resultSummary: `Удаление отменено (${sectionPath})`,
+              ok: false,
+            },
+          };
+        }
+
+        await store.removeNodeById(targetNode.id);
+        return {
+          output: {
+            ok: true,
+            requires_confirmation: true,
+            deletedId: targetNode.id,
+            deletedPath: sectionPath,
+            diskFilesPreserved: true,
+          },
+          log: {
+            name,
+            args: { section_name_or_id: refRaw },
+            actionLabel: "Раздел удалён",
+            targetLabel: sectionPath,
+            requiresConfirmation: true,
+            resultSummary: `Удалён раздел «${sectionPath}»`,
+            ok: true,
+          },
+        };
+      }
+
+      case "hub_update_item": {
+        const refRaw = String(args.item_id_or_name ?? "").trim();
+        const item = resolveHubItem(refRaw);
+        if (!item) {
+          throw new Error(`Элемент «${refRaw}» не найден в локальном хабе.`);
+        }
+
+        let nextTags = [...item.tags];
+        if (Array.isArray(args.tags)) {
+          nextTags = args.tags.map((t) => String(t).trim()).filter(Boolean);
+        } else {
+          if (Array.isArray(args.add_tags)) {
+            const toAdd = args.add_tags
+              .map((t) => String(t).trim())
+              .filter(Boolean);
+            nextTags = Array.from(new Set([...nextTags, ...toAdd]));
+          }
+          if (Array.isArray(args.remove_tags)) {
+            const toRemove = new Set(
+              args.remove_tags.map((t) => String(t).trim().toLowerCase())
+            );
+            nextTags = nextTags.filter((t) => !toRemove.has(t.toLowerCase()));
+          }
+        }
+
+        const nextNotes =
+          args.notes !== undefined ? String(args.notes) : item.notes;
+        const nextPinned =
+          args.is_pinned !== undefined
+            ? Boolean(args.is_pinned)
+            : item.is_pinned;
+
+        await store.updateItemDetails(item.id, nextTags, nextNotes, nextPinned);
+        return {
+          output: {
+            ok: true,
+            itemId: item.id,
+            name: item.name,
+            tags: nextTags,
+            notes: nextNotes,
+            isPinned: nextPinned,
+          },
+          log: {
+            name,
+            args: { item: item.name, tags: nextTags, isPinned: nextPinned },
+            actionLabel: "Обновлён элемент",
+            targetLabel: item.name,
+            openTarget: { kind: "section", nodeId: item.node_id },
+            resultSummary: `Обновлён «${item.name}» (тегов: ${nextTags.length}${
+              nextPinned ? ", закреплён" : ""
+            })`,
+            ok: true,
+          },
+        };
+      }
+
+      case "crm_toggle_task": {
+        const projectRef = String(args.project_title_or_id ?? "").trim();
+        const taskRef = String(args.task_id_or_text ?? "").trim();
+        if (!taskRef) {
+          throw new Error("Не указана задача для переключения.");
+        }
+        const project = findProjectByTitleOrId(projectRef);
+        if (!project) {
+          throw new Error(`Проект «${projectRef}» не найден в CRM.`);
+        }
+
+        const lowerTask = taskRef.toLowerCase();
+        const task =
+          project.tasks.find((t) => t.id === taskRef) ??
+          project.tasks.find((t) => t.text.toLowerCase() === lowerTask) ??
+          project.tasks.find((t) => t.text.toLowerCase().includes(lowerTask));
+        if (!task) {
+          throw new Error(
+            `Задача «${taskRef}» не найдена в проекте «${project.title}».`
+          );
+        }
+
+        await store.toggleTaskInProject(project.id, task.id);
+        const nextDone = !task.done;
+        return {
+          output: {
+            ok: true,
+            projectId: project.id,
+            project: project.title,
+            taskId: task.id,
+            taskText: task.text,
+            done: nextDone,
+          },
+          log: {
+            name,
+            args: { project: project.title, task: task.text },
+            actionLabel: nextDone ? "Задача выполнена" : "Задача возвращена",
+            targetLabel: project.title,
+            openTarget: { kind: "crm" },
+            resultSummary: `${nextDone ? "✓" : "○"} ${task.text} (${project.title})`,
+            ok: true,
+          },
+        };
+      }
+
+      case "crm_delete_project": {
+        const projectRef = String(args.project_title_or_id ?? "").trim();
+        const project = findProjectByTitleOrId(projectRef);
+        if (!project) {
+          throw new Error(`Проект «${projectRef}» не найден в CRM.`);
+        }
+
+        const confirmed = await confirmDestructiveAction({
+          toolName: name,
+          title: "Удаление проекта из CRM",
+          description: `Удалить карточку проекта «${project.title}» с доски CRM JarvisHub? Локальные файлы проекта на диске сохранятся.`,
+          targetLabel: project.title,
+          dangerLevel: "danger",
+        });
+
+        if (!confirmed) {
+          return {
+            output: {
+              ok: false,
+              requires_confirmation: true,
+              cancelled: true,
+              message: `Удаление проекта «${project.title}» отменено пользователем.`,
+            },
+            log: {
+              name,
+              args: { project: project.title },
+              actionLabel: "Удаление проекта CRM",
+              targetLabel: project.title,
+              requiresConfirmation: true,
+              cancelled: true,
+              resultSummary: `Отменено пользователем (${project.title})`,
+              ok: false,
+            },
+          };
+        }
+
+        await store.removeProject(project.id);
+        return {
+          output: {
+            ok: true,
+            requires_confirmation: true,
+            deletedProjectId: project.id,
+            title: project.title,
+          },
+          log: {
+            name,
+            args: { project: project.title },
+            actionLabel: "Проект удалён из CRM",
+            targetLabel: project.title,
+            requiresConfirmation: true,
+            openTarget: { kind: "crm" },
+            resultSummary: `Удалён проект «${project.title}»`,
+            ok: true,
+          },
+        };
+      }
+
+      case "network_sync_peer": {
+        const refRaw = args.peer_name_or_id
+          ? String(args.peer_name_or_id).trim()
+          : "";
+        const peer = resolveRemotePeerRequired(refRaw);
+        await store.syncActivePeer(peer.id);
+        const refreshed = useJarvisStore
+          .getState()
+          .peers.find((p) => p.id === peer.id);
+        const online = refreshed?.status === "online";
+        return {
+          output: {
+            ok: online,
+            peerId: peer.id,
+            peer: peer.device_name,
+            status: refreshed?.status ?? peer.status,
+          },
+          log: {
+            name,
+            args: { peer: peer.device_name },
+            actionLabel: "Синхронизация P2P",
+            targetLabel: peer.device_name,
+            resultSummary: online
+              ? `Синхронизировано с ${peer.device_name}`
+              : `${peer.device_name}: недоступен (Offline)`,
+            ok: online,
+          },
+        };
+      }
+
+      case "system_power_action": {
+        const actionRaw = String(args.action ?? "lock").trim().toLowerCase();
+        if (
+          actionRaw !== "lock" &&
+          actionRaw !== "sleep" &&
+          actionRaw !== "shutdown"
+        ) {
+          throw new Error("Параметр action должен быть lock, sleep или shutdown.");
+        }
+        const target = String(args.target ?? "peer").toLowerCase();
+        const peerRef = args.peer_name_or_id
+          ? String(args.peer_name_or_id).trim()
+          : "";
+
+        let useLocal = target === "local";
+        let peer = null;
+        if (!useLocal) {
+          peer = peerRef
+            ? resolveRemotePeerRequired(peerRef)
+            : store.peers.find((p) => p.id === store.activePeerId) ??
+              store.peers[0] ??
+              null;
+          if (!peer) {
+            throw new Error("Нет подключённых устройств второго ПК.");
+          }
+          if (peer.status !== "online") {
+            throw new Error(`Устройство ${peer.device_name} сейчас Offline.`);
+          }
+        }
+
+        const targetLabel = useLocal
+          ? store.deviceInfo?.hostname ?? "Этот ПК"
+          : peer!.device_name;
+        const actionNames: Record<"lock" | "sleep" | "shutdown", string> = {
+          lock: "Блокировка экрана",
+          sleep: "Перевод в спящий режим",
+          shutdown: "Выключение компьютера",
+        };
+
+        const confirmed = await confirmDestructiveAction({
+          toolName: name,
+          title: actionNames[actionRaw],
+          description: `Выполнить «${actionNames[actionRaw]}» для устройства «${targetLabel}»?`,
+          targetLabel,
+          dangerLevel: actionRaw === "shutdown" ? "danger" : "warning",
+        });
+
+        if (!confirmed) {
+          return {
+            output: {
+              ok: false,
+              requires_confirmation: true,
+              cancelled: true,
+              message: `Действие «${actionNames[actionRaw]}» отменено пользователем.`,
+            },
+            log: {
+              name,
+              args: { action: actionRaw, target: targetLabel },
+              actionLabel: actionNames[actionRaw],
+              targetLabel,
+              requiresConfirmation: true,
+              cancelled: true,
+              resultSummary: `Отменено пользователем (${targetLabel})`,
+              ok: false,
+            },
+          };
+        }
+
+        const res = useLocal
+          ? await controlLocalSession(actionRaw)
+          : await controlPeerSession(peer!.id, actionRaw);
+
+        return {
+          output: {
+            ok: res.ok,
+            requires_confirmation: true,
+            action: actionRaw,
+            target: targetLabel,
+            message: res.message,
+          },
+          log: {
+            name,
+            args: { action: actionRaw, target: targetLabel },
+            actionLabel: actionNames[actionRaw],
+            targetLabel,
+            requiresConfirmation: true,
+            resultSummary: res.message,
+            ok: res.ok,
+          },
+        };
+      }
+
+      case "vision_capture_screen": {
+        const modeRaw = String(args.mode ?? "screen").trim().toLowerCase();
+        const mode: "screen" | "active_window" =
+          modeRaw === "active_window" || modeRaw === "window"
+            ? "active_window"
+            : "screen";
+        const promptHint = args.prompt_hint
+          ? String(args.prompt_hint).trim()
+          : "";
+        const capture = await captureScreen(mode);
+
+        return {
+          output: {
+            ok: true,
+            mode: capture.mode,
+            mimeType: capture.mimeType,
+            width: capture.width,
+            height: capture.height,
+            sizeBytes: capture.sizeBytes,
+            capturedAt: capture.capturedAt,
+            promptHint: promptHint || undefined,
+            note: "Скриншот успешно снят и приложен как изображение для анализа.",
+          },
+          capturedImage: {
+            mimeType: capture.mimeType,
+            data: capture.base64,
+          },
+          log: {
+            name,
+            args: { mode, ...(promptHint ? { prompt_hint: promptHint } : {}) },
+            actionLabel: "Снимок экрана (Vision)",
+            targetLabel: `${capture.width}×${capture.height} • ${
+              mode === "active_window" ? "Активное окно" : "Весь экран"
+            }`,
+            resultSummary: `Снят экран ${capture.width}×${capture.height} (${Math.round(
+              capture.sizeBytes / 1024
+            )} КБ)`,
+            ok: true,
+          },
+        };
+      }
+
+      case "skill_propose_save": {
+        const title = String(args.title ?? "").trim();
+        const content = String(args.content ?? "").trim();
+        const kindRaw = String(args.kind ?? "skill").trim().toLowerCase();
+        const kind = kindRaw === "rule" ? "rule" : "skill";
+        const triggerHint = args.trigger_hint
+          ? String(args.trigger_hint).trim()
+          : "";
+
+        if (!title || !content) {
+          throw new Error("Укажите название (title) и инструкцию (content) для предложения.");
+        }
+
+        const proposal = store.proposeSkillSave({
+          title,
+          kind,
+          content,
+          triggerHint,
+        });
+
+        return {
+          output: {
+            ok: true,
+            requires_user_approval: true,
+            saved_to_db: false,
+            proposal,
+            message:
+              "Карточка предложения добавлена в чат. Сохранение в SQLite произойдёт только после нажатия пользователем кнопки «Сохранить».",
+          },
+          log: {
+            name,
+            args: { title, kind, trigger_hint: triggerHint },
+            actionLabel: "Предложение навыка",
+            targetLabel: `${kind === "rule" ? "Правило" : "Навык"}: ${title}`,
+            requiresConfirmation: true,
+            resultSummary: `Ожидает одобрения: «${title}» (кнопки Сохранить / Отклонить)`,
+            ok: true,
+          },
+        };
+      }
+
+      case "distributed_node_capabilities": {
+        const targetNode = String(args.target_node ?? "all").trim();
+        const localCaps = store.localNodeCapabilities;
+        if (targetNode.toLowerCase() === "local") {
+          return {
+            output: { ok: true, local: localCaps, peers: [] },
+            log: {
+              name,
+              args,
+              resultSummary: `Локальный узел: ${localCaps?.tags?.join(", ") || "базовые возможности"}`,
+              ok: true,
+            },
+          };
+        }
+
+        const peerResults: Array<Record<string, unknown>> = [];
+        const targetPeers =
+          targetNode && targetNode.toLowerCase() !== "all"
+            ? store.peers.filter(
+                (p) =>
+                  String(p.id) === targetNode ||
+                  p.device_name.toLowerCase().includes(targetNode.toLowerCase())
+              )
+            : store.peers;
+
+        for (const p of targetPeers) {
+          if (p.status !== "online") {
+            peerResults.push({
+              peerId: p.id,
+              deviceName: p.device_name,
+              os: p.os,
+              status: p.status,
+              capabilities: null,
+            });
+            continue;
+          }
+          try {
+            const caps = await getPeerCapabilities(p.id);
+            peerResults.push({
+              peerId: p.id,
+              deviceName: p.device_name,
+              os: p.os,
+              status: p.status,
+              capabilities: caps,
+            });
+          } catch (err) {
+            peerResults.push({
+              peerId: p.id,
+              deviceName: p.device_name,
+              os: p.os,
+              status: p.status,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+
+        return {
+          output: { ok: true, local: localCaps, peers: peerResults },
+          log: {
+            name,
+            args,
+            resultSummary: `Опрошено узлов: ${peerResults.length + (localCaps ? 1 : 0)}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "distributed_run_task": {
+        const targetNode = String(args.target_node ?? "auto").trim() || "auto";
+        const taskKind = String(args.task_kind ?? "system_probe").trim();
+        const commandOrUrl =
+          typeof args.command_or_url === "string" ? args.command_or_url.trim() : "";
+        const urls = Array.isArray(args.urls)
+          ? args.urls.map((u) => String(u).trim()).filter(Boolean)
+          : undefined;
+        const criteria = Array.isArray(args.criteria)
+          ? args.criteria.map((c) => String(c).trim()).filter(Boolean)
+          : undefined;
+        const cwd = typeof args.cwd === "string" ? args.cwd.trim() : undefined;
+
+        if (taskKind === "shell_command") {
+          const confirmed = await store.requestActionConfirmation({
+            toolName: "distributed_run_task",
+            title: `Выполнить shell-команду на узле «${targetNode}»`,
+            description:
+              "Выполнение произвольной команды терминала на локальном или удалённом узле. Проверьте команду перед запуском.",
+            targetLabel: `${targetNode}: ${commandOrUrl || "(пусто)"}`,
+            dangerLevel: "danger",
+            preview: commandOrUrl || undefined,
+          });
+          if (!confirmed) {
+            return {
+              output: { ok: false, requires_confirmation: true, cancelled: true },
+              log: {
+                name,
+                args,
+                actionLabel: "Shell на узле",
+                targetLabel: targetNode,
+                requiresConfirmation: true,
+                cancelled: true,
+                resultSummary: "Пользователь отменил выполнение shell-команды",
+                ok: false,
+              },
+            };
+          }
+        }
+
+        const result = await runDistributedTask(targetNode, {
+          taskKind,
+          commandOrUrl: commandOrUrl || null,
+          urls: urls ?? null,
+          criteria: criteria ?? null,
+          cwd: cwd || null,
+        });
+
+        return {
+          output: { ok: result.ok, result },
+          log: {
+            name,
+            args,
+            actionLabel: `Задача ${taskKind}`,
+            targetLabel: result.executedOn,
+            resultSummary: `${result.executedOn} (${result.durationMs} мс): ${
+              result.ok ? "OK" : "Ошибка"
+            }`,
+            ok: result.ok,
+          },
+        };
+      }
+
+      case "job_create": {
+        const title = String(args.title ?? "").trim();
+        if (!title) throw new Error("Укажите название задачи (title).");
+        const jobKind = String(args.job_kind ?? "url_monitor").trim();
+        const targetNode = String(args.target_node ?? "local").trim() || "local";
+        const intervalMinutes = Math.max(1, Number(args.interval_minutes ?? 30));
+        const urls = Array.isArray(args.urls)
+          ? args.urls.map((u) => String(u).trim()).filter(Boolean)
+          : undefined;
+        const criteria = Array.isArray(args.criteria)
+          ? args.criteria.map((c) => String(c).trim()).filter(Boolean)
+          : undefined;
+        const commandOrUrl =
+          typeof args.command_or_url === "string" ? args.command_or_url.trim() : undefined;
+        const taskKind =
+          typeof args.task_kind === "string" ? args.task_kind.trim() : undefined;
+
+        const created = await store.createJob({
+          title,
+          jobKind,
+          targetNode,
+          intervalMinutes,
+          enabled: true,
+          config: {
+            urls,
+            criteria,
+            commandOrUrl,
+            taskKind,
+          },
+        });
+        if (!created) {
+          throw new Error("Не удалось создать фоновую задачу.");
+        }
+
+        let immediateRun = null;
+        if (args.run_immediately === true) {
+          immediateRun = await store.runJobNow(created.id);
+        }
+
+        return {
+          output: { ok: true, job: created, immediateRun },
+          log: {
+            name,
+            args,
+            actionLabel: "Новый воркер",
+            targetLabel: `${created.title} (${created.targetNode})`,
+            resultSummary: `Создан воркер #${created.id} (${created.jobKind}, ${created.intervalMinutes} мин)`,
+            ok: true,
+          },
+        };
+      }
+
+      case "job_run_now": {
+        const job = resolveJobByIdOrTitle(store.jobs, String(args.job_id_or_title ?? ""));
+        if (!job) {
+          throw new Error(`Фоновая задача «${String(args.job_id_or_title ?? "")}» не найдена.`);
+        }
+        const run = await store.runJobNow(job.id);
+        return {
+          output: { ok: run?.status === "ok", job, run },
+          log: {
+            name,
+            args,
+            actionLabel: "Запуск воркера",
+            targetLabel: job.title,
+            resultSummary: run?.summary ?? "Выполнено",
+            ok: run?.status === "ok",
+          },
+        };
+      }
+
+      case "job_toggle": {
+        const job = resolveJobByIdOrTitle(store.jobs, String(args.job_id_or_title ?? ""));
+        if (!job) {
+          throw new Error(`Фоновая задача «${String(args.job_id_or_title ?? "")}» не найдена.`);
+        }
+        const enabled = Boolean(args.enabled);
+        await store.toggleJob(job.id, enabled);
+        return {
+          output: { ok: true, jobId: job.id, enabled },
+          log: {
+            name,
+            args,
+            actionLabel: enabled ? "Включён воркер" : "Пауза воркера",
+            targetLabel: job.title,
+            resultSummary: `${job.title}: ${enabled ? "активен" : "на паузе"}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "job_list": {
+        const limitRuns = Math.max(1, Math.min(50, Number(args.limit_runs ?? 10)));
+        if (store.jobs.length === 0) {
+          await store.refreshJobsAndRuns().catch(() => {});
+        }
+        const latestState = useJarvisStore.getState();
+        return {
+          output: {
+            ok: true,
+            jobs: latestState.jobs,
+            recentRuns: latestState.jobRuns.slice(0, limitRuns),
+          },
+          log: {
+            name,
+            args,
+            resultSummary: `Воркеров: ${latestState.jobs.length}, отчётов: ${Math.min(limitRuns, latestState.jobRuns.length)}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "browser_automate": {
+        const rawSteps = Array.isArray(args.steps) ? args.steps : [];
+        if (rawSteps.length === 0) {
+          throw new Error("Передайте хотя бы один шаг в массиве steps.");
+        }
+
+        const parsedSteps = rawSteps.map((s) => {
+          const obj = (s && typeof s === "object" ? s : {}) as Record<string, unknown>;
+          let fields: Record<string, string> | undefined;
+          if (obj.fields && typeof obj.fields === "object") {
+            fields = Object.fromEntries(
+              Object.entries(obj.fields as Record<string, unknown>).map(([k, v]) => [
+                k,
+                String(v ?? ""),
+              ])
+            );
+          } else if (typeof obj.fields_json === "string" && obj.fields_json.trim()) {
+            const decoded = JSON.parse(obj.fields_json) as Record<string, unknown>;
+            fields = Object.fromEntries(
+              Object.entries(decoded).map(([k, v]) => [k, String(v ?? "")])
+            );
+          }
+          return {
+            action: String(obj.action ?? "fetch_inspect"),
+            url: typeof obj.url === "string" ? obj.url : undefined,
+            keywords: Array.isArray(obj.keywords)
+              ? obj.keywords.map((k) => String(k))
+              : undefined,
+            method: typeof obj.method === "string" ? obj.method : undefined,
+            fields,
+          };
+        });
+
+        const hasSubmitStep = parsedSteps.some((st) => st.action === "submit_form");
+        if (hasSubmitStep) {
+          const submitTargets = parsedSteps
+            .filter((st) => st.action === "submit_form")
+            .map((st) => `${st.method ?? "POST"} ${st.url ?? "(без URL)"}`)
+            .join(", ");
+          const confirmed = await store.requestActionConfirmation({
+            toolName: "browser_automate",
+            title: "Отправка веб-формы в браузерном сценарии",
+            description:
+              "Сценарий содержит шаг submit_form с отправкой данных на внешний сайт. Подтвердите выполнение.",
+            targetLabel: submitTargets,
+            dangerLevel: "warning",
+            preview: JSON.stringify(
+              parsedSteps.filter((st) => st.action === "submit_form"),
+              null,
+              2
+            ),
+          });
+          if (!confirmed) {
+            return {
+              output: { ok: false, requires_confirmation: true, cancelled: true },
+              log: {
+                name,
+                args,
+                actionLabel: "Сценарий браузера",
+                targetLabel: submitTargets,
+                requiresConfirmation: true,
+                cancelled: true,
+                resultSummary: "Пользователь отменил отправку формы",
+                ok: false,
+              },
+            };
+          }
+        }
+
+        const report = await browserAutomate(parsedSteps, hasSubmitStep);
+        return {
+          output: { ok: report.ok, report },
+          log: {
+            name,
+            args,
+            actionLabel: "Руки (браузер)",
+            targetLabel: `${report.stepsSucceeded}/${report.stepsTotal} шагов`,
+            resultSummary: `Выполнено шагов: ${report.stepsSucceeded}/${report.stepsTotal}`,
+            ok: report.ok,
+          },
+        };
+      }
+
+      case "blackbox_process_note": {
+        const source = String(args.source ?? "inline").trim().toLowerCase();
+        let rawText = typeof args.text === "string" ? args.text : "";
+        if ((source === "clipboard" || !rawText.trim()) && source !== "inline_only") {
+          if (!rawText.trim()) {
+            rawText = await readLocalClipboard();
+          }
+        }
+        if (!rawText.trim()) {
+          throw new Error("Чёрный ящик пуст: передайте текст или скопируйте данные в буфер.");
+        }
+
+        const outputKindRaw = String(args.output_kind ?? "auto").trim();
+        const outputKind =
+          outputKindRaw === "note" || outputKindRaw === "spec" || outputKindRaw === "checklist"
+            ? outputKindRaw
+            : "auto";
+        const structured = structureBlackboxMarkdown(rawText, {
+          title: typeof args.title === "string" ? args.title : undefined,
+          outputKind,
+        });
+
+        let savedItem: Record<string, unknown> | null = null;
+        if (args.save_as_note === true) {
+          const sectionRef =
+            typeof args.section_name_or_id === "string"
+              ? args.section_name_or_id
+              : "Документация";
+          let targetNode = resolveHubNodeFromState(
+            store.nodes,
+            store.selectedNodeId,
+            sectionRef
+          );
+          if (!targetNode) {
+            targetNode =
+              store.nodes.find((n) => n.title === "Документация") ?? store.nodes[0];
+          }
+          if (!targetNode) {
+            throw new Error("Нет доступных разделов для сохранения заметки из Чёрного ящика.");
+          }
+          const created = await createNoteFile(structured.title, structured.markdown);
+          const itemId = await insertItem({
+            node_id: targetNode.id,
+            name: `${structured.title}.md`,
+            physical_path: created.filePath,
+            item_type: "file",
+            device_name: store.deviceInfo?.hostname ?? "Local-Device",
+            tags: ["blackbox", structured.classification.detectedType],
+            notes: structured.classification.summary,
+          });
+          await store.refreshLocalItems();
+          void notifyPeersTreeChanged();
+          savedItem = {
+            itemId,
+            filePath: created.filePath,
+            section: targetNode.title,
+          };
+        }
+
+        const clipMeta = classifyBlackboxContent(rawText);
+        return {
+          output: {
+            ok: true,
+            title: structured.title,
+            detectedType: clipMeta.detectedType,
+            label: clipMeta.label,
+            checklistItems: structured.checklistItems,
+            markdown: structured.markdown,
+            savedItem,
+          },
+          log: {
+            name,
+            args,
+            actionLabel: "Чёрный ящик",
+            targetLabel: `${clipMeta.label}: ${structured.title}`,
+            resultSummary: savedItem
+              ? `Сохранено в «${String(savedItem.section)}»: ${structured.title}`
+              : `Структурировано (${clipMeta.label}, ${structured.checklistItems.length} пунктов)`,
+            ok: true,
+          },
+        };
+      }
+
       default:
         throw new Error(`Неизвестный инструмент: ${name}`);
     }
@@ -1776,185 +3746,69 @@ export async function executeTool(
         ok: false,
       },
     };
+  } finally {
+    useJarvisStore.getState().setActiveToolName?.(null);
   }
 }
 
-const SECTION_ALIASES: Record<string, string[]> = {
-  media: ["медиа", "media"],
-  медиа: ["медиа", "media"],
-  music: ["музыка", "music"],
-  музыка: ["музыка", "music"],
-  movies: ["фильмы", "movies", "films"],
-  films: ["фильмы", "movies", "films"],
-  фильмы: ["фильмы", "movies", "films"],
-  photos: ["фотогалерея", "photos", "gallery"],
-  gallery: ["фотогалерея", "photos", "gallery"],
-  фотогалерея: ["фотогалерея", "photos", "gallery"],
-  audio: ["аудио", "audio"],
-  аудио: ["аудио", "audio"],
-  video: ["видео", "video", "videos"],
-  videos: ["видео", "video", "videos"],
-  видео: ["видео", "video", "videos"],
-  projects: ["проекты", "projects"],
-  проекты: ["проекты", "projects"],
-  tools: ["инструменты", "tools", "instruments"],
-  инструменты: ["инструменты", "tools", "instruments"],
-  docs: ["документация", "docs", "documentation"],
-  documentation: ["документация", "docs", "documentation"],
-  документация: ["документация", "docs", "documentation"],
-  learning: ["обучение", "learning", "education"],
-  обучение: ["обучение", "learning", "education"],
-  business: ["бизнес", "business"],
-  бизнес: ["бизнес", "business"],
-};
+async function confirmDestructiveAction(
+  req: PendingActionConfirmation
+): Promise<boolean> {
+  return useJarvisStore.getState().requestActionConfirmation(req);
+}
 
 function formatHubNodePath(nodeId: number): string {
-  const nodes = useJarvisStore.getState().nodes;
-  const map = new Map(nodes.map((n) => [n.id, n]));
-  const parts: string[] = [];
-  let cur = map.get(nodeId);
-  let guard = 0;
-  while (cur && guard < 8) {
-    parts.unshift(cur.title);
-    cur = cur.parent_id !== null ? map.get(cur.parent_id) : undefined;
-    guard++;
-  }
-  return parts.join(" / ");
+  return formatNodePathFromList(useJarvisStore.getState().nodes, nodeId);
 }
 
 function buildHubStructureSnapshot() {
   const state = useJarvisStore.getState();
-  const active =
-    state.selectedNodeId !== null
-      ? state.nodes.find((n) => n.id === state.selectedNodeId)
-      : undefined;
-
-  const roots = state.nodes.filter((n) => n.parent_id === null);
-  const sections = roots.map((root) => ({
-    id: root.id,
-    title: root.title,
-    path: root.title,
-    subsections: state.nodes
-      .filter((c) => c.parent_id === root.id)
-      .map((c) => ({
-        id: c.id,
-        title: c.title,
-        path: `${root.title} / ${c.title}`,
-      })),
-  }));
-
-  return {
-    activeNode: active
-      ? {
-          id: active.id,
-          parentId: active.parent_id,
-          title: active.title,
-          path: formatHubNodePath(active.id),
-        }
-      : null,
-    sections,
-    allNodes: state.nodes.map((n) => ({
-      id: n.id,
-      parentId: n.parent_id,
-      title: n.title,
-      path: formatHubNodePath(n.id),
-    })),
-  };
+  return buildHubStructureData(state.nodes, state.selectedNodeId);
 }
 
-function matchNodeByRef(pool: NodeRecord[], rawRef: string): NodeRecord | undefined {
-  const clean = rawRef.trim();
-  if (!clean) return undefined;
+function resolveHubNode(sectionRefRaw?: string, subsectionRefRaw?: string) {
+  const state = useJarvisStore.getState();
+  return resolveHubNodeFromState(
+    state.nodes,
+    state.selectedNodeId,
+    sectionRefRaw,
+    subsectionRefRaw
+  );
+}
+
+function resolveTargetPeerOrLocal(raw: string) {
+  const state = useJarvisStore.getState();
+  return resolveTargetPeerOrLocalFromState(state.peers, state.activePeerId, raw);
+}
+
+function resolveRemotePeerRequired(raw: string) {
+  const state = useJarvisStore.getState();
+  return resolveRemotePeerFromState(state.peers, state.activePeerId, raw);
+}
+
+function resolveHubItem(raw: string): ItemRecord | undefined {
+  const state = useJarvisStore.getState();
+  const clean = raw.trim();
+  if (
+    (!clean ||
+      /^(?:этот|это|выбранн\w*|текущ\w*|selected|this|current)$/i.test(clean)) &&
+    state.selectedItemId !== null
+  ) {
+    const selected = state.items.find((i) => i.id === state.selectedItemId);
+    if (selected) return selected;
+  }
   if (/^\d+$/.test(clean)) {
-    const id = Number(clean);
-    const byId = pool.find((n) => n.id === id);
+    const byId = state.items.find((i) => i.id === Number(clean));
     if (byId) return byId;
   }
-
   const lower = clean.toLowerCase();
-  const aliases = SECTION_ALIASES[lower] ?? [lower];
-
-  for (const candidate of aliases) {
-    const exact = pool.find((n) => n.title.toLowerCase() === candidate);
-    if (exact) return exact;
-  }
-  for (const candidate of aliases) {
-    const byPath = pool.find(
-      (n) => formatHubNodePath(n.id).toLowerCase() === candidate
-    );
-    if (byPath) return byPath;
-  }
-  for (const candidate of aliases) {
-    const partial = pool.find((n) =>
-      n.title.toLowerCase().includes(candidate)
-    );
-    if (partial) return partial;
-  }
-  return undefined;
-}
-
-function resolveHubNode(
-  sectionRefRaw?: string,
-  subsectionRefRaw?: string
-): NodeRecord | undefined {
-  const state = useJarvisStore.getState();
-  const nodes = state.nodes;
-  let sectionRef = (sectionRefRaw ?? "").trim();
-  let subsectionRef = (subsectionRefRaw ?? "").trim();
-
-  if (
-    !sectionRef &&
-    !subsectionRef &&
-    state.selectedNodeId !== null
-  ) {
-    return nodes.find((n) => n.id === state.selectedNodeId);
-  }
-
-  if (
-    /^(?:сюда|тут|здесь|текущ\w*|активн\w*|этот(?:\s+раздел|\s+подраздел)?|current|here|this)$/i.test(
-      sectionRef
-    )
-  ) {
-    if (!subsectionRef && state.selectedNodeId !== null) {
-      return nodes.find((n) => n.id === state.selectedNodeId);
-    }
-    sectionRef = "";
-  }
-
-  // Handle "Медиа/Музыка" or "Медиа -> Музыка" passed in a single field
-  if (sectionRef && !subsectionRef && /(?:->|\/|>)/.test(sectionRef)) {
-    const parts = sectionRef
-      .split(/(?:->|\/|>)/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (parts.length >= 2) {
-      sectionRef = parts[0];
-      subsectionRef = parts[1];
-    }
-  }
-
-  if (sectionRef && subsectionRef) {
-    const parent = matchNodeByRef(nodes, sectionRef);
-    if (!parent) return undefined;
-    const children = nodes.filter((n) => n.parent_id === parent.id);
-    return matchNodeByRef(children, subsectionRef);
-  }
-
-  if (!sectionRef && subsectionRef) {
-    if (state.selectedNodeId !== null) {
-      const active = nodes.find((n) => n.id === state.selectedNodeId);
-      if (active) {
-        const rootId = active.parent_id ?? active.id;
-        const localChildren = nodes.filter((n) => n.parent_id === rootId);
-        const childMatch = matchNodeByRef(localChildren, subsectionRef);
-        if (childMatch) return childMatch;
-      }
-    }
-    return matchNodeByRef(nodes, subsectionRef);
-  }
-
-  // Only sectionRef specified: prefer subsections when unambiguous if it's a leaf name like "Музыка"
-  return matchNodeByRef(nodes, sectionRef);
+  return (
+    state.items.find(
+      (i) =>
+        i.name.toLowerCase() === lower ||
+        i.physical_path.toLowerCase() === lower
+    ) ?? state.items.find((i) => i.name.toLowerCase().includes(lower))
+  );
 }
 
 function findProjectByTitleOrId(raw: string): ProjectRecord | undefined {
@@ -1970,6 +3824,24 @@ function findProjectByTitleOrId(raw: string): ProjectRecord | undefined {
   return (
     store.projects.find((p) => p.title.toLowerCase() === lower) ??
     store.projects.find((p) => p.title.toLowerCase().includes(lower))
+  );
+}
+
+function resolveJobByIdOrTitle(
+  jobs: ReturnType<typeof useJarvisStore.getState>["jobs"],
+  ref: string
+) {
+  const trimmed = ref.trim();
+  if (!trimmed) return undefined;
+  const numId = Number(trimmed);
+  if (Number.isFinite(numId)) {
+    const byId = jobs.find((j) => j.id === numId);
+    if (byId) return byId;
+  }
+  const lower = trimmed.toLowerCase();
+  return (
+    jobs.find((j) => j.title.toLowerCase() === lower) ??
+    jobs.find((j) => j.title.toLowerCase().includes(lower))
   );
 }
 
@@ -1994,6 +3866,47 @@ async function runOfflineCommand(userText: string): Promise<AgentTurnResult> {
   const trimmed = userText.trim();
   const lower = trimmed.toLowerCase();
   const store = useJarvisStore.getState();
+
+  // 0. Live Briefing
+  if (/^(?:брифинг|сводка|briefing|обстановка|доклад)\b/i.test(lower)) {
+    const briefing = buildLiveBriefingData(store);
+    return {
+      replyText: briefing.text,
+      toolCalls: [],
+      usedOfflineFallback: true,
+    };
+  }
+
+  // 0.5 Background Workers & Blackbox offline helpers
+  if (/^(?:воркеры|задачи\s+фона|паук|jobs)\b/i.test(lower)) {
+    const { output, log } = await executeTool("job_list", { limit_runs: 5 });
+    const jobsList = (output.jobs as Array<{ id: number; title: string; targetNode: string; lastStatus: string; enabled: boolean }>) ?? [];
+    const reply =
+      jobsList.length === 0
+        ? "Фоновые задачи (воркеры) ещё не созданы. Откройте «Настройки -> Узлы и воркеры» или попросите меня создать мониторинг."
+        : `Фоновые воркеры (${jobsList.length}):\n` +
+          jobsList
+            .map(
+              (j) =>
+                `• #${j.id} ${j.title} [${j.targetNode}] — ${
+                  j.enabled ? `вкл (${j.lastStatus})` : "пауза"
+                }`
+            )
+            .join("\n");
+    return { replyText: reply, toolCalls: [log], usedOfflineFallback: true };
+  }
+
+  if (/^(?:ч[её]рный\s+ящик|разбери\s+буфер|структурируй\s+буфер)\b/i.test(lower)) {
+    const { output, log } = await executeTool("blackbox_process_note", {
+      source: "clipboard",
+      output_kind: "auto",
+    });
+    return {
+      replyText: String(output.markdown ?? "Готово."),
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
 
   // 1. System status
   if (
@@ -2437,7 +4350,8 @@ async function runOfflineCommand(userText: string): Promise<AgentTurnResult> {
 
 export async function runJarvisAgentTurn(
   userText: string,
-  history: JarvisMessageRecord[]
+  history: JarvisMessageRecord[],
+  attachment?: JarvisMessageAttachment | null
 ): Promise<AgentTurnResult> {
   const apiKey = (await getGeminiApiKey().catch(() => "")).trim();
   const model =
@@ -2456,9 +4370,19 @@ export async function runJarvisAgentTurn(
         parts: [{ text: m.content }],
       }));
 
+  const currentParts: GeminiPart[] = [{ text: userText }];
+  if (attachment?.kind === "image" && attachment.base64) {
+    currentParts.push({
+      inlineData: {
+        mimeType: attachment.mimeType || "image/jpeg",
+        data: attachment.base64,
+      },
+    });
+  }
+
   contents.push({
     role: "user",
-    parts: [{ text: userText }],
+    parts: currentParts,
   });
 
   const executedLogs: JarvisToolCallLog[] = [];
@@ -2505,14 +4429,30 @@ export async function runJarvisAgentTurn(
       }
 
       const responseParts: GeminiPart[] = [];
+      const capturedImages: Array<{ mimeType: string; data: string }> = [];
       for (const callPart of fnCalls) {
         const fc = callPart.functionCall!;
-        const { output, log } = await executeTool(fc.name, fc.args ?? {});
+        const { output, log, capturedImage } = await executeTool(
+          fc.name,
+          fc.args ?? {}
+        );
         executedLogs.push(log);
         responseParts.push({
           functionResponse: {
             name: fc.name,
             response: output,
+          },
+        });
+        if (capturedImage) {
+          capturedImages.push(capturedImage);
+        }
+      }
+
+      for (const img of capturedImages) {
+        responseParts.push({
+          inlineData: {
+            mimeType: img.mimeType,
+            data: img.data,
           },
         });
       }

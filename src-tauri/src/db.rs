@@ -236,5 +236,70 @@ pub fn migrations() -> Vec<Migration> {
         "#,
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 7,
+            description: "add_attachment_json_to_jarvis_messages",
+            sql: r#"
+            ALTER TABLE jarvis_messages ADD COLUMN attachment_json TEXT NULL;
+        "#,
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 8,
+            description: "create_jarvis_skills_table",
+            sql: r#"
+            CREATE TABLE IF NOT EXISTS jarvis_skills (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('skill', 'rule')),
+                trigger_hint TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_jarvis_skills_enabled ON jarvis_skills(enabled);
+        "#,
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 9,
+            description: "create_jarvis_jobs_and_runs_tables",
+            sql: r#"
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS jarvis_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                job_kind TEXT NOT NULL CHECK (job_kind IN ('url_monitor', 'spider_audit', 'distributed_task')),
+                target_node TEXT NOT NULL DEFAULT 'local',
+                config_json TEXT NOT NULL DEFAULT '{}',
+                interval_minutes INTEGER NOT NULL DEFAULT 60,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_run_at TEXT NULL,
+                next_run_at TEXT NULL,
+                last_status TEXT NOT NULL DEFAULT 'idle' CHECK (last_status IN ('idle', 'running', 'ok', 'error')),
+                last_summary TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS jarvis_job_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL REFERENCES jarvis_jobs(id) ON DELETE CASCADE,
+                status TEXT NOT NULL CHECK (status IN ('ok', 'error')),
+                target_node TEXT NOT NULL DEFAULT 'local',
+                summary TEXT NOT NULL DEFAULT '',
+                report_text TEXT NOT NULL DEFAULT '',
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                ran_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_jarvis_jobs_enabled ON jarvis_jobs(enabled);
+            CREATE INDEX IF NOT EXISTS idx_jarvis_job_runs_job_id ON jarvis_job_runs(job_id, ran_at DESC);
+        "#,
+            kind: MigrationKind::Up,
+        },
     ]
 }

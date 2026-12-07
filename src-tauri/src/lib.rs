@@ -9,7 +9,9 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use commands::apps::launch_app;
-use commands::browser::{open_url, read_active_browser_tab, read_local_clipboard};
+use commands::browser::{
+    browser_automate, open_url, read_active_browser_tab, read_local_clipboard,
+};
 use commands::device::get_device_info;
 use commands::files::{
     assistant_create_file, assistant_edit_file, assistant_read_file, fs_create_directory,
@@ -20,16 +22,26 @@ use commands::jarvis::{
     create_note_file, get_gemini_api_key, jarvis_gemini_generate, jarvis_resolve_live_model,
     save_gemini_api_key,
 };
+use commands::jobs::{
+    create_jarvis_job, delete_jarvis_job, list_jarvis_job_runs, list_jarvis_jobs,
+    run_jarvis_job_now, toggle_jarvis_job,
+};
 use commands::projects::{
     delete_project, list_projects, run_project_dev_server, toggle_project_task, upsert_project,
 };
+use commands::skills::{
+    delete_jarvis_skill, list_jarvis_skills, toggle_jarvis_skill, upsert_jarvis_skill,
+};
+use commands::vision::capture_screen;
 use db::{get_db_url, get_default_transfer_dir};
 use network::client::{
     connect_peer_manual, control_local_session, control_peer_session, copy_to_clipboard,
-    create_access_profile, delete_access_profile, fetch_peer_remote_tree, get_network_settings,
-    list_access_profiles, list_discovered_peers, notify_peers_tree_changed, pull_from_peer,
-    send_clipboard_to_peer, sync_peer, toggle_access_profile, transfer_to_peer,
-    update_network_settings, update_peer_mac, wake_peer,
+    create_access_profile, delete_access_profile, fetch_peer_remote_tree, get_local_node_capabilities,
+    get_network_settings, get_peer_capabilities, list_access_profiles, list_discovered_peers,
+    notify_peers_tree_changed, pull_from_peer, remote_fs_list, remote_fs_pull, remote_fs_roots,
+    remote_fs_search, run_distributed_task, send_clipboard_to_peer, set_local_node_capabilities,
+    sync_peer, toggle_access_profile, transfer_to_peer, update_network_settings, update_peer_mac,
+    wake_peer,
 };
 use system::monitor::get_hardware_stats;
 use system::tray::{handle_window_close_to_tray, setup_tray};
@@ -83,6 +95,10 @@ pub fn run() {
             copy_to_clipboard,
             transfer_to_peer,
             pull_from_peer,
+            remote_fs_roots,
+            remote_fs_list,
+            remote_fs_search,
+            remote_fs_pull,
             create_note_file,
             jarvis_gemini_generate,
             jarvis_resolve_live_model,
@@ -106,11 +122,27 @@ pub fn run() {
             open_url,
             read_active_browser_tab,
             read_local_clipboard,
+            browser_automate,
             list_projects,
             upsert_project,
             delete_project,
             toggle_project_task,
             run_project_dev_server,
+            capture_screen,
+            list_jarvis_skills,
+            upsert_jarvis_skill,
+            toggle_jarvis_skill,
+            delete_jarvis_skill,
+            get_local_node_capabilities,
+            set_local_node_capabilities,
+            get_peer_capabilities,
+            run_distributed_task,
+            list_jarvis_jobs,
+            create_jarvis_job,
+            toggle_jarvis_job,
+            delete_jarvis_job,
+            run_jarvis_job_now,
+            list_jarvis_job_runs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

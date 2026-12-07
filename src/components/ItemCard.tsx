@@ -45,8 +45,16 @@ export function ItemCard({
   onEdit,
   onTransfer,
 }: ItemCardProps) {
-  const { peers, activePeerId, pushToast, setSelectedTag, unlinkItemById } =
-    useJarvisStore();
+  const {
+    peers,
+    activePeerId,
+    selectedItemId,
+    selectItem,
+    pushToast,
+    setSelectedTag,
+    unlinkItemById,
+  } = useJarvisStore();
+  const isSelected = selectedItemId === item.id;
 
   const activePeer =
     peers.find((p) => p.id === activePeerId) ?? peers[0] ?? null;
@@ -200,8 +208,11 @@ export function ItemCard({
   if (viewMode === "list") {
     return (
       <div
+        onClick={() => selectItem(item.id)}
         className={`group flex items-center justify-between gap-4 rounded-xl bg-[#12151C] border px-4 py-3 transition-all ${
-          isMissing
+          isSelected
+            ? "border-sky-400/60 ring-1 ring-sky-400/35 shadow-[0_0_20px_rgba(56,189,248,0.1)]"
+            : isMissing
             ? "border-rose-500/35 bg-rose-950/10"
             : "border-[#1F2430] hover:border-[#2E3648]"
         }`}
@@ -274,8 +285,11 @@ export function ItemCard({
 
   return (
     <div
+      onClick={() => selectItem(item.id)}
       className={`group flex flex-col justify-between rounded-xl bg-[#12151C] border p-4 transition-all ${
-        isMissing
+        isSelected
+          ? "border-sky-400/60 ring-1 ring-sky-400/35 shadow-[0_0_24px_rgba(56,189,248,0.12)]"
+          : isMissing
           ? "border-rose-500/35 bg-rose-950/10"
           : "border-[#1F2430] hover:border-sky-500/35 hover:shadow-[0_0_24px_rgba(56,189,248,0.06)]"
       }`}

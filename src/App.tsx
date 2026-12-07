@@ -9,6 +9,7 @@ import {
   Plus,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { DrivesExplorer } from "./components/DrivesExplorer";
 import { HardwareStatusBar } from "./components/HardwareStatusBar";
 import { ItemCard } from "./components/ItemCard";
 import { MobileAccessModal } from "./components/MobileAccessModal";
@@ -45,8 +46,11 @@ export function App() {
     viewMode,
     sourceViewMode,
     mainView,
+    activeModal,
     isLoading,
     initialize,
+    selectItem,
+    setActiveModal,
     attachPaths,
     updateItemDetails,
     refreshLocalItems,
@@ -54,14 +58,14 @@ export function App() {
     refreshHardwareStats,
     refreshAccessProfiles,
     refreshProjects,
+    refreshJobsAndRuns,
     upsertDiscoveredPeer,
     setActiveTransfer,
+    captureVisionScreenshot,
     pushToast,
   } = useJarvisStore();
 
   const [editingItem, setEditingItem] = useState<ItemRecord | null>(null);
-  const [networkModalOpen, setNetworkModalOpen] = useState(false);
-  const [mobileModalOpen, setMobileModalOpen] = useState(false);
   const [transferModal, setTransferModal] = useState<{
     mode: "upload" | "download";
     localItem?: ItemRecord;
@@ -154,6 +158,18 @@ export function App() {
             void refreshProjects();
           })
         );
+
+        unlisteners.push(
+          await listen("jarvis-vision-capture", () => {
+            void captureVisionScreenshot("screen", { openPanel: true });
+          })
+        );
+
+        unlisteners.push(
+          await listen("jobs-updated", () => {
+            void refreshJobsAndRuns();
+          })
+        );
       } catch {
         // Ignore outside Tauri runtime
       }
@@ -167,8 +183,10 @@ export function App() {
       }
     };
   }, [
+    captureVisionScreenshot,
     pushToast,
     refreshAccessProfiles,
+    refreshJobsAndRuns,
     refreshLocalItems,
     refreshPeersAndCache,
     refreshProjects,
@@ -349,7 +367,10 @@ export function App() {
                   ? nodeTitleMap.get(item.node_id)
                   : undefined
               }
-              onEdit={setEditingItem}
+              onEdit={(it) => {
+                selectItem(it.id);
+                setEditingItem(it);
+              }}
               onTransfer={
                 activePeer
                   ? (it) => setTransferModal({ mode: "upload", localItem: it })
@@ -407,7 +428,7 @@ export function App() {
           </p>
           <button
             type="button"
-            onClick={() => setNetworkModalOpen(true)}
+            onClick={() => setActiveModal("p2p_settings")}
             className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 transition-colors"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -479,8 +500,8 @@ export function App() {
   return (
     <div className="flex h-screen w-screen bg-[#0B0D10] text-slate-100 overflow-hidden select-none">
       <Sidebar
-        onOpenNetworkModal={() => setNetworkModalOpen(true)}
-        onOpenMobileAccessModal={() => setMobileModalOpen(true)}
+        onOpenNetworkModal={() => setActiveModal("p2p_settings")}
+        onOpenMobileAccessModal={() => setActiveModal("mobile_access")}
       />
 
       <main className="relative flex-1 flex flex-col min-w-0 h-full overflow-hidden">
@@ -496,6 +517,8 @@ export function App() {
                   <Loader2 className="w-7 h-7 text-sky-400 animate-spin" />
                   <p className="text-xs">Инициализация базы данных JarvisHub...</p>
                 </div>
+              ) : sourceViewMode === "drives" ? (
+                <DrivesExplorer />
               ) : sourceViewMode === "local" ? (
                 renderLocalSection(false)
               ) : sourceViewMode === "remote" ? (
@@ -564,7 +587,7 @@ export function App() {
           </div>
         )}
 
-        <HardwareStatusBar onOpenMobileQr={() => setMobileModalOpen(true)} />
+        <HardwareStatusBar onOpenMobileQr={() => setActiveModal("mobile_access")} />
       </main>
 
       {editingItem && (
@@ -577,12 +600,12 @@ export function App() {
         />
       )}
 
-      {networkModalOpen && (
-        <PeerNetworkModal onClose={() => setNetworkModalOpen(false)} />
+      {activeModal === "p2p_settings" && (
+        <PeerNetworkModal onClose={() => setActiveModal("none")} />
       )}
 
-      {mobileModalOpen && (
-        <MobileAccessModal onClose={() => setMobileModalOpen(false)} />
+      {activeModal === "mobile_access" && (
+        <MobileAccessModal onClose={() => setActiveModal("none")} />
       )}
 
       {transferModal && activePeer && (

@@ -30,6 +30,9 @@ use crate::db::default_transfer_dir;
 use crate::system::session::{execute_session_control, SessionControlRequest};
 use crate::system::wol::send_magic_packet;
 
+use super::distributed::{
+    execute_local_distributed_task, load_local_capabilities, DistributedTaskRequest,
+};
 use super::mobile_ui::{MOBILE_MANIFEST_JSON, MOBILE_PWA_HTML};
 use super::protocol::{
     build_node_path_map, compute_sha256_file, decode_header_value, encode_header_value,
@@ -38,6 +41,11 @@ use super::protocol::{
     TreeNodeDto, UploadAckResponse,
 };
 use super::rbac::{authenticate_request, filter_tree_for_identity, require_admin, AuthIdentity};
+use super::remote_fs::{
+    build_roots_response, canonicalize_roots, list_dir_within_roots,
+    load_or_init_allowed_remote_roots, pick_unique_dest, search_within_roots,
+    validate_path_within_roots,
+};
 use super::{local_device_ping, NetworkState};
 
 #[derive(Serialize)]
@@ -59,6 +67,26 @@ struct ToggleProfileBody {
 #[derive(Deserialize)]
 struct MobileJarvisRequest {
     prompt: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct P2pFsListRequest {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct P2pFsSearchRequest {
+    query: String,
+    root_path: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct P2pFsPullRequest {
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +158,12 @@ pub fn build_router(state: Arc<NetworkState>) -> Router {
         .route("/api/transfer/upload", post(handle_upload))
         .route("/api/backup/upload", post(handle_backup_upload))
         .route("/api/transfer/pull", post(handle_pull))
+        .route("/api/p2p/fs/roots", post(handle_p2p_fs_roots))
+        .route("/api/p2p/fs/list", post(handle_p2p_fs_list))
+        .route("/api/p2p/fs/search", post(handle_p2p_fs_search))
+        .route("/api/p2p/fs/pull", post(handle_p2p_fs_pull))
+        .route("/api/p2p/capabilities", get(handle_p2p_capabilities))
+        .route("/api/p2p/tasks/run", post(handle_p2p_tasks_run))
         .route("/api/clipboard", post(handle_clipboard))
         .route("/ws", get(handle_ws))
         .layer(middleware::from_fn(cors_middleware))
@@ -1125,33 +1159,6 @@ async fn handle_upload(
     .into_response()
 }
 
-fn pick_unique_backup_dest(target_dir: &Path, rel_path: &Path) -> PathBuf {
-    let candidate = target_dir.join(rel_path);
-    if !candidate.exists() {
-        return candidate;
-    }
-
-    let parent = candidate.parent().unwrap_or(target_dir);
-    let stem = candidate
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
-    let ext = candidate.extension().and_then(|e| e.to_str());
-
-    for idx in 1..10000 {
-        let filename = match ext {
-            Some(e) if !e.is_empty() => format!("{}_{}.{}", stem, idx, e),
-            _ => format!("{}_{}", stem, idx),
-        };
-        let next = parent.join(filename);
-        if !next.exists() {
-            return next;
-        }
-    }
-
-    candidate
-}
-
 async fn handle_backup_upload(
     State(state): State<Arc<NetworkState>>,
     headers: HeaderMap,
@@ -1256,7 +1263,7 @@ async fn handle_backup_upload(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
 
-    let dest_path = pick_unique_backup_dest(&target_dir, &rel_path);
+    let dest_path = pick_unique_dest(&target_dir, &rel_path);
     if let Some(parent) = dest_path.parent() {
         if let Err(e) = tokio::fs::create_dir_all(parent).await {
             return json_error(
@@ -1468,10 +1475,20 @@ async fn attach_received_item_if_requested(
     Some(res.last_insert_rowid())
 }
 
-async fn handle_pull(
+fn map_fs_security_error(err: String) -> Response {
+    let status = if err.starts_with("Доступ запрещён") {
+        StatusCode::FORBIDDEN
+    } else if err.contains("не найден") {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    json_error(status, err)
+}
+
+async fn handle_p2p_fs_roots(
     State(state): State<Arc<NetworkState>>,
     headers: HeaderMap,
-    Json(req): Json<PullRequest>,
 ) -> Response {
     let identity = match authenticate_request(&state, &headers, None).await {
         Ok(id) => id,
@@ -1481,29 +1498,94 @@ async fn handle_pull(
         return resp;
     }
 
-    let target = PathBuf::from(req.remote_path.trim());
-    if !target.exists() {
+    let raw_roots = load_or_init_allowed_remote_roots(&state.db_pool).await;
+    let canon_roots = canonicalize_roots(&raw_roots);
+    let roots = build_roots_response(&canon_roots);
+    Json(serde_json::json!({ "roots": roots })).into_response()
+}
+
+async fn handle_p2p_fs_list(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(req): Json<P2pFsListRequest>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let raw_roots = load_or_init_allowed_remote_roots(&state.db_pool).await;
+    let canon_roots = canonicalize_roots(&raw_roots);
+
+    match list_dir_within_roots(&req.path, &canon_roots) {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => map_fs_security_error(err),
+    }
+}
+
+async fn handle_p2p_fs_search(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(req): Json<P2pFsSearchRequest>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let raw_roots = load_or_init_allowed_remote_roots(&state.db_pool).await;
+    let canon_roots = canonicalize_roots(&raw_roots);
+
+    match search_within_roots(&req.query, req.root_path.as_deref(), &canon_roots, req.limit) {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => map_fs_security_error(err),
+    }
+}
+
+async fn handle_p2p_fs_pull(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(req): Json<P2pFsPullRequest>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let raw_roots = load_or_init_allowed_remote_roots(&state.db_pool).await;
+    let canon_roots = canonicalize_roots(&raw_roots);
+
+    let (target, _) = match validate_path_within_roots(&req.path, &canon_roots) {
+        Ok(pair) => pair,
+        Err(err) => return map_fs_security_error(err),
+    };
+
+    if target.is_dir() {
         return json_error(
-            StatusCode::NOT_FOUND,
-            format!("Путь не найден на этом устройстве: {}", req.remote_path),
+            StatusCode::BAD_REQUEST,
+            "Скачивание поддерживается только для файлов (указана папка)",
         );
     }
 
-    let mode = req.mode.as_deref().unwrap_or("file");
-    if mode == "manifest" || target.is_dir() {
-        let manifest = match build_manifest(&target) {
-            Ok(m) => m,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
-        return Json(manifest).into_response();
-    }
+    stream_file_response(&target).await
+}
 
-    let (sha256, size_bytes) = match compute_sha256_file(&target) {
+async fn stream_file_response(target: &Path) -> Response {
+    let (sha256, size_bytes) = match compute_sha256_file(target) {
         Ok(res) => res,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
-    let file = match tokio::fs::File::open(&target).await {
+    let file = match tokio::fs::File::open(target).await {
         Ok(f) => f,
         Err(e) => {
             return json_error(
@@ -1537,6 +1619,39 @@ async fn handle_pull(
     }
 
     response
+}
+
+async fn handle_pull(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(req): Json<PullRequest>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let target = PathBuf::from(req.remote_path.trim());
+    if !target.exists() {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("Путь не найден на этом устройстве: {}", req.remote_path),
+        );
+    }
+
+    let mode = req.mode.as_deref().unwrap_or("file");
+    if mode == "manifest" || target.is_dir() {
+        let manifest = match build_manifest(&target) {
+            Ok(m) => m,
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        return Json(manifest).into_response();
+    }
+
+    stream_file_response(&target).await
 }
 
 fn build_manifest(root: &Path) -> Result<FolderManifestResponse, String> {
@@ -1637,6 +1752,41 @@ async fn handle_clipboard(
     .into_response()
 }
 
+async fn handle_p2p_capabilities(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let caps = load_local_capabilities(&state.db_pool).await;
+    Json(caps).into_response()
+}
+
+async fn handle_p2p_tasks_run(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(req): Json<DistributedTaskRequest>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    match execute_local_distributed_task(&state.db_pool, req).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
 async fn handle_ws(
     State(state): State<Arc<NetworkState>>,
     headers: HeaderMap,
@@ -1732,6 +1882,13 @@ mod tests {
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS access_profiles (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('admin', 'guest', 'backup')), token TEXT NOT NULL UNIQUE, allowed_node_ids_json TEXT NOT NULL DEFAULT '[]', target_dir TEXT NULL, is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT '', last_used_at TEXT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         )
         .execute(&pool)
         .await
@@ -2173,6 +2330,204 @@ mod tests {
         assert_eq!(fs::read(&ack.saved_path).unwrap(), payload);
 
         let _ = fs::remove_dir_all(&backup_dir);
+        let _ = fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn p2p_fs_routes_enforce_whitelist_and_block_traversal_and_guest() {
+        let (state, db_path) = setup_test_state().await;
+        let base = std::env::temp_dir().join(format!("jarvis_p2p_fs_srv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let allowed_root = base.join("shared_drive");
+        let outside_dir = base.join("private_drive");
+        fs::create_dir_all(allowed_root.join("sub")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let shared_file = allowed_root.join("sub").join("report.pdf");
+        let secret_file = outside_dir.join("secrets.txt");
+        fs::write(&shared_file, b"pdf-content").unwrap();
+        fs::write(&secret_file, b"do-not-leak").unwrap();
+
+        super::super::remote_fs::save_allowed_remote_roots(
+            &state.db_pool,
+            &[allowed_root.to_string_lossy().to_string()],
+        )
+        .await
+        .unwrap();
+
+        let app = build_router(state.clone());
+
+        // Guest token blocked from P2P FS endpoints
+        let guest_roots = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/p2p/fs/roots")
+                    .header("authorization", "Bearer jhm-guest-mock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_roots.status(), StatusCode::FORBIDDEN);
+
+        // Peer pairing secret succeeds listing roots
+        let roots_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/p2p/fs/roots")
+                    .header("x-jarvis-secret", "test-secret-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(roots_resp.status(), StatusCode::OK);
+        let roots_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(roots_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let resolved_root = roots_body["roots"][0]["path"].as_str().unwrap().to_string();
+
+        // List inside whitelisted directory succeeds
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/p2p/fs/list")
+                    .header("x-jarvis-secret", "test-secret-123")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": format!("{}/sub", resolved_root) }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+
+        // Traversal & outside pull blocked with 403
+        let traversal_pull = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/p2p/fs/pull")
+                    .header("x-jarvis-secret", "test-secret-123")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": format!("{}/../private_drive/secrets.txt", resolved_root) })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(traversal_pull.status(), StatusCode::FORBIDDEN);
+
+        // Valid pull inside whitelist succeeds with SHA-256 and bytes
+        let ok_pull = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/p2p/fs/pull")
+                    .header("x-jarvis-secret", "test-secret-123")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": format!("{}/sub/report.pdf", resolved_root) })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_pull.status(), StatusCode::OK);
+        let pulled_bytes = axum::body::to_bytes(ok_pull.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&pulled_bytes[..], b"pdf-content");
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn p2p_distributed_routes_enforce_admin_rbac_and_run_probe() {
+        let (state, db_path) = setup_test_state().await;
+        let app = build_router(state);
+
+        // Guest token is forbidden from capabilities & tasks/run
+        let guest_caps = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/p2p/capabilities")
+                    .header("authorization", "Bearer jhm-guest-mock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_caps.status(), StatusCode::FORBIDDEN);
+
+        let guest_run = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/p2p/tasks/run")
+                    .header("authorization", "Bearer jhm-guest-mock")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"taskKind":"system_probe"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_run.status(), StatusCode::FORBIDDEN);
+
+        // Pairing secret passes and runs system_probe cleanly
+        let ok_caps = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/p2p/capabilities")
+                    .header("x-jarvis-secret", "test-secret-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_caps.status(), StatusCode::OK);
+
+        let ok_run = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/p2p/tasks/run")
+                    .header("x-jarvis-secret", "test-secret-123")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"taskKind":"system_probe"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_run.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_run.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["taskKind"], "system_probe");
+
         let _ = fs::remove_file(&db_path);
     }
 }

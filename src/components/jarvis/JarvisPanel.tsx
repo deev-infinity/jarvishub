@@ -1,35 +1,55 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  CheckCircle2,
+  BookOpen,
+  Box,
+  Camera,
+  Check,
   Clipboard,
   Copy,
+  Cpu,
   FileWarning,
   Globe,
+  Loader2,
   Maximize2,
   Mic,
   Minimize2,
   PanelRightClose,
   PanelRightOpen,
+  Pencil,
   Radio,
   RefreshCw,
   Send,
   Settings2,
+  ShieldAlert,
   Sparkles,
   Square,
   Trash2,
-  Wrench,
-  XCircle,
+  Volume2,
+  VolumeX,
+  X,
 } from "lucide-react";
 import { useGeminiLive } from "../../hooks/useGeminiLive";
+import { executeTool } from "../../services/jarvisAgent";
 import {
   copyToClipboard,
   readActiveBrowserTab,
   readLocalClipboard,
 } from "../../services/tauri";
 import { useJarvisStore } from "../../store/useJarvisStore";
-import type { JarvisCoreState } from "../../types";
+import type { AssistantPersonaMode, JarvisCoreState } from "../../types";
 import { JarvisCore } from "./JarvisCore";
-import { JarvisSettingsModal } from "./JarvisSettingsModal";
+import {
+  JarvisSettingsModal,
+  type JarvisSettingsTab,
+} from "./JarvisSettingsModal";
+import { ToolCallCard } from "./ToolCallCard";
+
+const PERSONA_PILLS: Array<{ id: AssistantPersonaMode; label: string }> = [
+  { id: "core", label: "Core" },
+  { id: "dev", label: "Dev" },
+  { id: "ops", label: "Ops" },
+  { id: "voice", label: "Voice" },
+];
 
 const QUICK_PROMPTS = [
   "Статус системы",
@@ -43,26 +63,50 @@ export function JarvisPanel() {
     jarvisPanelMode,
     jarvisThinking,
     jarvisLiveVoice,
-    pendingFileEdit,
+    assistantName,
+    assistantMode,
+    activeToolName,
+    pendingVisionCapture,
+    visionCapturing,
+    visionAutoAnalyze,
+    pendingActionConfirmation,
+    pendingSkillProposal,
     setJarvisPanelMode,
     toggleJarvisFullscreen,
+    setAssistantName,
+    setAssistantMode,
+    setPendingVisionCapture,
+    setVisionAutoAnalyze,
+    captureVisionScreenshot,
     sendJarvisPrompt,
     appendJarvisExchange,
     clearJarvisHistory,
-    resolveFileEditConfirmation,
+    resolveActionConfirmation,
+    approvePendingSkillProposal,
+    rejectPendingSkillProposal,
     pushToast,
   } = useJarvisStore();
 
   const [input, setInput] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<JarvisSettingsTab>("general");
+  const [editingName, setEditingName] = useState(false);
+  const jobs = useJarvisStore((s) => s.jobs);
+  const [nameDraft, setNameDraft] = useState(assistantName);
+  const [speakingMessageId, setSpeakingMessageId] = useState<number | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  useEffect(() => {
+    setNameDraft(assistantName);
+  }, [assistantName]);
+
   const handleSubmitPrompt = useCallback(
     async (rawText: string) => {
       const clean = rawText.trim();
-      if (!clean) return;
+      const hasAttachment = Boolean(useJarvisStore.getState().pendingVisionCapture);
+      if (!clean && !hasAttachment) return;
       setInput("");
       await sendJarvisPrompt(clean);
     },
@@ -106,6 +150,34 @@ export function JarvisPanel() {
     }
   };
 
+  const handleBlackboxFromClipboard = async () => {
+    try {
+      const clip = await readLocalClipboard();
+      if (!clip.trim()) {
+        pushToast({ type: "warning", title: "Буфер обмена пуст" });
+        return;
+      }
+      const { output, log } = await executeTool("blackbox_process_note", {
+        text: clip,
+        source: "inline",
+        output_kind: "auto",
+        save_as_note: false,
+      });
+      await appendJarvisExchange("user", "Чёрный ящик: структурировать буфер обмена");
+      await appendJarvisExchange(
+        "assistant",
+        String(output.markdown ?? "Готово."),
+        [log]
+      );
+    } catch (err) {
+      pushToast({
+        type: "error",
+        title: "Ошибка Чёрного ящика",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   const handleSummarizeBrowserTab = async () => {
     try {
       const tab = await readActiveBrowserTab();
@@ -135,14 +207,29 @@ export function JarvisPanel() {
     jarvisMessages,
     jarvisThinking,
     jarvisPanelMode,
+    pendingActionConfirmation,
     live.liveUserText,
     live.liveModelText,
+    live.liveTools,
   ]);
 
-  // Global Cmd+J / Ctrl+J shortcut for Fullscreen "Пульт Джарвиса"
+  // Global shortcuts: Cmd/Ctrl+Shift+J -> Vision screen capture, Cmd/Ctrl+Shift+M -> Hands-Free Voice, Cmd/Ctrl+J -> Fullscreen HUD
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        void captureVisionScreenshot("screen", { openPanel: true }).then((cap) => {
+          if (cap) {
+            window.setTimeout(() => inputRef.current?.focus(), 60);
+          }
+        });
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        if (jarvisPanelMode === "collapsed") {
+          setJarvisPanelMode("dock");
+        }
+        live.toggleSession();
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "j") {
         e.preventDefault();
         toggleJarvisFullscreen();
       } else if (e.key === "Escape" && jarvisPanelMode === "fullscreen") {
@@ -151,7 +238,58 @@ export function JarvisPanel() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [jarvisPanelMode, setJarvisPanelMode, toggleJarvisFullscreen]);
+  }, [
+    captureVisionScreenshot,
+    jarvisPanelMode,
+    live,
+    setJarvisPanelMode,
+    toggleJarvisFullscreen,
+  ]);
+
+  const handleBriefingTrigger = useCallback(() => {
+    const prompt =
+      "Сделай краткий брифинг: статус устройства, текущий раздел, подключённые пиры в сети и приоритетные задачи CRM.";
+    if (live.isActive && live.sendTextTurn(prompt)) {
+      return;
+    }
+    void handleSubmitPrompt(prompt);
+  }, [handleSubmitPrompt, live]);
+
+  const handleSpeakMessage = useCallback(
+    (msgId: number, text: string) => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+      const synth = window.speechSynthesis;
+      if (speakingMessageId === msgId) {
+        synth.cancel();
+        setSpeakingMessageId(null);
+        return;
+      }
+      synth.cancel();
+      const clean = text.replace(/[`*_#>-]/g, " ").trim();
+      if (!clean) return;
+      const utter = new SpeechSynthesisUtterance(clean);
+      const voices = synth.getVoices();
+      const preferredMale = voices.find((v) =>
+        /(?:Юрий|Yuri|Dmitry|Pavel)/i.test(v.name)
+      );
+      if (preferredMale) utter.voice = preferredMale;
+      utter.pitch = 0.92;
+      utter.rate = 1.03;
+      utter.onend = () => setSpeakingMessageId(null);
+      utter.onerror = () => setSpeakingMessageId(null);
+      setSpeakingMessageId(msgId);
+      synth.speak(utter);
+    },
+    [speakingMessageId]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   const coreState: JarvisCoreState =
     jarvisThinking || live.isConnecting || live.isReconnecting
@@ -227,11 +365,51 @@ export function JarvisPanel() {
           <div className="w-7 h-7 rounded-lg bg-sky-500/15 border border-sky-500/35 flex items-center justify-center text-sky-400 shrink-0">
             <Sparkles className="w-3.5 h-3.5" />
           </div>
-          <div className="min-w-0">
-            <h2 className="text-xs font-semibold text-slate-100 truncate">
-              {isFullscreen ? "Пульт Джарвиса" : "Джарвис Ассистент"}
-            </h2>
-            <p className="text-[10px] text-slate-500 font-mono">
+          <div className="min-w-0 flex-1">
+            {editingName ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setEditingName(false);
+                  void setAssistantName(nameDraft);
+                }}
+                className="flex items-center gap-1"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={nameDraft}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  onBlur={() => {
+                    setEditingName(false);
+                    void setAssistantName(nameDraft);
+                  }}
+                  className="w-32 rounded bg-[#0B0D10] border border-sky-500/60 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="p-0.5 rounded text-emerald-400 hover:text-emerald-300"
+                  title="Сохранить имя"
+                >
+                  <Check className="w-3 h-3" />
+                </button>
+              </form>
+            ) : (
+              <div className="flex items-center gap-1 min-w-0">
+                <h2 className="text-xs font-semibold text-slate-100 truncate">
+                  {isFullscreen ? `${assistantName} • Пульт` : assistantName}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setEditingName(true)}
+                  title="Переименовать ассистента"
+                  className="p-0.5 rounded text-slate-500 hover:text-sky-300 transition-colors shrink-0"
+                >
+                  <Pencil className="w-2.5 h-2.5" />
+                </button>
+              </div>
+            )}
+            <p className="text-[10px] text-slate-500 font-mono truncate">
               {live.isReconnecting
                 ? "Обновляю сессию…"
                 : live.isActive
@@ -240,7 +418,7 @@ export function JarvisPanel() {
                 ? "Ошибка Live-соединения"
                 : isFullscreen
                 ? "Fullscreen HUD • Esc"
-                : "Текстовый режим • ⌘J"}
+                : `${assistantMode.toUpperCase()} • ⌘J • ⌘⇧J экран`}
             </p>
           </div>
         </div>
@@ -261,7 +439,23 @@ export function JarvisPanel() {
 
           <button
             type="button"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => {
+              setSettingsTab("jobs");
+              setSettingsOpen(true);
+            }}
+            title="Фоновые воркеры и распределённые узлы"
+            className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-[10px] font-mono text-emerald-300 hover:border-emerald-500/40 transition-colors"
+          >
+            <Cpu className="w-3 h-3" />
+            <span>{jobs.filter((j) => j.enabled).length}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsTab("general");
+              setSettingsOpen(true);
+            }}
             title="Настройки Джарвиса (API Key и голос Gemini Live)"
             className="p-1.5 rounded-md bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-400 hover:text-sky-300 transition-colors"
           >
@@ -309,6 +503,30 @@ export function JarvisPanel() {
         </div>
       </div>
 
+      {/* Quick Persona Mode Switcher */}
+      <div className="px-3 py-1.5 border-b border-[#1F2430] bg-[#0B0D10]/70 flex items-center justify-between gap-2">
+        <span className="text-[10px] text-slate-500 font-mono">Режим:</span>
+        <div className="flex items-center gap-1">
+          {PERSONA_PILLS.map((m) => {
+            const active = assistantMode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => void setAssistantMode(m.id)}
+                className={`px-2 py-0.5 rounded text-[10px] font-medium border transition-colors ${
+                  active
+                    ? "bg-sky-500/20 border-sky-400/50 text-sky-200"
+                    : "bg-[#12151C] border-[#1F2430] text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {m.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Neural Core + Conversation Area */}
       <div
         className={`flex-1 min-h-0 flex ${
@@ -320,14 +538,29 @@ export function JarvisPanel() {
           className={`flex flex-col items-center justify-center border-[#1F2430] ${
             isFullscreen
               ? "lg:w-96 py-8 px-6 border-b lg:border-b-0 lg:border-r"
-              : "py-3 px-4 border-b bg-[#0B0D10]/60"
+              : "py-2.5 px-3 border-b bg-[#0B0D10]/60"
           }`}
         >
           <JarvisCore
             state={coreState}
             audioLevel={live.audioLevel}
-            size={isFullscreen ? 240 : 148}
+            size={isFullscreen ? 220 : 140}
+            assistantName={assistantName}
+            activeToolName={activeToolName}
+            isLiveActive={live.isActive}
+            isCapturingScreen={visionCapturing}
             onClick={live.toggleSession}
+            onCaptureScreen={() =>
+              void captureVisionScreenshot("screen").then((cap) => {
+                if (cap) window.setTimeout(() => inputRef.current?.focus(), 60);
+              })
+            }
+            onCaptureWindow={() =>
+              void captureVisionScreenshot("active_window").then((cap) => {
+                if (cap) window.setTimeout(() => inputRef.current?.focus(), 60);
+              })
+            }
+            onBriefing={handleBriefingTrigger}
           />
 
           {live.isActive && (
@@ -344,9 +577,25 @@ export function JarvisPanel() {
                   : live.isConnecting
                   ? "Подключение к Gemini Live..."
                   : live.isSpeaking
-                  ? "Джарвис говорит (можно перебить)"
-                  : "Gemini Live слушает..."}
+                  ? "Говорит (можно перебить)"
+                  : "Hands-Free слушает..."}
               </span>
+              <button
+                type="button"
+                onClick={() =>
+                  void setAssistantMode(
+                    assistantMode === "voice" ? "core" : "voice"
+                  )
+                }
+                title="Переключить краткий режим «В дороге / без воды»"
+                className={`px-2 py-0.5 rounded-md text-[10px] border transition-colors ${
+                  assistantMode === "voice"
+                    ? "bg-sky-500/20 border-sky-400 text-sky-200"
+                    : "bg-[#12151C] border-[#1F2430] text-slate-300 hover:text-sky-300"
+                }`}
+              >
+                В дороге
+              </button>
               {live.isSpeaking && (
                 <button
                   type="button"
@@ -388,7 +637,10 @@ export function JarvisPanel() {
         {/* Messages + Input */}
         <div className="flex-1 min-h-0 flex flex-col">
           <div className="flex-1 overflow-y-auto p-4 space-y-3">
-            {jarvisMessages.length === 0 && !live.liveUserText && !live.liveModelText ? (
+            {jarvisMessages.length === 0 &&
+            !live.liveUserText &&
+            !live.liveModelText &&
+            live.liveTools.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center px-3 py-6 space-y-3">
                 <p className="text-xs text-slate-400 leading-relaxed max-w-xs">
                   Готов к работе. Пишите команды текстом для тихих ответов или
@@ -424,10 +676,54 @@ export function JarvisPanel() {
                           : "bg-[#12151C] border border-[#1F2430] text-slate-200"
                       }`}
                     >
+                      {msg.attachment?.kind === "image" && msg.attachment.base64 && (
+                        <div className="mb-2 rounded-lg overflow-hidden border border-sky-500/30 bg-[#0B0D10]">
+                          <img
+                            src={`data:${msg.attachment.mimeType};base64,${msg.attachment.base64}`}
+                            alt="Скриншот экрана"
+                            className="max-h-40 w-full object-contain bg-black/50"
+                          />
+                          {msg.attachment.width && msg.attachment.height && (
+                            <div className="px-2 py-0.5 text-[9px] font-mono text-slate-400 border-t border-[#1F2430] flex items-center justify-between">
+                              <span>
+                                Vision •{" "}
+                                {msg.attachment.mode === "active_window"
+                                  ? "Окно"
+                                  : "Экран"}
+                              </span>
+                              <span>
+                                {msg.attachment.width}×{msg.attachment.height}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {msg.content}
 
                       {!isUser && (
-                        <div className="mt-2 flex justify-end">
+                        <div className="mt-2 flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleSpeakMessage(msg.id, msg.content)}
+                            title={
+                              speakingMessageId === msg.id
+                                ? "Остановить озвучку"
+                                : "Озвучить ответ"
+                            }
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] border transition-colors ${
+                              speakingMessageId === msg.id
+                                ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
+                                : "text-slate-400 hover:text-sky-300 bg-[#0B0D10] border-[#1F2430]"
+                            }`}
+                          >
+                            {speakingMessageId === msg.id ? (
+                              <VolumeX className="w-2.5 h-2.5" />
+                            ) : (
+                              <Volume2 className="w-2.5 h-2.5" />
+                            )}
+                            {speakingMessageId === msg.id ? "Стоп" : "Озвучить"}
+                          </button>
                           <button
                             type="button"
                             onClick={() => {
@@ -447,21 +743,12 @@ export function JarvisPanel() {
                       )}
 
                       {msg.tool_calls.length > 0 && (
-                        <div className="mt-2 pt-2 border-t border-[#1F2430] space-y-1">
+                        <div className="mt-2.5 pt-2 border-t border-[#1F2430] space-y-1.5">
                           {msg.tool_calls.map((tc, idx) => (
-                            <div
+                            <ToolCallCard
                               key={`${tc.name}-${idx}`}
-                              className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400"
-                            >
-                              {tc.ok ? (
-                                <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
-                              ) : (
-                                <XCircle className="w-3 h-3 text-rose-400 shrink-0" />
-                              )}
-                              <Wrench className="w-2.5 h-2.5 text-sky-400 shrink-0" />
-                              <span className="text-sky-300">{tc.name}:</span>
-                              <span className="truncate">{tc.resultSummary}</span>
-                            </div>
+                              toolCall={tc}
+                            />
                           ))}
                         </div>
                       )}
@@ -479,10 +766,20 @@ export function JarvisPanel() {
               </div>
             )}
 
-            {live.liveModelText && (
+            {(live.liveModelText || live.liveTools.length > 0) && (
               <div className="flex flex-col items-start">
-                <div className="max-w-[90%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words bg-[#12151C] border border-emerald-500/35 text-slate-200">
-                  {live.liveModelText}
+                <div className="max-w-[90%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words bg-[#12151C] border border-emerald-500/35 text-slate-200 space-y-2">
+                  {live.liveModelText && <div>{live.liveModelText}</div>}
+                  {live.liveTools.length > 0 && (
+                    <div className="space-y-1.5">
+                      {live.liveTools.map((tc, idx) => (
+                        <ToolCallCard
+                          key={`live-${tc.name}-${idx}`}
+                          toolCall={tc}
+                        />
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -497,37 +794,107 @@ export function JarvisPanel() {
             <div ref={messagesEndRef} />
           </div>
 
-          {/* Confirmation card for append_or_edit_file */}
-          {pendingFileEdit && (
-            <div className="mx-3 mb-2 rounded-xl bg-amber-500/10 border border-amber-500/40 p-3 space-y-2">
+          {/* Human-in-the-loop Skill / Rule Proposal Card */}
+          {pendingSkillProposal && (
+            <div className="mx-3 mb-2 rounded-xl bg-cyan-500/10 border border-cyan-500/45 p-3 space-y-2">
               <div className="flex items-start gap-2">
-                <FileWarning className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <BookOpen className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
                 <div className="min-w-0 flex-1">
-                  <p className="text-xs font-semibold text-amber-200">
-                    Подтвердите изменение файла ({pendingFileEdit.mode === "append" ? "дописать" : "заменить"})
-                  </p>
-                  <p className="text-[10px] font-mono text-slate-400 truncate mt-0.5">
-                    {pendingFileEdit.path}
-                  </p>
-                  <pre className="mt-1.5 max-h-24 overflow-y-auto rounded bg-[#0B0D10] border border-[#1F2430] p-2 text-[10px] font-mono text-slate-300 whitespace-pre-wrap break-all">
-                    {pendingFileEdit.content}
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-cyan-500/20 border border-cyan-400/40 text-cyan-200">
+                      {pendingSkillProposal.kind === "rule" ? "Правило" : "Навык"}
+                    </span>
+                    <p className="text-xs font-semibold text-cyan-100 truncate">
+                      {pendingSkillProposal.title}
+                    </p>
+                  </div>
+                  {pendingSkillProposal.triggerHint && (
+                    <p className="text-[10px] font-mono text-sky-300/90 mt-1">
+                      Триггер: {pendingSkillProposal.triggerHint}
+                    </p>
+                  )}
+                  <pre className="mt-1.5 max-h-24 overflow-y-auto rounded bg-[#0B0D10] border border-[#1F2430] p-2 text-[10px] font-mono text-slate-200 whitespace-pre-wrap break-words">
+                    {pendingSkillProposal.content}
                   </pre>
                 </div>
               </div>
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => resolveFileEditConfirmation(false)}
+                  onClick={() => rejectPendingSkillProposal()}
+                  className="px-2.5 py-1 rounded-md text-[11px] bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-slate-300"
+                >
+                  Отклонить
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void approvePendingSkillProposal()}
+                  className="px-3 py-1 rounded-md text-[11px] font-medium bg-cyan-400 hover:bg-cyan-300 text-slate-950"
+                >
+                  Сохранить
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Unified Confirmation Card for Destructive / System / File-Edit Tools */}
+          {pendingActionConfirmation && (
+            <div
+              className={`mx-3 mb-2 rounded-xl border p-3 space-y-2 ${
+                pendingActionConfirmation.dangerLevel === "danger"
+                  ? "bg-rose-500/10 border-rose-500/45"
+                  : "bg-amber-500/10 border-amber-500/40"
+              }`}
+            >
+              <div className="flex items-start gap-2">
+                {pendingActionConfirmation.dangerLevel === "danger" ? (
+                  <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                ) : (
+                  <FileWarning className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                )}
+                <div className="min-w-0 flex-1">
+                  <p
+                    className={`text-xs font-semibold ${
+                      pendingActionConfirmation.dangerLevel === "danger"
+                        ? "text-rose-200"
+                        : "text-amber-200"
+                    }`}
+                  >
+                    {pendingActionConfirmation.title}
+                  </p>
+                  <p className="text-[11px] text-slate-300 mt-0.5 leading-snug">
+                    {pendingActionConfirmation.description}
+                  </p>
+                  {pendingActionConfirmation.targetLabel && (
+                    <p className="text-[10px] font-mono text-slate-400 truncate mt-1">
+                      {pendingActionConfirmation.targetLabel}
+                    </p>
+                  )}
+                  {pendingActionConfirmation.preview && (
+                    <pre className="mt-1.5 max-h-24 overflow-y-auto rounded bg-[#0B0D10] border border-[#1F2430] p-2 text-[10px] font-mono text-slate-300 whitespace-pre-wrap break-all">
+                      {pendingActionConfirmation.preview}
+                    </pre>
+                  )}
+                </div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => resolveActionConfirmation(false)}
                   className="px-2.5 py-1 rounded-md text-[11px] bg-[#171B24] hover:bg-[#1F2430] border border-[#1F2430] text-slate-300"
                 >
                   Отмена
                 </button>
                 <button
                   type="button"
-                  onClick={() => resolveFileEditConfirmation(true)}
-                  className="px-3 py-1 rounded-md text-[11px] font-medium bg-amber-400 hover:bg-amber-300 text-slate-950"
+                  onClick={() => resolveActionConfirmation(true)}
+                  className={`px-3 py-1 rounded-md text-[11px] font-medium text-slate-950 ${
+                    pendingActionConfirmation.dangerLevel === "danger"
+                      ? "bg-rose-400 hover:bg-rose-300"
+                      : "bg-amber-400 hover:bg-amber-300"
+                  }`}
                 >
-                  Подтвердить запись
+                  Подтвердить
                 </button>
               </div>
             </div>
@@ -553,6 +920,16 @@ export function JarvisPanel() {
                   {lbl}
                 </button>
               ))}
+              <button
+                type="button"
+                disabled={jarvisThinking}
+                onClick={() => void handleBlackboxFromClipboard()}
+                title="Разобрать содержимое буфера в структурированный Markdown-конспект/чек-лист"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/40 text-violet-200 disabled:opacity-40 transition-colors"
+              >
+                <Box className="w-2.5 h-2.5" />
+                Чёрный ящик
+              </button>
             </div>
 
             <div className="flex items-center gap-1">
@@ -570,6 +947,40 @@ export function JarvisPanel() {
               </button>
             </div>
           </div>
+
+          {/* Pending Vision Screenshot Attachment Preview */}
+          {pendingVisionCapture && (
+            <div className="mx-3 mb-2 rounded-xl bg-[#0B0D10] border border-sky-500/40 p-2 flex items-center gap-2.5">
+              <img
+                src={`data:${pendingVisionCapture.mimeType};base64,${pendingVisionCapture.base64}`}
+                alt="Превью скриншота"
+                className="w-16 h-11 rounded-md object-cover border border-[#1F2430] shrink-0"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="text-[11px] font-medium text-sky-200 truncate">
+                  Скриншот прикреплён ({pendingVisionCapture.width}×
+                  {pendingVisionCapture.height})
+                </div>
+                <label className="mt-0.5 inline-flex items-center gap-1.5 text-[10px] text-slate-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={visionAutoAnalyze}
+                    onChange={(e) => void setVisionAutoAnalyze(e.target.checked)}
+                    className="accent-sky-400"
+                  />
+                  <span>Авто-анализ по ⌘⇧J</span>
+                </label>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingVisionCapture(null)}
+                title="Убрать скриншот"
+                className="p-1 rounded hover:bg-[#171B24] text-slate-400 hover:text-rose-300 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Input Bar */}
           <form
@@ -600,19 +1011,37 @@ export function JarvisPanel() {
               )}
             </button>
 
+            <button
+              type="button"
+              disabled={visionCapturing || jarvisThinking}
+              onClick={() =>
+                void captureVisionScreenshot("screen").then((cap) => {
+                  if (cap) window.setTimeout(() => inputRef.current?.focus(), 60);
+                })
+              }
+              title="Глаза Джарвиса: снять экран (⌘⇧J)"
+              className="p-2 rounded-lg border shrink-0 bg-[#12151C] hover:bg-sky-500/15 border-[#1F2430] hover:border-sky-500/45 text-slate-300 hover:text-sky-300 disabled:opacity-40 transition-all"
+            >
+              {visionCapturing ? (
+                <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+              ) : (
+                <Camera className="w-4 h-4" />
+              )}
+            </button>
+
             <input
               ref={inputRef}
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
               disabled={jarvisThinking}
-              placeholder="Команда Джарвису..."
+              placeholder={`Команда: ${assistantName}...`}
               className="flex-1 min-w-0 rounded-lg bg-[#12151C] border border-[#1F2430] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-sky-500/60"
             />
 
             <button
               type="submit"
-              disabled={!input.trim() || jarvisThinking}
+              disabled={(!input.trim() && !pendingVisionCapture) || jarvisThinking}
               className="p-2 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
               title="Отправить"
             >
@@ -623,7 +1052,10 @@ export function JarvisPanel() {
       </div>
 
       {settingsOpen && (
-        <JarvisSettingsModal onClose={() => setSettingsOpen(false)} />
+        <JarvisSettingsModal
+          initialTab={settingsTab}
+          onClose={() => setSettingsOpen(false)}
+        />
       )}
     </aside>
   );

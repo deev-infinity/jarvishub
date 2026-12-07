@@ -4,19 +4,34 @@ import type {
   AccessProfile,
   AssistantFileResult,
   AssistantReadResult,
+  BrowserAutomationReport,
+  BrowserAutomationStep,
   BrowserTabContent,
+  CreateJarvisJobInput,
   CreatedNoteResult,
   DeviceInfo,
   DiscoveredPeer,
+  DistributedTaskRequest,
+  DistributedTaskResult,
   EditorType,
   HardwareStats,
+  JarvisJobRecord,
+  JarvisJobRunRecord,
+  JarvisSkillRecord,
   NetworkSettings,
+  NodeCapabilities,
   PathInspection,
   PeerRecord,
   ProjectRecord,
+  RemoteFsListResponse,
+  RemoteFsPullResult,
+  RemoteFsSearchResponse,
+  RemoteRootInfo,
   RemoteTreeResponse,
+  ScreenCaptureResult,
   SessionControlResult,
   TransferResult,
+  UpsertJarvisSkillInput,
   UpsertProjectInput,
 } from "../types";
 
@@ -87,11 +102,59 @@ export async function getNetworkSettings(): Promise<NetworkSettings> {
 
 export async function updateNetworkSettings(
   pairingSecret: string,
-  defaultTransferDirVal: string
+  defaultTransferDirVal: string,
+  allowedRemoteRoots?: string[]
 ): Promise<NetworkSettings> {
   return invoke<NetworkSettings>("update_network_settings", {
     pairingSecret,
     defaultTransferDirVal,
+    allowedRemoteRoots: allowedRemoteRoots ?? null,
+  });
+}
+
+export async function remoteFsRoots(
+  peerId?: number | null
+): Promise<RemoteRootInfo[]> {
+  return invoke<RemoteRootInfo[]>("remote_fs_roots", {
+    peerId: peerId ?? null,
+  });
+}
+
+export async function remoteFsList(
+  path: string,
+  peerId?: number | null
+): Promise<RemoteFsListResponse> {
+  return invoke<RemoteFsListResponse>("remote_fs_list", {
+    peerId: peerId ?? null,
+    path,
+  });
+}
+
+export async function remoteFsSearch(
+  query: string,
+  peerId?: number | null,
+  rootPath?: string | null,
+  limit?: number | null
+): Promise<RemoteFsSearchResponse> {
+  return invoke<RemoteFsSearchResponse>("remote_fs_search", {
+    peerId: peerId ?? null,
+    query,
+    rootPath: rootPath ?? null,
+    limit: limit ?? null,
+  });
+}
+
+export async function remoteFsPull(
+  peerId: number,
+  remotePath: string,
+  localDestDir?: string | null,
+  attachToNodeId?: number | null
+): Promise<RemoteFsPullResult> {
+  return invoke<RemoteFsPullResult>("remote_fs_pull", {
+    peerId,
+    remotePath,
+    localDestDir: localDestDir ?? null,
+    attachToNodeId: attachToNodeId ?? null,
   });
 }
 
@@ -371,4 +434,107 @@ export async function runProjectDevServer(
   devCommand: string
 ): Promise<string> {
   return invoke<string>("run_project_dev_server", { localPath, devCommand });
+}
+
+export async function captureScreen(
+  mode: "screen" | "active_window" = "screen"
+): Promise<ScreenCaptureResult> {
+  return invoke<ScreenCaptureResult>("capture_screen", { mode });
+}
+
+export async function listJarvisSkills(): Promise<JarvisSkillRecord[]> {
+  return invoke<JarvisSkillRecord[]>("list_jarvis_skills");
+}
+
+export async function upsertJarvisSkill(
+  skill: UpsertJarvisSkillInput
+): Promise<JarvisSkillRecord> {
+  return invoke<JarvisSkillRecord>("upsert_jarvis_skill", { skill });
+}
+
+export async function toggleJarvisSkill(
+  id: number,
+  enabled: boolean
+): Promise<JarvisSkillRecord> {
+  return invoke<JarvisSkillRecord>("toggle_jarvis_skill", { id, enabled });
+}
+
+export async function deleteJarvisSkill(id: number): Promise<void> {
+  return invoke<void>("delete_jarvis_skill", { id });
+}
+
+export async function getLocalNodeCapabilities(): Promise<NodeCapabilities> {
+  return invoke<NodeCapabilities>("get_local_node_capabilities");
+}
+
+export async function setLocalNodeCapabilities(input: {
+  tags: string[];
+  supportsHeavyTasks?: boolean;
+  supportsLocalModels?: boolean;
+  supportsWorkers?: boolean;
+}): Promise<NodeCapabilities> {
+  return invoke<NodeCapabilities>("set_local_node_capabilities", { input });
+}
+
+export async function getPeerCapabilities(
+  peerId?: number | null
+): Promise<NodeCapabilities> {
+  return invoke<NodeCapabilities>("get_peer_capabilities", {
+    peerId: peerId ?? null,
+  });
+}
+
+export async function runDistributedTask(
+  targetNode: string,
+  request: DistributedTaskRequest
+): Promise<DistributedTaskResult> {
+  return invoke<DistributedTaskResult>("run_distributed_task", {
+    targetNode,
+    request,
+  });
+}
+
+export async function listJarvisJobs(): Promise<JarvisJobRecord[]> {
+  return invoke<JarvisJobRecord[]>("list_jarvis_jobs");
+}
+
+export async function createJarvisJob(
+  job: CreateJarvisJobInput
+): Promise<JarvisJobRecord> {
+  return invoke<JarvisJobRecord>("create_jarvis_job", { job });
+}
+
+export async function toggleJarvisJob(
+  id: number,
+  enabled: boolean
+): Promise<JarvisJobRecord> {
+  return invoke<JarvisJobRecord>("toggle_jarvis_job", { id, enabled });
+}
+
+export async function deleteJarvisJob(id: number): Promise<void> {
+  return invoke<void>("delete_jarvis_job", { id });
+}
+
+export async function runJarvisJobNow(id: number): Promise<JarvisJobRunRecord> {
+  return invoke<JarvisJobRunRecord>("run_jarvis_job_now", { id });
+}
+
+export async function listJarvisJobRuns(
+  jobId?: number | null,
+  limit = 20
+): Promise<JarvisJobRunRecord[]> {
+  return invoke<JarvisJobRunRecord[]>("list_jarvis_job_runs", {
+    jobId: jobId ?? null,
+    limit,
+  });
+}
+
+export async function browserAutomate(
+  steps: BrowserAutomationStep[],
+  confirmExternalSubmit = false
+): Promise<BrowserAutomationReport> {
+  return invoke<BrowserAutomationReport>("browser_automate", {
+    steps,
+    confirmExternalSubmit,
+  });
 }

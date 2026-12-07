@@ -1,8 +1,10 @@
 pub mod client;
 pub mod discovery;
+pub mod distributed;
 pub mod mobile_ui;
 pub mod protocol;
 pub mod rbac;
+pub mod remote_fs;
 pub mod server;
 
 use std::collections::HashMap;
@@ -122,6 +124,7 @@ pub async fn init_and_start_network(
     let db_pool = open_sqlite_pool(&db_path).await?;
     let pairing_secret = load_or_create_pairing_secret(&db_pool).await;
     rbac::ensure_default_admin_profile(&db_pool).await;
+    let _ = remote_fs::load_or_init_allowed_remote_roots(&db_pool).await;
 
     let state = Arc::new(
         NetworkState::new(
@@ -148,6 +151,11 @@ pub async fn init_and_start_network(
     let monitor_state = Arc::clone(&state);
     tauri::async_runtime::spawn(async move {
         client::run_peer_monitor_loop(monitor_state).await;
+    });
+
+    let jobs_state = Arc::clone(&state);
+    tauri::async_runtime::spawn(async move {
+        crate::commands::jobs::run_jobs_scheduler_loop(jobs_state).await;
     });
 
     Ok(state)

@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  buildCompactLiveUiSummary,
+  buildHubStateSnapshot,
+} from "../services/hubState";
+import {
   buildSystemInstruction,
   executeTool,
   TOOL_DECLARATIONS,
@@ -134,7 +138,7 @@ function buildLiveContextInstruction(): string {
 
   return (
     base +
-    "\n\nСейчас активен живой голосовой режим Gemini Live. Отвечай живо, естественно и лаконично. Если пользователь просит создать раздел/подраздел или даёт составную команду («создай раздел X, создай папку на диске и привяжи её туда» / «создай папку..., перемести..., добавь в раздел/подраздел...»), выполняй её по шагам через цепочку нативных инструментов (`hub_create_section`, `hub_create_subsection`, `fs_create_directory`, `fs_move_or_copy`, `hub_add_item`, `hub_list_structure`) без использования `create_file` или скриптов." +
+    "\n\nСейчас активен живой голосовой режим Gemini Live. Отвечай живо, естественно и лаконично. Управляй интерфейсом, экраном (Vision), навыками (`skill_propose_save`), распределёнными узлами (`distributed_node_capabilities`, `distributed_run_task`), фоновыми воркерами/пауком (`job_create`, `job_run_now`, `job_toggle`, `job_list`), браузером (`browser_automate`), «Чёрным ящиком» (`blackbox_process_note`), разделами, CRM и дисками." +
     summaryBlock
   );
 }
@@ -153,6 +157,7 @@ export function useGeminiLive(options: {
   const [audioLevel, setAudioLevel] = useState(0);
   const [liveUserText, setLiveUserText] = useState("");
   const [liveModelText, setLiveModelText] = useState("");
+  const [liveTools, setLiveTools] = useState<JarvisToolCallLog[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const setupReadyRef = useRef(false);
@@ -183,6 +188,8 @@ export function useGeminiLive(options: {
   const pendingModelRef = useRef("");
   const pendingToolsRef = useRef<JarvisToolCallLog[]>([]);
   const cancelledToolIdsRef = useRef<Set<string>>(new Set());
+  const lastUiSigRef = useRef("");
+  const uiSyncTimerRef = useRef<number | null>(null);
 
   const commitRef = useRef(options.onCommitMessage);
   commitRef.current = options.onCommitMessage;
@@ -203,6 +210,10 @@ export function useGeminiLive(options: {
     if (reconnectTimerRef.current !== null) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
+    }
+    if (uiSyncTimerRef.current !== null) {
+      window.clearTimeout(uiSyncTimerRef.current);
+      uiSyncTimerRef.current = null;
     }
   }, []);
 
@@ -238,6 +249,7 @@ export function useGeminiLive(options: {
     pendingModelRef.current = "";
     pendingToolsRef.current = [];
     setLiveModelText("");
+    setLiveTools([]);
     if (text || tools.length > 0) {
       void commitRef.current("assistant", text || "Выполнено.", tools);
     }
@@ -397,16 +409,37 @@ export function useGeminiLive(options: {
           continue;
         }
         try {
-          const { output, log } = await executeTool(fc.name, fc.args ?? {});
+          const { output, log, capturedImage } = await executeTool(
+            fc.name,
+            fc.args ?? {}
+          );
           if (fc.id && cancelledToolIdsRef.current.has(fc.id)) {
             cancelledToolIdsRef.current.delete(fc.id);
             continue;
           }
+          if (capturedImage && targetWs.readyState === WebSocket.OPEN) {
+            targetWs.send(
+              JSON.stringify({
+                realtimeInput: {
+                  mediaChunks: [
+                    {
+                      mimeType: capturedImage.mimeType,
+                      data: capturedImage.data,
+                    },
+                  ],
+                },
+              })
+            );
+          }
           pendingToolsRef.current.push(log);
+          setLiveTools([...pendingToolsRef.current]);
+          const liveSnapshot = buildCompactLiveUiSummary(
+            buildHubStateSnapshot(useJarvisStore.getState())
+          );
           responses.push({
             id: fc.id,
             name: fc.name,
-            response: output,
+            response: { ...output, currentScreenState: liveSnapshot },
           });
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
@@ -917,6 +950,117 @@ export function useGeminiLive(options: {
     }
   }, [startSession, stopSession]);
 
+  const sendTextTurn = useCallback((promptText: string): boolean => {
+    const clean = promptText.trim();
+    const ws = wsRef.current;
+    if (
+      !clean ||
+      !isActiveRef.current ||
+      !setupReadyRef.current ||
+      !ws ||
+      ws.readyState !== WebSocket.OPEN
+    ) {
+      return false;
+    }
+    try {
+      ws.send(
+        JSON.stringify({
+          clientContent: {
+            turns: [{ role: "user", parts: [{ text: clean }] }],
+            turnComplete: true,
+          },
+        })
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    const computeUiSig = () => {
+      const s = useJarvisStore.getState();
+      return JSON.stringify([
+        s.assistantName,
+        s.assistantMode,
+        s.mainView,
+        s.sourceViewMode,
+        s.selectedNodeId,
+        s.selectedItemId,
+        s.activeModal,
+        s.selectedTag,
+        s.searchQuery,
+        s.activePeerId,
+        s.drivesDeviceId,
+        s.drivesCurrentPath,
+        s.drivesSelectedEntryPath,
+        s.peers.map((p) => `${p.id}:${p.status}`),
+        s.skills.filter((k) => k.enabled).map((k) => `${k.id}:${k.updatedAt}`),
+        s.jobs.map((j) => `${j.id}:${j.enabled}:${j.lastStatus}`),
+      ]);
+    };
+
+    lastUiSigRef.current = computeUiSig();
+    const unsubscribe = useJarvisStore.subscribe(() => {
+      if (!isActiveRef.current || !setupReadyRef.current || rotatingRef.current) {
+        return;
+      }
+      const nextSig = computeUiSig();
+      if (nextSig === lastUiSigRef.current) return;
+      lastUiSigRef.current = nextSig;
+
+      if (uiSyncTimerRef.current !== null) {
+        window.clearTimeout(uiSyncTimerRef.current);
+      }
+      uiSyncTimerRef.current = window.setTimeout(() => {
+        uiSyncTimerRef.current = null;
+        const ws = wsRef.current;
+        if (
+          !isActiveRef.current ||
+          !setupReadyRef.current ||
+          rotatingRef.current ||
+          !ws ||
+          ws.readyState !== WebSocket.OPEN ||
+          isConversationBusy()
+        ) {
+          return;
+        }
+        const summary = buildCompactLiveUiSummary(
+          buildHubStateSnapshot(useJarvisStore.getState())
+        );
+        try {
+          ws.send(
+            JSON.stringify({
+              clientContent: {
+                turns: [
+                  {
+                    role: "user",
+                    parts: [
+                      {
+                        text: `[Обновление состояния экрана JarvisHub]: ${summary}`,
+                      },
+                    ],
+                  },
+                ],
+                turnComplete: false,
+              },
+            })
+          );
+        } catch {
+          // Ignore transient send error
+        }
+      }, 700);
+    });
+
+    return () => {
+      unsubscribe();
+      if (uiSyncTimerRef.current !== null) {
+        window.clearTimeout(uiSyncTimerRef.current);
+        uiSyncTimerRef.current = null;
+      }
+    };
+  }, [isConversationBusy]);
+
   useEffect(() => {
     return () => {
       manualStopRef.current = true;
@@ -936,9 +1080,11 @@ export function useGeminiLive(options: {
     audioLevel,
     liveUserText,
     liveModelText,
+    liveTools,
     toggleSession,
     stopSession,
     reconnectSession,
+    sendTextTurn,
     interruptPlayback: clearPlaybackQueue,
   };
 }
