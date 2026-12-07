@@ -24,6 +24,16 @@ import {
   readStoredWakeWordEnabled,
   writeStoredWakeWordEnabled,
 } from "../services/wakeWord";
+import {
+  appendMessageToThreads,
+  clearActiveThreadState,
+  clearAllThreadsState,
+  createEmptyThread,
+  createNewThreadState,
+  deleteThreadState,
+  loadOrMigrateJarvisThreads,
+  switchThreadState,
+} from "../services/jarvisThreads";
 import { runJarvisAgentTurn } from "../services/jarvisAgent";
 import {
   captureScreen,
@@ -71,6 +81,7 @@ import type {
   HardwareStats,
   ItemRecord,
   ItemType,
+  JarvisChatThread,
   JarvisJobRecord,
   JarvisJobRunRecord,
   JarvisMessageAttachment,
@@ -141,6 +152,8 @@ interface JarvisState {
   activeTransfer: TransferProgressEvent | null;
 
   jarvisMessages: JarvisMessageRecord[];
+  jarvisThreads: JarvisChatThread[];
+  activeThreadId: string;
   jarvisPanelMode: JarvisPanelMode;
   jarvisThinking: boolean;
   jarvisLiveVoice: string;
@@ -283,6 +296,10 @@ interface JarvisState {
     explicitAttachment?: JarvisMessageAttachment | null
   ) => Promise<string | null>;
   clearJarvisHistory: () => Promise<void>;
+  createNewJarvisChat: () => void;
+  switchJarvisThread: (threadId: string) => void;
+  deleteJarvisThread: (threadId: string) => void;
+  clearAllJarvisThreads: () => Promise<void>;
   requestFileEditConfirmation: (
     req: PendingFileEditRequest
   ) => Promise<boolean>;
@@ -341,6 +358,8 @@ function extractErrorMessage(err: unknown): string {
   return "Произошла неизвестная ошибка";
 }
 
+const initialThread = createEmptyThread();
+
 export const useJarvisStore = create<JarvisState>((set, get) => ({
   deviceInfo: null,
   nodes: [],
@@ -378,6 +397,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   activeTransfer: null,
 
   jarvisMessages: [],
+  jarvisThreads: [initialThread],
+  activeThreadId: initialThread.id,
   jarvisPanelMode: "dock",
   jarvisThinking: false,
   jarvisLiveVoice: "Charon",
@@ -511,6 +532,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       const wakeIdleTimeoutSec = normalizeWakeIdleTimeoutSec(savedWakeTimeout);
       const liveAutoStart = savedLiveAutoStart === "true";
 
+      const threadState = loadOrMigrateJarvisThreads(jarvisMessages);
+
       set({
         deviceInfo,
         nodes,
@@ -520,7 +543,9 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         remoteItems,
         discoveredPeers,
         networkSettings,
-        jarvisMessages,
+        jarvisMessages: threadState.activeMessages,
+        jarvisThreads: threadState.threads,
+        activeThreadId: threadState.activeThreadId,
         hardwareStats,
         accessProfiles,
         projects,
@@ -1270,14 +1295,40 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
     set({ jarvisThinking: true, pendingVisionCapture: null });
     try {
       const historyBefore = get().jarvisMessages;
-      await insertJarvisMessage("user", clean, [], attachment);
-      const afterUser = await fetchJarvisMessages();
-      set({ jarvisMessages: afterUser });
+      const userNext = appendMessageToThreads(
+        get().jarvisThreads,
+        get().activeThreadId,
+        {
+          role: "user",
+          content: clean,
+          toolCalls: [],
+          attachment,
+        }
+      );
+      set({
+        jarvisThreads: userNext.threads,
+        activeThreadId: userNext.activeThreadId,
+        jarvisMessages: userNext.activeMessages,
+      });
+      void insertJarvisMessage("user", clean, [], attachment).catch(() => {});
 
       const result = await runJarvisAgentTurn(clean, historyBefore, attachment);
-      await insertJarvisMessage("assistant", result.replyText, result.toolCalls);
-      const afterAssistant = await fetchJarvisMessages();
-      set({ jarvisMessages: afterAssistant, jarvisThinking: false });
+      const assistantNext = appendMessageToThreads(
+        get().jarvisThreads,
+        get().activeThreadId,
+        {
+          role: "assistant",
+          content: result.replyText,
+          toolCalls: result.toolCalls,
+        }
+      );
+      set({
+        jarvisThreads: assistantNext.threads,
+        activeThreadId: assistantNext.activeThreadId,
+        jarvisMessages: assistantNext.activeMessages,
+        jarvisThinking: false,
+      });
+      void insertJarvisMessage("assistant", result.replyText, result.toolCalls).catch(() => {});
       return result.replyText;
     } catch (err) {
       set({ jarvisThinking: false });
@@ -1425,9 +1476,17 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
     const clean = content.trim();
     if (!clean) return;
     try {
-      await insertJarvisMessage(role, clean, toolCalls, attachment);
-      const updated = await fetchJarvisMessages();
-      set({ jarvisMessages: updated });
+      const next = appendMessageToThreads(
+        get().jarvisThreads,
+        get().activeThreadId,
+        { role, content: clean, toolCalls, attachment }
+      );
+      set({
+        jarvisThreads: next.threads,
+        activeThreadId: next.activeThreadId,
+        jarvisMessages: next.activeMessages,
+      });
+      void insertJarvisMessage(role, clean, toolCalls, attachment).catch(() => {});
     } catch (err) {
       get().pushToast({
         type: "error",
@@ -1439,19 +1498,76 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
 
   clearJarvisHistory: async () => {
     try {
-      await clearJarvisMessages();
-      set({ jarvisMessages: [] });
+      const next = clearActiveThreadState(
+        get().jarvisThreads,
+        get().activeThreadId
+      );
+      set({
+        jarvisThreads: next.threads,
+        activeThreadId: next.activeThreadId,
+        jarvisMessages: next.activeMessages,
+      });
+      void clearJarvisMessages().catch(() => {});
       get().pushToast({
         type: "info",
-        title: "История диалога с Джарвисом очищена",
+        title: "Текущий чат очищен",
       });
     } catch (err) {
       get().pushToast({
         type: "error",
-        title: "Не удалось очистить историю",
+        title: "Не удалось очистить чат",
         description: extractErrorMessage(err),
       });
     }
+  },
+
+  createNewJarvisChat: () => {
+    const next = createNewThreadState(
+      get().jarvisThreads,
+      get().activeThreadId
+    );
+    set({
+      jarvisThreads: next.threads,
+      activeThreadId: next.activeThreadId,
+      jarvisMessages: next.activeMessages,
+    });
+  },
+
+  switchJarvisThread: (threadId) => {
+    const next = switchThreadState(get().jarvisThreads, threadId);
+    if (!next) return;
+    set({
+      jarvisThreads: next.threads,
+      activeThreadId: next.activeThreadId,
+      jarvisMessages: next.activeMessages,
+    });
+  },
+
+  deleteJarvisThread: (threadId) => {
+    const next = deleteThreadState(
+      get().jarvisThreads,
+      get().activeThreadId,
+      threadId
+    );
+    set({
+      jarvisThreads: next.threads,
+      activeThreadId: next.activeThreadId,
+      jarvisMessages: next.activeMessages,
+    });
+  },
+
+  clearAllJarvisThreads: async () => {
+    const next = clearAllThreadsState();
+    set({
+      jarvisThreads: next.threads,
+      activeThreadId: next.activeThreadId,
+      jarvisMessages: next.activeMessages,
+    });
+    void clearJarvisMessages().catch(() => {});
+    get().pushToast({
+      type: "info",
+      title: "Вся история чатов очищена",
+    });
   },
 
   requestFileEditConfirmation: (req) => {

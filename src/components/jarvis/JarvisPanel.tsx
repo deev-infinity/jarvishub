@@ -9,10 +9,14 @@ import {
   Cpu,
   Ear,
   EarOff,
+  Eraser,
   FileWarning,
   Globe,
+  GripHorizontal,
+  History,
   Loader2,
   Maximize2,
+  MessageSquarePlus,
   Mic,
   Minimize2,
   PanelRightClose,
@@ -33,6 +37,12 @@ import {
 import { useGeminiLive } from "../../hooks/useGeminiLive";
 import { useWakeWord } from "../../hooks/useWakeWord";
 import { executeTool } from "../../services/jarvisAgent";
+import {
+  clampCoreSplitHeight,
+  DEFAULT_CORE_SPLIT_HEIGHT,
+  readCoreSplitHeight,
+  writeCoreSplitHeight,
+} from "../../services/jarvisThreads";
 import {
   copyToClipboard,
   readActiveBrowserTab,
@@ -63,6 +73,8 @@ const QUICK_PROMPTS = [
 export function JarvisPanel() {
   const {
     jarvisMessages,
+    jarvisThreads,
+    activeThreadId,
     jarvisPanelMode,
     jarvisThinking,
     jarvisLiveVoice,
@@ -90,6 +102,10 @@ export function JarvisPanel() {
     sendJarvisPrompt,
     appendJarvisExchange,
     clearJarvisHistory,
+    createNewJarvisChat,
+    switchJarvisThread,
+    deleteJarvisThread,
+    clearAllJarvisThreads,
     resolveActionConfirmation,
     approvePendingSkillProposal,
     rejectPendingSkillProposal,
@@ -103,9 +119,15 @@ export function JarvisPanel() {
   const jobs = useJarvisStore((s) => s.jobs);
   const [nameDraft, setNameDraft] = useState(assistantName);
   const [speakingMessageId, setSpeakingMessageId] = useState<number | null>(null);
+  const [coreSplitHeight, setCoreSplitHeight] = useState<number>(() =>
+    readCoreSplitHeight()
+  );
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const splitAreaRef = useRef<HTMLDivElement | null>(null);
   const autoStartedLiveRef = useRef(false);
 
   useEffect(() => {
@@ -349,6 +371,48 @@ export function JarvisPanel() {
     };
   }, []);
 
+  const handleSplitPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const startY = e.clientY;
+      const startHeight = coreSplitHeight;
+      const containerHeight =
+        splitAreaRef.current?.getBoundingClientRect().height ?? null;
+
+      let latestHeight = startHeight;
+      const prevCursor = document.body.style.cursor;
+      const prevSelect = document.body.style.userSelect;
+      document.body.style.cursor = "ns-resize";
+      document.body.style.userSelect = "none";
+
+      const onMove = (ev: PointerEvent) => {
+        const delta = ev.clientY - startY;
+        latestHeight = clampCoreSplitHeight(startHeight + delta, containerHeight);
+        setCoreSplitHeight(latestHeight);
+      };
+
+      const onUp = () => {
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevSelect;
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        writeCoreSplitHeight(latestHeight);
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    },
+    [coreSplitHeight]
+  );
+
+  const handleResetCoreSplitHeight = useCallback(() => {
+    const reset = writeCoreSplitHeight(DEFAULT_CORE_SPLIT_HEIGHT);
+    setCoreSplitHeight(reset);
+  }, []);
+
   const coreState: JarvisCoreState =
     jarvisThinking || live.isConnecting || live.isReconnecting
       ? "thinking"
@@ -415,7 +479,7 @@ export function JarvisPanel() {
 
   const containerClass = isFullscreen
     ? "fixed inset-0 z-40 bg-[#0B0D10]/95 backdrop-blur-xl flex flex-col"
-    : "w-[368px] shrink-0 h-full bg-[#0E1116] border-l border-[#1F2430] flex flex-col";
+    : "relative w-[368px] shrink-0 h-full bg-[#0E1116] border-l border-[#1F2430] flex flex-col";
 
   return (
     <aside className={containerClass}>
@@ -552,14 +616,47 @@ export function JarvisPanel() {
             <Settings2 className="w-3.5 h-3.5" />
           </button>
 
+          <button
+            type="button"
+            onClick={() => {
+              createNewJarvisChat();
+              setHistoryOpen(false);
+            }}
+            title="Новый чат (сохранить текущий и начать чистый)"
+            className="p-1.5 rounded-md bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-400 hover:text-sky-300 transition-colors"
+          >
+            <MessageSquarePlus className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setConfirmClearAll(false);
+              setHistoryOpen((prev) => !prev);
+            }}
+            title={`История чатов (${jarvisThreads.length})`}
+            className={`inline-flex items-center gap-1 px-1.5 py-1.5 rounded-md border transition-colors ${
+              historyOpen
+                ? "bg-sky-500/20 border-sky-400/50 text-sky-200"
+                : "bg-[#12151C] hover:bg-[#171B24] border-[#1F2430] text-slate-400 hover:text-sky-300"
+            }`}
+          >
+            <History className="w-3.5 h-3.5" />
+            {jarvisThreads.length > 1 && (
+              <span className="text-[10px] font-mono leading-none">
+                {jarvisThreads.length}
+              </span>
+            )}
+          </button>
+
           {jarvisMessages.length > 0 && (
             <button
               type="button"
               onClick={() => void clearJarvisHistory()}
-              title="Очистить историю диалога"
+              title="Очистить текущий чат"
               className="p-1.5 rounded-md bg-[#12151C] hover:bg-rose-500/15 border border-[#1F2430] text-slate-400 hover:text-rose-400 transition-colors"
             >
-              <Trash2 className="w-3.5 h-3.5" />
+              <Eraser className="w-3.5 h-3.5" />
             </button>
           )}
 
@@ -593,6 +690,125 @@ export function JarvisPanel() {
         </div>
       </div>
 
+      {/* Chat History Popover */}
+      {historyOpen && (
+        <div className="absolute top-12 right-3 z-30 w-80 max-w-[calc(100%-1.5rem)] rounded-xl bg-[#12151C] border border-[#1F2430] shadow-2xl overflow-hidden">
+          <div className="px-3.5 py-2.5 border-b border-[#1F2430] flex items-center justify-between bg-[#0B0D10]/90">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+              <History className="w-3.5 h-3.5 text-sky-400" />
+              <span>История чатов ({jarvisThreads.length})</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmClearAll(false);
+                setHistoryOpen(false);
+              }}
+              className="p-0.5 rounded text-slate-500 hover:text-slate-200"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="max-h-64 overflow-y-auto divide-y divide-[#1F2430]/70">
+            {jarvisThreads.map((thread) => {
+              const isActiveThread = thread.id === activeThreadId;
+              const dt = new Date(thread.updatedAt);
+              const dateLabel = Number.isNaN(dt.getTime())
+                ? ""
+                : dt.toLocaleString("ru-RU", {
+                    day: "2-digit",
+                    month: "2-digit",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  });
+
+              return (
+                <div
+                  key={thread.id}
+                  className={`flex items-center gap-2 px-3 py-2 transition-colors ${
+                    isActiveThread
+                      ? "bg-sky-500/10"
+                      : "hover:bg-[#171B24]/90"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      switchJarvisThread(thread.id);
+                      setConfirmClearAll(false);
+                      setHistoryOpen(false);
+                    }}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          isActiveThread ? "bg-sky-400" : "bg-slate-600"
+                        }`}
+                      />
+                      <span className="text-xs font-medium text-slate-100 truncate">
+                        {thread.title}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 flex items-center gap-2 text-[10px] font-mono text-slate-500 pl-3">
+                      <span>{thread.messages.length} сообщ.</span>
+                      {dateLabel && <span>• {dateLabel}</span>}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      deleteJarvisThread(thread.id);
+                    }}
+                    title="Удалить чат"
+                    className="p-1 rounded hover:bg-rose-500/15 text-slate-500 hover:text-rose-400 shrink-0 transition-colors"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="px-3 py-2 border-t border-[#1F2430] bg-[#0B0D10]/85 flex items-center justify-between gap-2">
+            {confirmClearAll ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void clearAllJarvisThreads();
+                    setConfirmClearAll(false);
+                    setHistoryOpen(false);
+                  }}
+                  className="flex-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/45 text-rose-200 transition-colors"
+                >
+                  Подтвердить удаление всех?
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearAll(false)}
+                  className="px-2 py-1 rounded-md text-[11px] bg-[#171B24] border border-[#1F2430] text-slate-300 hover:text-slate-100"
+                >
+                  Отмена
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmClearAll(true)}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] bg-[#171B24] hover:bg-rose-500/15 border border-[#1F2430] hover:border-rose-500/35 text-slate-400 hover:text-rose-300 transition-colors"
+              >
+                <Trash2 className="w-3 h-3" />
+                Очистить всю историю
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Quick Persona Mode Switcher */}
       <div className="px-3 py-1.5 border-b border-[#1F2430] bg-[#0B0D10]/70 flex items-center justify-between gap-2">
         <span className="text-[10px] text-slate-500 font-mono">Режим:</span>
@@ -619,22 +835,28 @@ export function JarvisPanel() {
 
       {/* Neural Core + Conversation Area */}
       <div
+        ref={splitAreaRef}
         className={`flex-1 min-h-0 flex ${
           isFullscreen ? "flex-col lg:flex-row max-w-6xl w-full mx-auto" : "flex-col"
         }`}
       >
         {/* Holographic Core Orb */}
         <div
+          style={!isFullscreen ? { height: `${coreSplitHeight}px` } : undefined}
           className={`flex flex-col items-center justify-center border-[#1F2430] ${
             isFullscreen
               ? "lg:w-96 py-8 px-6 border-b lg:border-b-0 lg:border-r"
-              : "py-2.5 px-3 border-b bg-[#0B0D10]/60"
+              : "shrink-0 min-h-[176px] py-2 px-3 bg-[#0B0D10]/60 overflow-hidden"
           }`}
         >
           <JarvisCore
             state={coreState}
             audioLevel={live.audioLevel}
-            size={isFullscreen ? 220 : 140}
+            size={
+              isFullscreen
+                ? 220
+                : Math.max(108, Math.min(148, coreSplitHeight - 82))
+            }
             assistantName={assistantName}
             wakeWordPhrase={wakeWordPhrase}
             wakeWordEnabled={wakeWordEnabled}
@@ -773,8 +995,22 @@ export function JarvisPanel() {
             )}
         </div>
 
+        {/* Interactive Split Divider */}
+        {!isFullscreen && (
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            title="Потяните, чтобы изменить высоту ядра и чата (двойной клик — сброс)"
+            onPointerDown={handleSplitPointerDown}
+            onDoubleClick={handleResetCoreSplitHeight}
+            className="h-2.5 shrink-0 flex items-center justify-center border-y border-[#1F2430] bg-[#0B0D10]/85 hover:bg-sky-500/15 cursor-ns-resize select-none group transition-colors"
+          >
+            <GripHorizontal className="w-4 h-3 text-slate-600 group-hover:text-sky-400 transition-colors" />
+          </div>
+        )}
+
         {/* Messages + Input */}
-        <div className="flex-1 min-h-0 flex flex-col">
+        <div className="flex-1 min-h-[165px] flex flex-col">
           <div className="flex-1 overflow-y-auto p-4 space-y-3">
             {jarvisMessages.length === 0 &&
             !live.liveUserText &&

@@ -290,3 +290,50 @@ test("distributed shell_command and browser submit_form require confirmation and
   assert.equal(caps.output.ok, true);
   assert.deepEqual((caps.output.local as { tags: string[] }).tags, ["apple-silicon", "workers"]);
 });
+
+test("multi-thread Jarvis chat sessions support create, switch, clear active, delete individual, and clear all", async () => {
+  seedStore();
+  await useJarvisStore.getState().clearAllJarvisThreads();
+
+  // 1. Add exchange in first thread
+  await useJarvisStore.getState().appendJarvisExchange("user", "Первый чат: статус");
+  await useJarvisStore.getState().appendJarvisExchange("assistant", "Всё работает.");
+  const firstThreadId = useJarvisStore.getState().activeThreadId;
+  assert.equal(useJarvisStore.getState().jarvisThreads.length, 1);
+  assert.equal(useJarvisStore.getState().jarvisMessages.length, 2);
+  assert.ok(useJarvisStore.getState().jarvisThreads[0].title.includes("Первый чат"));
+
+  // 2. Create new chat while keeping first thread saved
+  useJarvisStore.getState().createNewJarvisChat();
+  const secondThreadId = useJarvisStore.getState().activeThreadId;
+  assert.notEqual(secondThreadId, firstThreadId);
+  assert.equal(useJarvisStore.getState().jarvisThreads.length, 2);
+  assert.equal(useJarvisStore.getState().jarvisMessages.length, 0);
+
+  await useJarvisStore.getState().appendJarvisExchange("user", "Второй чат: брифинг");
+  assert.equal(useJarvisStore.getState().jarvisMessages.length, 1);
+
+  // 3. Switch back to first thread
+  useJarvisStore.getState().switchJarvisThread(firstThreadId);
+  assert.equal(useJarvisStore.getState().activeThreadId, firstThreadId);
+  assert.equal(useJarvisStore.getState().jarvisMessages.length, 2);
+
+  // 4. Clear ONLY active thread without wiping second thread
+  await useJarvisStore.getState().clearJarvisHistory();
+  assert.equal(useJarvisStore.getState().jarvisMessages.length, 0);
+  const preservedSecond = useJarvisStore
+    .getState()
+    .jarvisThreads.find((t) => t.id === secondThreadId);
+  assert.equal(preservedSecond?.messages.length, 1);
+
+  // 5. Delete active thread -> switches cleanly to second thread
+  useJarvisStore.getState().deleteJarvisThread(firstThreadId);
+  assert.equal(useJarvisStore.getState().jarvisThreads.length, 1);
+  assert.equal(useJarvisStore.getState().activeThreadId, secondThreadId);
+  assert.equal(useJarvisStore.getState().jarvisMessages.length, 1);
+
+  // 6. Clear entire chat history -> leaves a single fresh empty thread
+  await useJarvisStore.getState().clearAllJarvisThreads();
+  assert.equal(useJarvisStore.getState().jarvisThreads.length, 1);
+  assert.equal(useJarvisStore.getState().jarvisMessages.length, 0);
+});

@@ -5,6 +5,16 @@ import {
   structureBlackboxMarkdown,
 } from "../src/services/blackbox.ts";
 import {
+  clampCoreSplitHeight,
+  DEFAULT_CORE_SPLIT_HEIGHT,
+  loadOrMigrateJarvisThreads,
+  MAX_CORE_SPLIT_HEIGHT,
+  MIN_CHAT_SPLIT_HEIGHT,
+  MIN_CORE_SPLIT_HEIGHT,
+  readCoreSplitHeight,
+  writeCoreSplitHeight,
+} from "../src/services/jarvisThreads.ts";
+import {
   acquireMicrophoneStreamWithRetry,
   detectDesktopPlatform,
   getVoiceAudioTimings,
@@ -475,6 +485,54 @@ test("platformAudio preserves macOS timings, applies Windows WASAPI timings/retr
     assert.equal(readStoredWakeWordEnabled(true), false);
     writeStoredWakeWordEnabled(true);
     assert.equal(readStoredWakeWordEnabled(false), true);
+  } finally {
+    g.window = prevWin;
+  }
+});
+
+test("core split height clamps bounds and persists in localStorage, and legacy messages migrate cleanly", () => {
+  assert.equal(clampCoreSplitHeight(50, 600), MIN_CORE_SPLIT_HEIGHT);
+  assert.equal(
+    clampCoreSplitHeight(550, 500),
+    Math.min(MAX_CORE_SPLIT_HEIGHT, 500 - MIN_CHAT_SPLIT_HEIGHT)
+  );
+  assert.equal(clampCoreSplitHeight(Number.NaN, 600), DEFAULT_CORE_SPLIT_HEIGHT);
+
+  const storeMap = new Map<string, string>();
+  const g = globalThis as unknown as {
+    window?: {
+      localStorage?: {
+        getItem: (k: string) => string | null;
+        setItem: (k: string, v: string) => void;
+      };
+    };
+  };
+  const prevWin = g.window;
+  g.window = {
+    localStorage: {
+      getItem: (k) => storeMap.get(k) ?? null,
+      setItem: (k, v) => {
+        storeMap.set(k, v);
+      },
+    },
+  };
+  try {
+    assert.equal(readCoreSplitHeight(), DEFAULT_CORE_SPLIT_HEIGHT);
+    writeCoreSplitHeight(285);
+    assert.equal(readCoreSplitHeight(), 285);
+
+    const migrated = loadOrMigrateJarvisThreads([
+      {
+        id: 1,
+        role: "user",
+        content: "Проверь миграцию старых сообщений",
+        tool_calls: [],
+        created_at: "2026-01-01T10:00:00Z",
+      },
+    ]);
+    assert.equal(migrated.threads.length, 1);
+    assert.equal(migrated.activeMessages.length, 1);
+    assert.ok(migrated.threads[0].title.includes("Проверь миграцию"));
   } finally {
     g.window = prevWin;
   }

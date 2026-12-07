@@ -267,6 +267,14 @@ export interface JarvisMessageRecord {
   created_at: string;
 }
 
+export interface JarvisChatThread {
+  id: string;
+  title: string;
+  messages: JarvisMessageRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface CreatedNoteResult {
   filePath: string;
   fileName: string;
