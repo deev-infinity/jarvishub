@@ -14,6 +14,7 @@ import { HardwareStatusBar } from "./components/HardwareStatusBar";
 import { ItemCard } from "./components/ItemCard";
 import { MobileAccessModal } from "./components/MobileAccessModal";
 import { EditItemModal } from "./components/Modals";
+import { NotepadModal } from "./components/NotepadModal";
 import { PeerNetworkModal, TransferModal } from "./components/NetworkModals";
 import { ProjectsBoard } from "./components/ProjectsBoard";
 import { RemoteItemCard } from "./components/RemoteItemCard";
@@ -47,10 +48,12 @@ export function App() {
     sourceViewMode,
     mainView,
     activeModal,
+    activeNotepadPath,
     isLoading,
     initialize,
     selectItem,
     setActiveModal,
+    closeNotepad,
     attachPaths,
     updateItemDetails,
     refreshLocalItems,
@@ -615,6 +618,13 @@ export function App() {
           localItem={transferModal.localItem}
           remoteItem={transferModal.remoteItem}
           onClose={() => setTransferModal(null)}
+        />
+      )}
+
+      {activeNotepadPath && (
+        <NotepadModal
+          filePath={activeNotepadPath}
+          onClose={closeNotepad}
         />
       )}
 

@@ -3,6 +3,7 @@ import {
   Code2,
   Copy,
   ExternalLink,
+  FileText,
   Pencil,
   Pin,
   Send,
@@ -14,6 +15,7 @@ import { openInEditor, openInSystem, openInTerminal } from "../services/tauri";
 import { useJarvisStore } from "../store/useJarvisStore";
 import type { EditorType, ItemRecord, PathInspection, ViewMode } from "../types";
 import { ItemTypeIcon } from "./IconResolver";
+import { isNotepadTextFile } from "./NotepadModal";
 
 interface ItemCardProps {
   item: ItemRecord;
@@ -50,17 +52,22 @@ export function ItemCard({
     activePeerId,
     selectedItemId,
     selectItem,
+    openNotepad,
     pushToast,
     setSelectedTag,
     unlinkItemById,
   } = useJarvisStore();
   const isSelected = selectedItemId === item.id;
+  const isMissing = inspection?.status === "missing";
+  const canOpenNotepad =
+    item.item_type === "file" &&
+    !isMissing &&
+    isNotepadTextFile(item.name, inspection?.extension);
 
   const activePeer =
     peers.find((p) => p.id === activePeerId) ?? peers[0] ?? null;
   const peerOnline = activePeer?.status === "online";
 
-  const isMissing = inspection?.status === "missing";
   const formattedSize = formatBytes(inspection?.sizeBytes);
 
   const runAction = async (fn: () => Promise<void>, errorTitle: string) => {
@@ -118,6 +125,21 @@ export function ItemCard({
               Открыть
             </span>
           </button>
+
+          {item.item_type === "file" && !isMissing && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                openNotepad(item.physical_path);
+              }}
+              title="Открыть и редактировать во встроенном Блокноте JarvisHub"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#171B24] hover:bg-emerald-500/15 border border-[#1F2430] hover:border-emerald-500/40 text-slate-300 hover:text-emerald-300 transition-colors"
+            >
+              <FileText className="w-3 h-3 text-emerald-400" />
+              <span>Блокнот</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -228,9 +250,25 @@ export function ItemCard({
 
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-sm font-medium text-slate-100 truncate">
+              <button
+                type="button"
+                onClick={(e) => {
+                  if (canOpenNotepad) {
+                    e.stopPropagation();
+                    openNotepad(item.physical_path);
+                  }
+                }}
+                className={`text-sm font-medium text-slate-100 truncate text-left ${
+                  canOpenNotepad ? "hover:text-emerald-300 cursor-pointer" : ""
+                }`}
+                title={
+                  canOpenNotepad
+                    ? "Нажмите, чтобы открыть во встроенном Блокноте"
+                    : item.name
+                }
+              >
                 {item.name}
-              </span>
+              </button>
               {item.is_pinned && (
                 <Pin className="w-3 h-3 text-sky-400 shrink-0" />
               )}
@@ -307,9 +345,25 @@ export function ItemCard({
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <h3 className="text-sm font-semibold text-slate-100 truncate">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    if (canOpenNotepad) {
+                      e.stopPropagation();
+                      openNotepad(item.physical_path);
+                    }
+                  }}
+                  className={`text-sm font-semibold text-slate-100 truncate text-left ${
+                    canOpenNotepad ? "hover:text-emerald-300 cursor-pointer" : ""
+                  }`}
+                  title={
+                    canOpenNotepad
+                      ? "Нажмите, чтобы открыть во встроенном Блокноте"
+                      : item.name
+                  }
+                >
                   {item.name}
-                </h3>
+                </button>
                 {item.is_pinned && (
                   <Pin className="w-3 h-3 text-sky-400 shrink-0" />
                 )}

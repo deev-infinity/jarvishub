@@ -32,6 +32,8 @@ import {
   createNewThreadState,
   deleteThreadState,
   loadOrMigrateJarvisThreads,
+  renameThreadState,
+  serializeThreadsForSqlite,
   switchThreadState,
 } from "../services/jarvisThreads";
 import { runJarvisAgentTurn } from "../services/jarvisAgent";
@@ -75,6 +77,7 @@ import type {
   AccessProfile,
   ActiveModalType,
   AssistantPersonaMode,
+  ChatAttachmentReadResult,
   CreateJarvisJobInput,
   DeviceInfo,
   DiscoveredPeer,
@@ -161,6 +164,8 @@ interface JarvisState {
   assistantMode: AssistantPersonaMode;
   activeToolName: string | null;
   pendingVisionCapture: ScreenCaptureResult | null;
+  pendingFileAttachment: ChatAttachmentReadResult | null;
+  activeNotepadPath: string | null;
   visionCapturing: boolean;
   visionAutoAnalyze: boolean;
   wakeWordEnabled: boolean;
@@ -276,6 +281,9 @@ interface JarvisState {
   setAssistantMode: (mode: AssistantPersonaMode) => Promise<void>;
   setActiveToolName: (toolName: string | null) => void;
   setPendingVisionCapture: (capture: ScreenCaptureResult | null) => void;
+  setPendingFileAttachment: (file: ChatAttachmentReadResult | null) => void;
+  openNotepad: (path: string) => void;
+  closeNotepad: () => void;
   setVisionAutoAnalyze: (enabled: boolean) => Promise<void>;
   setWakeWordEnabled: (enabled: boolean) => Promise<void>;
   setWakeWordPhrase: (phrase: string) => Promise<void>;
@@ -283,7 +291,11 @@ interface JarvisState {
   setLiveAutoStart: (enabled: boolean) => Promise<void>;
   captureVisionScreenshot: (
     mode?: "screen" | "active_window",
-    options?: { openPanel?: boolean; autoAnalyze?: boolean }
+    options?: {
+      openPanel?: boolean;
+      autoAnalyze?: boolean;
+      analysisPrompt?: string;
+    }
   ) => Promise<ScreenCaptureResult | null>;
   appendJarvisExchange: (
     role: "user" | "assistant",
@@ -298,6 +310,7 @@ interface JarvisState {
   clearJarvisHistory: () => Promise<void>;
   createNewJarvisChat: () => void;
   switchJarvisThread: (threadId: string) => void;
+  renameJarvisThread: (threadId: string, title: string) => Promise<void>;
   deleteJarvisThread: (threadId: string) => void;
   clearAllJarvisThreads: () => Promise<void>;
   requestFileEditConfirmation: (
@@ -360,6 +373,18 @@ function extractErrorMessage(err: unknown): string {
 
 const initialThread = createEmptyThread();
 
+function syncThreadsToSqlite(
+  threads: JarvisChatThread[],
+  activeThreadId: string
+): void {
+  try {
+    void saveSetting("jarvis_chat_threads", serializeThreadsForSqlite(threads)).catch(() => {});
+    void saveSetting("jarvis_active_thread_id", activeThreadId).catch(() => {});
+  } catch {
+    // ignore SQLite write outside Tauri
+  }
+}
+
 export const useJarvisStore = create<JarvisState>((set, get) => ({
   deviceInfo: null,
   nodes: [],
@@ -406,6 +431,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   assistantMode: "core",
   activeToolName: null,
   pendingVisionCapture: null,
+  pendingFileAttachment: null,
+  activeNotepadPath: null,
   visionCapturing: false,
   visionAutoAnalyze: false,
   wakeWordEnabled: readStoredWakeWordEnabled(true),
@@ -478,6 +505,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         savedWakePhrase,
         savedWakeTimeout,
         savedLiveAutoStart,
+        savedChatThreads,
+        savedActiveThreadId,
       ] = await Promise.all([
         fetchAllNodes(),
         fetchAllItems(),
@@ -500,6 +529,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         getSetting("jarvis_wake_word_phrase").catch(() => null),
         getSetting("jarvis_wake_idle_timeout_sec").catch(() => null),
         getSetting("jarvis_live_auto_start").catch(() => null),
+        getSetting("jarvis_chat_threads").catch(() => null),
+        getSetting("jarvis_active_thread_id").catch(() => null),
       ]);
 
       const rootIds = nodes
@@ -532,7 +563,12 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       const wakeIdleTimeoutSec = normalizeWakeIdleTimeoutSec(savedWakeTimeout);
       const liveAutoStart = savedLiveAutoStart === "true";
 
-      const threadState = loadOrMigrateJarvisThreads(jarvisMessages);
+      const threadState = loadOrMigrateJarvisThreads(
+        jarvisMessages,
+        savedChatThreads,
+        savedActiveThreadId
+      );
+      syncThreadsToSqlite(threadState.threads, threadState.activeThreadId);
 
       set({
         deviceInfo,
@@ -1272,6 +1308,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
 
   sendJarvisPrompt: async (text, explicitAttachment) => {
     const pendingCapture = get().pendingVisionCapture;
+    const pendingFile = get().pendingFileAttachment;
     const attachment: JarvisMessageAttachment | null =
       explicitAttachment !== undefined
         ? explicitAttachment
@@ -1285,14 +1322,34 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
             mode: pendingCapture.mode,
             capturedAt: pendingCapture.capturedAt,
           }
+        : pendingFile
+        ? {
+            kind: pendingFile.kind === "image" ? "image" : "file",
+            mimeType: pendingFile.mimeType,
+            base64: pendingFile.base64 ?? undefined,
+            name: pendingFile.name,
+            path: pendingFile.path,
+            sizeBytes: pendingFile.sizeBytes,
+            textContent: pendingFile.textContent ?? undefined,
+            extension: pendingFile.extension,
+            truncated: pendingFile.truncated,
+          }
         : null;
 
     const clean =
       text.trim() ||
-      (attachment ? "Проанализируй прикреплённый скриншот экрана." : "");
+      (pendingCapture
+        ? "Проанализируй прикреплённый скриншот экрана."
+        : pendingFile
+        ? `Изучи прикреплённый файл «${pendingFile.name}» и дай подробный разбор.`
+        : "");
     if (!clean || get().jarvisThinking) return null;
 
-    set({ jarvisThinking: true, pendingVisionCapture: null });
+    set({
+      jarvisThinking: true,
+      pendingVisionCapture: null,
+      pendingFileAttachment: null,
+    });
     try {
       const historyBefore = get().jarvisMessages;
       const userNext = appendMessageToThreads(
@@ -1310,6 +1367,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         activeThreadId: userNext.activeThreadId,
         jarvisMessages: userNext.activeMessages,
       });
+      syncThreadsToSqlite(userNext.threads, userNext.activeThreadId);
       void insertJarvisMessage("user", clean, [], attachment).catch(() => {});
 
       const result = await runJarvisAgentTurn(clean, historyBefore, attachment);
@@ -1328,6 +1386,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         jarvisMessages: assistantNext.activeMessages,
         jarvisThinking: false,
       });
+      syncThreadsToSqlite(assistantNext.threads, assistantNext.activeThreadId);
       void insertJarvisMessage("assistant", result.replyText, result.toolCalls).catch(() => {});
       return result.replyText;
     } catch (err) {
@@ -1380,6 +1439,12 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   setActiveToolName: (toolName) => set({ activeToolName: toolName }),
 
   setPendingVisionCapture: (capture) => set({ pendingVisionCapture: capture }),
+
+  setPendingFileAttachment: (file) => set({ pendingFileAttachment: file }),
+
+  openNotepad: (path) => set({ activeNotepadPath: path }),
+
+  closeNotepad: () => set({ activeNotepadPath: null }),
 
   setVisionAutoAnalyze: async (enabled) => {
     set({ visionAutoAnalyze: enabled });
@@ -1450,9 +1515,11 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
           : get().visionAutoAnalyze;
 
       if (shouldAutoAnalyze && !get().jarvisThinking) {
-        void get().sendJarvisPrompt(
-          "Посмотри на этот скриншот экрана и кратко объясни, что на нём происходит или есть ли ошибки."
-        );
+        const defaultPrompt =
+          mode === "active_window"
+            ? "Предметный разбор активного окна: определи, какое это приложение и контекст, разбери содержимое (код, терминал, браузер, документ или ошибку) и предложи конкретные шаги и подсказки по этому окну."
+            : "Обзор всего экрана: опиши общую обстановку, какие приложения и окна открыты, есть ли ошибки или предупреждения, какие процессы активны и что требует внимания.";
+        void get().sendJarvisPrompt(options?.analysisPrompt?.trim() || defaultPrompt);
       } else {
         get().pushToast({
           type: "info",
@@ -1486,6 +1553,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         activeThreadId: next.activeThreadId,
         jarvisMessages: next.activeMessages,
       });
+      syncThreadsToSqlite(next.threads, next.activeThreadId);
       void insertJarvisMessage(role, clean, toolCalls, attachment).catch(() => {});
     } catch (err) {
       get().pushToast({
@@ -1507,6 +1575,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         activeThreadId: next.activeThreadId,
         jarvisMessages: next.activeMessages,
       });
+      syncThreadsToSqlite(next.threads, next.activeThreadId);
       void clearJarvisMessages().catch(() => {});
       get().pushToast({
         type: "info",
@@ -1531,6 +1600,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       activeThreadId: next.activeThreadId,
       jarvisMessages: next.activeMessages,
     });
+    syncThreadsToSqlite(next.threads, next.activeThreadId);
   },
 
   switchJarvisThread: (threadId) => {
@@ -1541,6 +1611,20 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       activeThreadId: next.activeThreadId,
       jarvisMessages: next.activeMessages,
     });
+    syncThreadsToSqlite(next.threads, next.activeThreadId);
+  },
+
+  renameJarvisThread: async (threadId, title) => {
+    const updated = renameThreadState(get().jarvisThreads, threadId, title);
+    if (!updated) return;
+    const activeId = get().activeThreadId;
+    set({ jarvisThreads: updated });
+    try {
+      await saveSetting("jarvis_chat_threads", serializeThreadsForSqlite(updated));
+      await saveSetting("jarvis_active_thread_id", activeId);
+    } catch {
+      // ignore setting write outside Tauri
+    }
   },
 
   deleteJarvisThread: (threadId) => {
@@ -1554,6 +1638,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       activeThreadId: next.activeThreadId,
       jarvisMessages: next.activeMessages,
     });
+    syncThreadsToSqlite(next.threads, next.activeThreadId);
   },
 
   clearAllJarvisThreads: async () => {
@@ -1563,6 +1648,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       activeThreadId: next.activeThreadId,
       jarvisMessages: next.activeMessages,
     });
+    syncThreadsToSqlite(next.threads, next.activeThreadId);
     void clearJarvisMessages().catch(() => {});
     get().pushToast({
       type: "info",

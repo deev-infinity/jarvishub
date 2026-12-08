@@ -125,51 +125,109 @@ export function persistJarvisThreads(
   }
 }
 
+export function parseSerializedThreads(
+  rawJson: string | null | undefined,
+  savedActiveId?: string | null
+): {
+  threads: JarvisChatThread[];
+  activeThreadId: string;
+  activeMessages: JarvisMessageRecord[];
+} | null {
+  if (!rawJson) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const sanitized: JarvisChatThread[] = parsed
+      .filter((t): t is JarvisChatThread =>
+        Boolean(t && typeof t === "object" && typeof (t as JarvisChatThread).id === "string")
+      )
+      .map((t) => {
+        const msgs = Array.isArray(t.messages) ? t.messages : [];
+        return {
+          id: t.id,
+          title:
+            typeof t.title === "string" && t.title.trim()
+              ? t.title
+              : deriveThreadTitle(msgs, t.createdAt),
+          isCustomTitle: Boolean(t.isCustomTitle),
+          messages: msgs,
+          createdAt: t.createdAt || new Date().toISOString(),
+          updatedAt: t.updatedAt || t.createdAt || new Date().toISOString(),
+        };
+      });
+    if (sanitized.length === 0) return null;
+    const active = sanitized.find((t) => t.id === savedActiveId) ?? sanitized[0];
+    return {
+      threads: sanitized,
+      activeThreadId: active.id,
+      activeMessages: active.messages,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function serializeThreadsForSqlite(threads: JarvisChatThread[]): string {
+  const compacted = threads.map((t) => ({
+    ...t,
+    messages: t.messages.map((m) =>
+      m.attachment?.base64 && m.attachment.base64.length > 200_000
+        ? {
+            ...m,
+            attachment: { ...m.attachment, base64: undefined },
+          }
+        : m
+    ),
+  }));
+  return JSON.stringify(compacted);
+}
+
 export function loadOrMigrateJarvisThreads(
-  legacyMessages: JarvisMessageRecord[] = []
+  legacyMessages: JarvisMessageRecord[] = [],
+  sqliteThreadsJson?: string | null,
+  sqliteActiveThreadId?: string | null
 ): {
   threads: JarvisChatThread[];
   activeThreadId: string;
   activeMessages: JarvisMessageRecord[];
 } {
+  const fromSqlite = parseSerializedThreads(
+    sqliteThreadsJson,
+    sqliteActiveThreadId
+  );
+
   if (typeof window !== "undefined" && window.localStorage) {
-    try {
-      const raw = window.localStorage.getItem(JARVIS_THREADS_STORAGE_KEY);
-      if (raw !== null) {
-        const parsed = JSON.parse(raw) as unknown;
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          const sanitized: JarvisChatThread[] = parsed
-            .filter((t): t is JarvisChatThread => Boolean(t && typeof t === "object" && typeof (t as JarvisChatThread).id === "string"))
-            .map((t) => {
-              const msgs = Array.isArray(t.messages) ? t.messages : [];
-              return {
-                id: t.id,
-                title:
-                  typeof t.title === "string" && t.title.trim()
-                    ? t.title
-                    : deriveThreadTitle(msgs, t.createdAt),
-                messages: msgs,
-                createdAt: t.createdAt || new Date().toISOString(),
-                updatedAt: t.updatedAt || t.createdAt || new Date().toISOString(),
-              };
-            });
-          if (sanitized.length > 0) {
-            const savedActive = window.localStorage.getItem(
-              JARVIS_ACTIVE_THREAD_STORAGE_KEY
-            );
-            const active =
-              sanitized.find((t) => t.id === savedActive) ?? sanitized[0];
-            return {
-              threads: sanitized,
-              activeThreadId: active.id,
-              activeMessages: active.messages,
-            };
-          }
-        }
-      }
-    } catch {
-      // fall through to migration / fresh thread
+    const rawLocal = window.localStorage.getItem(JARVIS_THREADS_STORAGE_KEY);
+    const savedActiveLocal = window.localStorage.getItem(
+      JARVIS_ACTIVE_THREAD_STORAGE_KEY
+    );
+    const fromLocal = parseSerializedThreads(rawLocal, savedActiveLocal);
+
+    if (fromSqlite && fromLocal) {
+      // Pick whichever store was updated most recently (preserving SQLite renames/edits cleanly)
+      const sqliteMax = fromSqlite.threads.reduce(
+        (max, t) => (t.updatedAt > max ? t.updatedAt : max),
+        ""
+      );
+      const localMax = fromLocal.threads.reduce(
+        (max, t) => (t.updatedAt > max ? t.updatedAt : max),
+        ""
+      );
+      const chosen = sqliteMax >= localMax ? fromSqlite : fromLocal;
+      persistJarvisThreads(chosen.threads, chosen.activeThreadId);
+      return chosen;
     }
+
+    if (fromSqlite) {
+      persistJarvisThreads(fromSqlite.threads, fromSqlite.activeThreadId);
+      return fromSqlite;
+    }
+
+    if (fromLocal) {
+      return fromLocal;
+    }
+  } else if (fromSqlite) {
+    return fromSqlite;
   }
 
   // First-run migration from legacy single-list SQLite `jarvis_messages`
@@ -241,7 +299,9 @@ export function appendMessageToThreads(
   const updatedThread: JarvisChatThread = {
     ...target,
     messages: nextMessages,
-    title: deriveThreadTitle(nextMessages, target.createdAt),
+    title: target.isCustomTitle
+      ? target.title
+      : deriveThreadTitle(nextMessages, target.createdAt),
     updatedAt: nowIso,
   };
 
@@ -306,6 +366,33 @@ export function switchThreadState(
   };
 }
 
+export function renameThreadState(
+  threads: JarvisChatThread[],
+  targetThreadId: string,
+  newTitle: string
+): JarvisChatThread[] | null {
+  const cleanTitle = newTitle.trim();
+  if (!cleanTitle) return null;
+  if (!threads.some((t) => t.id === targetThreadId)) return null;
+  const nowIso = new Date().toISOString();
+  const nextThreads = threads.map((t) =>
+    t.id === targetThreadId
+      ? {
+          ...t,
+          title: cleanTitle,
+          isCustomTitle: true,
+          updatedAt: nowIso,
+        }
+      : t
+  );
+  const activeId =
+    typeof window !== "undefined" && window.localStorage
+      ? window.localStorage.getItem(JARVIS_ACTIVE_THREAD_STORAGE_KEY) || targetThreadId
+      : targetThreadId;
+  persistJarvisThreads(nextThreads, activeId);
+  return nextThreads;
+}
+
 export function clearActiveThreadState(
   threads: JarvisChatThread[],
   activeThreadId: string
@@ -332,7 +419,7 @@ export function clearActiveThreadState(
       ? {
           ...t,
           messages: [],
-          title: "Новый чат",
+          title: t.isCustomTitle ? t.title : "Новый чат",
           updatedAt: nowIso,
         }
       : t

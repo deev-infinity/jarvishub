@@ -2,13 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Box,
-  Camera,
   Check,
   ChevronDown,
   Clipboard,
   Copy,
   Cpu,
   Eraser,
+  FileText,
   FileWarning,
   Globe,
   GripHorizontal,
@@ -20,6 +20,7 @@ import {
   Minimize2,
   PanelRightClose,
   PanelRightOpen,
+  Paperclip,
   Pencil,
   Radio,
   RefreshCw,
@@ -44,7 +45,10 @@ import {
 } from "../../services/jarvisThreads";
 import {
   copyToClipboard,
+  getGeminiApiKey,
+  pickChatAttachmentFile,
   readActiveBrowserTab,
+  readChatAttachment,
   readLocalClipboard,
 } from "../../services/tauri";
 import { useJarvisStore } from "../../store/useJarvisStore";
@@ -81,6 +85,7 @@ export function JarvisPanel() {
     assistantMode,
     activeToolName,
     pendingVisionCapture,
+    pendingFileAttachment,
     visionCapturing,
     visionAutoAnalyze,
     wakeWordEnabled,
@@ -95,6 +100,7 @@ export function JarvisPanel() {
     setAssistantName,
     setAssistantMode,
     setPendingVisionCapture,
+    setPendingFileAttachment,
     setVisionAutoAnalyze,
     setWakeWordEnabled,
     captureVisionScreenshot,
@@ -103,6 +109,7 @@ export function JarvisPanel() {
     clearJarvisHistory,
     createNewJarvisChat,
     switchJarvisThread,
+    renameJarvisThread,
     deleteJarvisThread,
     clearAllJarvisThreads,
     resolveActionConfirmation,
@@ -123,11 +130,15 @@ export function JarvisPanel() {
   );
   const [historyOpen, setHistoryOpen] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
+  const [threadTitleDraft, setThreadTitleDraft] = useState("");
+  const [attachingFile, setAttachingFile] = useState(false);
+  const [startupCheckDone, setStartupCheckDone] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const splitAreaRef = useRef<HTMLDivElement | null>(null);
-  const autoStartedLiveRef = useRef(false);
+  const startupGreetedRef = useRef(false);
 
   useEffect(() => {
     setNameDraft(assistantName);
@@ -136,13 +147,36 @@ export function JarvisPanel() {
   const handleSubmitPrompt = useCallback(
     async (rawText: string) => {
       const clean = rawText.trim();
-      const hasAttachment = Boolean(useJarvisStore.getState().pendingVisionCapture);
+      const stateNow = useJarvisStore.getState();
+      const hasAttachment = Boolean(
+        stateNow.pendingVisionCapture || stateNow.pendingFileAttachment
+      );
       if (!clean && !hasAttachment) return;
       setInput("");
       await sendJarvisPrompt(clean);
     },
     [sendJarvisPrompt]
   );
+
+  const handlePickChatFile = async () => {
+    if (attachingFile || jarvisThinking) return;
+    setAttachingFile(true);
+    try {
+      const pickedPath = await pickChatAttachmentFile();
+      if (!pickedPath) return;
+      const loaded = await readChatAttachment(pickedPath);
+      setPendingFileAttachment(loaded);
+      window.setTimeout(() => inputRef.current?.focus(), 60);
+    } catch (err) {
+      pushToast({
+        type: "error",
+        title: "Не удалось прикрепить файл",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setAttachingFile(false);
+    }
+  };
 
   const live = useGeminiLive({
     voiceName: jarvisLiveVoice,
@@ -167,7 +201,12 @@ export function JarvisPanel() {
 
   const wakeWord = useWakeWord({
     enabled: wakeWordEnabled,
-    paused: live.isActive || live.isConnecting || live.isReconnecting,
+    paused:
+      !isInitialized ||
+      !startupCheckDone ||
+      live.isActive ||
+      live.isConnecting ||
+      live.isReconnecting,
     phrase: wakeWordPhrase,
     assistantName,
     onDetected: (commandTail, matchedPhrase) => {
@@ -183,11 +222,22 @@ export function JarvisPanel() {
   });
 
   useEffect(() => {
-    if (isInitialized && liveAutoStart && !autoStartedLiveRef.current) {
-      autoStartedLiveRef.current = true;
-      void live.startSession();
-    }
-  }, [isInitialized, liveAutoStart, live]);
+    if (!isInitialized || startupGreetedRef.current) return;
+    startupGreetedRef.current = true;
+
+    void (async () => {
+      const shouldGreetAtLaunch = wakeWordEnabled || liveAutoStart;
+      if (!shouldGreetAtLaunch) {
+        setStartupCheckDone(true);
+        return;
+      }
+      const key = (await getGeminiApiKey().catch(() => "")).trim();
+      setStartupCheckDone(true);
+      if (key && !live.isActive) {
+        void live.startSession({ greetOnStart: true });
+      }
+    })();
+  }, [isInitialized, live, liveAutoStart, wakeWordEnabled]);
 
   const handleClipboardAction = async (
     actionLabel: "Перевести" | "Выжимка" | "Ответить" | "Разобрать код"
@@ -679,13 +729,19 @@ export function JarvisPanel() {
             isCapturingScreen={visionCapturing}
             onClick={live.toggleSession}
             onCaptureScreen={() =>
-              void captureVisionScreenshot("screen").then((cap) => {
-                if (cap) window.setTimeout(() => inputRef.current?.focus(), 60);
+              void captureVisionScreenshot("screen", {
+                openPanel: true,
+                autoAnalyze: true,
+                analysisPrompt:
+                  "Обзор всего экрана: опиши общую обстановку, какие приложения и окна открыты, есть ли ошибки или предупреждения, какие процессы активны и что требует внимания.",
               })
             }
             onCaptureWindow={() =>
-              void captureVisionScreenshot("active_window").then((cap) => {
-                if (cap) window.setTimeout(() => inputRef.current?.focus(), 60);
+              void captureVisionScreenshot("active_window", {
+                openPanel: true,
+                autoAnalyze: true,
+                analysisPrompt:
+                  "Предметный разбор активного окна: определи, какое это приложение и контекст, разбери содержимое (код, терминал, браузер, документ или ошибку) и предложи конкретные шаги и подсказки по этому окну.",
               })
             }
             onBriefing={handleBriefingTrigger}
@@ -896,44 +952,105 @@ export function JarvisPanel() {
                         minute: "2-digit",
                       });
 
+                  const isEditingThisThread = editingThreadId === thread.id;
+
+                  const commitThreadRename = () => {
+                    const nextTitle = threadTitleDraft.trim();
+                    setEditingThreadId(null);
+                    if (nextTitle && nextTitle !== thread.title) {
+                      void renameJarvisThread(thread.id, nextTitle);
+                    }
+                  };
+
                   return (
                     <div
                       key={thread.id}
-                      className={`flex items-center gap-2 px-3 py-2 transition-colors ${
+                      className={`flex items-center gap-1.5 px-3 py-2 transition-colors ${
                         isActiveThread
                           ? "bg-sky-500/10"
                           : "hover:bg-[#171B24]/90"
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          switchJarvisThread(thread.id);
-                          setConfirmClearAll(false);
-                          setHistoryOpen(false);
-                        }}
-                        className="min-w-0 flex-1 text-left"
-                      >
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                              isActiveThread ? "bg-sky-400" : "bg-slate-600"
-                            }`}
+                      {isEditingThisThread ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            commitThreadRename();
+                          }}
+                          className="min-w-0 flex-1 flex items-center gap-1"
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            value={threadTitleDraft}
+                            onChange={(e) => setThreadTitleDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") {
+                                e.preventDefault();
+                                setEditingThreadId(null);
+                              }
+                            }}
+                            onBlur={commitThreadRename}
+                            className="w-full rounded bg-[#0B0D10] border border-sky-500/60 px-2 py-1 text-xs text-slate-100 focus:outline-none"
                           />
-                          <span className="text-xs font-medium text-slate-100 truncate">
-                            {thread.title}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-2 text-[10px] font-mono text-slate-500 pl-3">
-                          <span>{thread.messages.length} сообщ.</span>
-                          {dateLabel && <span>• {dateLabel}</span>}
-                        </div>
-                      </button>
+                        </form>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            switchJarvisThread(thread.id);
+                            setConfirmClearAll(false);
+                            setHistoryOpen(false);
+                          }}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                isActiveThread ? "bg-sky-400" : "bg-slate-600"
+                              }`}
+                            />
+                            <span
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                setEditingThreadId(thread.id);
+                                setThreadTitleDraft(thread.title);
+                              }}
+                              title="Двойной клик для переименования чата"
+                              className="text-xs font-medium text-slate-100 truncate"
+                            >
+                              {thread.title}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 flex items-center gap-2 text-[10px] font-mono text-slate-500 pl-3">
+                            <span>{thread.messages.length} сообщ.</span>
+                            {dateLabel && <span>• {dateLabel}</span>}
+                          </div>
+                        </button>
+                      )}
+
+                      {!isEditingThisThread && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingThreadId(thread.id);
+                            setThreadTitleDraft(thread.title);
+                          }}
+                          title="Переименовать чат"
+                          className="p-1.5 rounded hover:bg-[#1F2430] text-slate-500 hover:text-sky-300 shrink-0 transition-colors"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                      )}
 
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (editingThreadId === thread.id) {
+                            setEditingThreadId(null);
+                          }
                           deleteJarvisThread(thread.id);
                         }}
                         title="Удалить этот чат"
@@ -1026,22 +1143,45 @@ export function JarvisPanel() {
                         <div className="mb-2 rounded-lg overflow-hidden border border-sky-500/30 bg-[#0B0D10]">
                           <img
                             src={`data:${msg.attachment.mimeType};base64,${msg.attachment.base64}`}
-                            alt="Скриншот экрана"
+                            alt={msg.attachment.name || "Скриншот экрана"}
                             className="max-h-40 w-full object-contain bg-black/50"
                           />
-                          {msg.attachment.width && msg.attachment.height && (
-                            <div className="px-2 py-0.5 text-[9px] font-mono text-slate-400 border-t border-[#1F2430] flex items-center justify-between">
-                              <span>
-                                Vision •{" "}
-                                {msg.attachment.mode === "active_window"
-                                  ? "Окно"
-                                  : "Экран"}
+                          {(msg.attachment.width || msg.attachment.name) && (
+                            <div className="px-2 py-0.5 text-[9px] font-mono text-slate-400 border-t border-[#1F2430] flex items-center justify-between gap-2">
+                              <span className="truncate">
+                                {msg.attachment.name
+                                  ? msg.attachment.name
+                                  : `Vision • ${
+                                      msg.attachment.mode === "active_window"
+                                        ? "Окно"
+                                        : "Экран"
+                                    }`}
                               </span>
-                              <span>
-                                {msg.attachment.width}×{msg.attachment.height}
-                              </span>
+                              {msg.attachment.width && msg.attachment.height && (
+                                <span className="shrink-0">
+                                  {msg.attachment.width}×{msg.attachment.height}
+                                </span>
+                              )}
                             </div>
                           )}
+                        </div>
+                      )}
+
+                      {msg.attachment?.kind === "file" && (
+                        <div className="mb-2 rounded-lg border border-sky-500/30 bg-[#0B0D10] px-2.5 py-1.5 flex items-center gap-2">
+                          <FileText className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-[11px] font-medium text-sky-200 truncate">
+                              {msg.attachment.name || "Прикреплённый файл"}
+                            </p>
+                            {msg.attachment.sizeBytes !== undefined && (
+                              <p className="text-[9px] font-mono text-slate-500">
+                                {msg.attachment.sizeBytes < 1024
+                                  ? `${msg.attachment.sizeBytes} Б`
+                                  : `${(msg.attachment.sizeBytes / 1024).toFixed(1)} КБ`}
+                              </p>
+                            )}
+                          </div>
                         </div>
                       )}
 
@@ -1328,6 +1468,49 @@ export function JarvisPanel() {
             </div>
           )}
 
+          {/* Pending File Attachment Preview */}
+          {pendingFileAttachment && (
+            <div className="mx-3 mb-2 rounded-xl bg-[#0B0D10] border border-emerald-500/40 p-2 flex items-center gap-2.5">
+              {pendingFileAttachment.kind === "image" && pendingFileAttachment.base64 ? (
+                <img
+                  src={`data:${pendingFileAttachment.mimeType};base64,${pendingFileAttachment.base64}`}
+                  alt={pendingFileAttachment.name}
+                  className="w-12 h-10 rounded-md object-cover border border-[#1F2430] shrink-0"
+                />
+              ) : (
+                <div className="w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center text-emerald-300 shrink-0">
+                  <FileText className="w-4 h-4" />
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="text-[11px] font-medium text-emerald-200 truncate">
+                  {pendingFileAttachment.name}
+                </div>
+                <div className="text-[10px] font-mono text-slate-400 truncate">
+                  {pendingFileAttachment.kind === "pdf"
+                    ? "PDF"
+                    : pendingFileAttachment.kind === "image"
+                    ? "Изображение"
+                    : pendingFileAttachment.kind === "text"
+                    ? "Текст / Код"
+                    : "Файл"}{" "}
+                  •{" "}
+                  {pendingFileAttachment.sizeBytes < 1024
+                    ? `${pendingFileAttachment.sizeBytes} Б`
+                    : `${(pendingFileAttachment.sizeBytes / 1024).toFixed(1)} КБ`}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingFileAttachment(null)}
+                title="Убрать прикреплённый файл"
+                className="p-1 rounded hover:bg-[#171B24] text-slate-400 hover:text-rose-300 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Input Bar */}
           <form
             onSubmit={(e) => {
@@ -1359,19 +1542,15 @@ export function JarvisPanel() {
 
             <button
               type="button"
-              disabled={visionCapturing || jarvisThinking}
-              onClick={() =>
-                void captureVisionScreenshot("screen").then((cap) => {
-                  if (cap) window.setTimeout(() => inputRef.current?.focus(), 60);
-                })
-              }
-              title="Глаза Джарвиса: снять экран (⌘⇧E)"
-              className="p-2 rounded-lg border shrink-0 bg-[#12151C] hover:bg-sky-500/15 border-[#1F2430] hover:border-sky-500/45 text-slate-300 hover:text-sky-300 disabled:opacity-40 transition-all"
+              disabled={attachingFile || jarvisThinking}
+              onClick={() => void handlePickChatFile()}
+              title="Прикрепить любой файл с диска (PDF, DOCX, код, текст, фото)"
+              className="p-2 rounded-lg border shrink-0 bg-[#12151C] hover:bg-emerald-500/15 border-[#1F2430] hover:border-emerald-500/45 text-slate-300 hover:text-emerald-300 disabled:opacity-40 transition-all"
             >
-              {visionCapturing ? (
-                <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+              {attachingFile ? (
+                <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
               ) : (
-                <Camera className="w-4 h-4" />
+                <Paperclip className="w-4 h-4" />
               )}
             </button>
 
@@ -1387,7 +1566,10 @@ export function JarvisPanel() {
 
             <button
               type="submit"
-              disabled={(!input.trim() && !pendingVisionCapture) || jarvisThinking}
+              disabled={
+                (!input.trim() && !pendingVisionCapture && !pendingFileAttachment) ||
+                jarvisThinking
+              }
               className="p-2 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
               title="Отправить"
             >

@@ -15,7 +15,7 @@ use commands::browser::{
 use commands::device::get_device_info;
 use commands::files::{
     assistant_create_file, assistant_edit_file, assistant_read_file, fs_create_directory,
-    fs_move_or_copy,
+    fs_move_or_copy, read_chat_attachment, read_text_file_full,
 };
 use commands::fs_ops::{inspect_path, open_in_editor, open_in_system, open_in_terminal};
 use commands::jarvis::{
@@ -146,6 +146,8 @@ pub fn run() {
             assistant_create_file,
             assistant_read_file,
             assistant_edit_file,
+            read_text_file_full,
+            read_chat_attachment,
             fs_create_directory,
             fs_move_or_copy,
             open_url,

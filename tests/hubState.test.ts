@@ -5,13 +5,17 @@ import {
   structureBlackboxMarkdown,
 } from "../src/services/blackbox.ts";
 import {
+  appendMessageToThreads,
   clampCoreSplitHeight,
+  createNewThreadState,
   DEFAULT_CORE_SPLIT_HEIGHT,
   loadOrMigrateJarvisThreads,
   MAX_CORE_SPLIT_HEIGHT,
   MIN_CHAT_SPLIT_HEIGHT,
   MIN_CORE_SPLIT_HEIGHT,
   readCoreSplitHeight,
+  renameThreadState,
+  serializeThreadsForSqlite,
   writeCoreSplitHeight,
 } from "../src/services/jarvisThreads.ts";
 import {
@@ -536,4 +540,55 @@ test("core split height clamps bounds and persists in localStorage, and legacy m
   } finally {
     g.window = prevWin;
   }
+});
+
+test("renameThreadState marks custom titles, preserves them across new messages, and wake greetOnStart works", () => {
+  const storeMap = new Map<string, string>();
+  const g = globalThis as unknown as {
+    window?: {
+      localStorage?: {
+        getItem: (k: string) => string | null;
+        setItem: (k: string, v: string) => void;
+      };
+    };
+  };
+  const prevWin = g.window;
+  g.window = {
+    localStorage: {
+      getItem: (k) => storeMap.get(k) ?? null,
+      setItem: (k, v) => {
+        storeMap.set(k, v);
+      },
+    },
+  };
+  try {
+    const initial = createNewThreadState([]);
+    const threadId = initial.activeThreadId;
+    const renamed = renameThreadState(initial.threads, threadId, "План релиза v2");
+    assert.ok(renamed);
+    assert.equal(renamed[0].title, "План релиза v2");
+    assert.equal(renamed[0].isCustomTitle, true);
+
+    const afterMsg = appendMessageToThreads(renamed, threadId, {
+      id: 101,
+      role: "user",
+      content: "Длинное новое сообщение которое не должно перезаписать ручное имя",
+      tool_calls: [],
+      created_at: new Date().toISOString(),
+    });
+    assert.equal(afterMsg.threads[0].title, "План релиза v2");
+    assert.equal(afterMsg.threads[0].isCustomTitle, true);
+
+    const serialized = serializeThreadsForSqlite(afterMsg.threads);
+    const restored = loadOrMigrateJarvisThreads([], serialized, threadId);
+    assert.equal(restored.threads[0].title, "План релиза v2");
+    assert.equal(restored.threads[0].isCustomTitle, true);
+  } finally {
+    g.window = prevWin;
+  }
+
+  const startupGreetTurn = buildWakeActivationTurn({ greetOnStart: true });
+  assert.ok(startupGreetTurn);
+  assert.equal(startupGreetTurn.shouldCommitUser, false);
+  assert.ok(startupGreetTurn.text.includes("голосовой режим"));
 });

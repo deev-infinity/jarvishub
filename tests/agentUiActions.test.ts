@@ -13,6 +13,7 @@ const { useJarvisStore } = await import("../src/store/useJarvisStore");
 const { buildSystemInstruction, executeTool, TOOL_DECLARATIONS } = await import(
   "../src/services/jarvisAgent"
 );
+const { isNotepadTextFile } = await import("../src/components/NotepadModal");
 
 function seedStore() {
   useJarvisStore.setState({
@@ -332,7 +333,39 @@ test("multi-thread Jarvis chat sessions support create, switch, clear active, de
   assert.equal(useJarvisStore.getState().activeThreadId, secondThreadId);
   assert.equal(useJarvisStore.getState().jarvisMessages.length, 1);
 
-  // 6. Clear entire chat history -> leaves a single fresh empty thread
+  // 6. Rename second thread manually and verify custom title sticks across exchanges
+  await useJarvisStore.getState().renameJarvisThread(secondThreadId, "Мой рабочий диалог");
+  assert.equal(
+    useJarvisStore.getState().jarvisThreads.find((t) => t.id === secondThreadId)?.title,
+    "Мой рабочий диалог"
+  );
+  await useJarvisStore.getState().appendJarvisExchange("user", "Дополнительный вопрос");
+  assert.equal(
+    useJarvisStore.getState().jarvisThreads.find((t) => t.id === secondThreadId)?.title,
+    "Мой рабочий диалог"
+  );
+
+  // 7. Notepad state and file attachment state transitions work cleanly
+  assert.equal(isNotepadTextFile("README.md", "md"), true);
+  assert.equal(isNotepadTextFile("archive.zip", "zip"), false);
+  useJarvisStore.getState().openNotepad("/tmp/test-note.md");
+  assert.equal(useJarvisStore.getState().activeNotepadPath, "/tmp/test-note.md");
+  useJarvisStore.getState().closeNotepad();
+  assert.equal(useJarvisStore.getState().activeNotepadPath, null);
+
+  useJarvisStore.getState().setPendingFileAttachment({
+    name: "spec.txt",
+    path: "/tmp/spec.txt",
+    extension: "txt",
+    mimeType: "text/plain",
+    sizeBytes: 128,
+    textContent: "Hello spec",
+  });
+  assert.equal(useJarvisStore.getState().pendingFileAttachment?.name, "spec.txt");
+  useJarvisStore.getState().setPendingFileAttachment(null);
+  assert.equal(useJarvisStore.getState().pendingFileAttachment, null);
+
+  // 8. Clear entire chat history -> leaves a single fresh empty thread
   await useJarvisStore.getState().clearAllJarvisThreads();
   assert.equal(useJarvisStore.getState().jarvisThreads.length, 1);
   assert.equal(useJarvisStore.getState().jarvisMessages.length, 0);

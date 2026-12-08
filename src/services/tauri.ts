@@ -7,6 +7,7 @@ import type {
   BrowserAutomationReport,
   BrowserAutomationStep,
   BrowserTabContent,
+  ChatAttachmentReadResult,
   CreateJarvisJobInput,
   CreatedNoteResult,
   DeviceInfo,
@@ -90,6 +91,18 @@ export async function pickSingleFolder(title = "Выберите папку"): P
   const result = await open({
     multiple: false,
     directory: true,
+    title,
+  });
+  if (!result || Array.isArray(result)) return null;
+  return result;
+}
+
+export async function pickChatAttachmentFile(
+  title = "Прикрепить файл в чат Джарвиса"
+): Promise<string | null> {
+  const result = await open({
+    multiple: false,
+    directory: false,
     title,
   });
   if (!result || Array.isArray(result)) return null;
@@ -354,6 +367,18 @@ export async function assistantReadFile(
   path: string
 ): Promise<AssistantReadResult> {
   return invoke<AssistantReadResult>("assistant_read_file", { path });
+}
+
+export async function readTextFileFull(
+  path: string
+): Promise<AssistantReadResult> {
+  return invoke<AssistantReadResult>("read_text_file_full", { path });
+}
+
+export async function readChatAttachment(
+  path: string
+): Promise<ChatAttachmentReadResult> {
+  return invoke<ChatAttachmentReadResult>("read_chat_attachment", { path });
 }
 
 export interface FsDirResult {

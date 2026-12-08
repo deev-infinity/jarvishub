@@ -969,6 +969,7 @@ export function useGeminiLive(options: {
       initialPrompt?: string;
       triggeredByWakeWord?: boolean;
       matchedPhrase?: string;
+      greetOnStart?: boolean;
     }) => {
       if (isActiveRef.current) {
         const cleanTail = startOpts?.initialPrompt?.trim();
@@ -1143,7 +1144,7 @@ export function useGeminiLive(options: {
     if (isActiveRef.current) {
       stopSession();
     } else {
-      void startSession();
+      void startSession({ greetOnStart: true });
     }
   }, [startSession, stopSession]);
 

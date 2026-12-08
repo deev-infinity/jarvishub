@@ -4378,6 +4378,28 @@ export async function runJarvisAgentTurn(
         data: attachment.base64,
       },
     });
+  } else if (attachment?.kind === "file") {
+    if (attachment.base64) {
+      currentParts.push({
+        inlineData: {
+          mimeType: attachment.mimeType || "application/pdf",
+          data: attachment.base64,
+        },
+      });
+    }
+    if (attachment.textContent) {
+      currentParts.push({
+        text: `Прикреплённый файл «${attachment.name ?? "file"}» (${attachment.sizeBytes ?? 0} Б${
+          attachment.truncated ? ", показаны первые 64 КБ" : ""
+        }):\n\`\`\`\n${attachment.textContent}\n\`\`\``,
+      });
+    } else if (!attachment.base64) {
+      currentParts.push({
+        text: `К сообщению прикреплён бинарный файл «${attachment.name ?? "file"}» (расширение: ${
+          attachment.extension || "неизвестно"
+        }, размер: ${attachment.sizeBytes ?? 0} Б, путь: ${attachment.path ?? ""}).`,
+      });
+    }
   }
 
   contents.push({

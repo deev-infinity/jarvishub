@@ -6,6 +6,23 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 const MAX_READ_BYTES: usize = 32 * 1024;
+const MAX_NOTEPAD_READ_BYTES: usize = 512 * 1024;
+const MAX_ATTACHMENT_TEXT_BYTES: usize = 64 * 1024;
+const MAX_ATTACHMENT_MEDIA_BYTES: u64 = 6 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAttachmentReadResult {
+    pub kind: String,
+    pub path: String,
+    pub name: String,
+    pub extension: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub base64: Option<String>,
+    pub text_content: Option<String>,
+    pub truncated: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -420,6 +437,251 @@ pub fn assistant_read_file(path: String) -> Result<AssistantReadResult, String> 
     read_file_impl(&path)
 }
 
+pub fn read_text_file_full_impl(path: &str) -> Result<AssistantReadResult, String> {
+    let target = Path::new(path.trim());
+    if !target.exists() {
+        return Err(format!("Файл не найден на диске: {}", path));
+    }
+    if target.is_dir() {
+        return Err(format!("Указанный путь является папкой, а не файлом: {}", path));
+    }
+
+    let meta = fs::metadata(target)
+        .map_err(|e| format!("Не удалось прочитать метаданные '{}': {}", path, e))?;
+    let total_bytes = meta.len();
+
+    let mut file = fs::File::open(target)
+        .map_err(|e| format!("Не удалось открыть файл '{}': {}", path, e))?;
+
+    let to_read = (total_bytes as usize).min(MAX_NOTEPAD_READ_BYTES);
+    let mut buf = vec![0u8; to_read];
+    let n = file
+        .read(&mut buf)
+        .map_err(|e| format!("Ошибка чтения файла '{}': {}", path, e))?;
+    buf.truncate(n);
+
+    if buf[..buf.len().min(4096)].contains(&0) {
+        return Err("Этот файл содержит бинарные данные и не может быть открыт в Блокноте.".to_string());
+    }
+
+    let content = String::from_utf8_lossy(&buf).into_owned();
+    let truncated = total_bytes > MAX_NOTEPAD_READ_BYTES as u64;
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+
+    Ok(AssistantReadResult {
+        path: target.to_string_lossy().to_string(),
+        name,
+        content,
+        total_bytes,
+        truncated,
+    })
+}
+
+fn image_mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn extract_office_doc_text(path: &Path, ext: &str) -> Option<String> {
+    if !matches!(ext, "docx" | "doc" | "rtf") {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/bin/textutil")
+            .args(["-convert", "txt", "-stdout"])
+            .arg(path)
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !txt.is_empty() {
+                return Some(txt);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if ext == "docx" {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let escaped = path.to_string_lossy().replace('\'', "''");
+            let ps = format!(
+                r#"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::OpenRead('{escaped}')
+try {{
+  $entry = $zip.GetEntry('word/document.xml')
+  if ($entry) {{
+    $sr = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
+    $xml = $sr.ReadToEnd(); $sr.Close()
+    $xml = $xml -replace '</w:p>', "`n"
+    $plain = [System.Text.RegularExpressions.Regex]::Replace($xml, '<[^>]+>', '')
+    [System.Net.WebUtility]::HtmlDecode($plain)
+  }}
+}} finally {{ $zip.Dispose() }}
+"#
+            );
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !txt.is_empty() {
+                    return Some(txt);
+                }
+            }
+        }
+    }
+    let _ = path;
+    None
+}
+
+pub fn read_chat_attachment_impl(path: &str) -> Result<ChatAttachmentReadResult, String> {
+    let target = Path::new(path.trim());
+    if !target.exists() {
+        return Err(format!("Файл не найден на диске: {}", path));
+    }
+    if target.is_dir() {
+        return Err(format!("Нельзя прикрепить папку, выберите файл: {}", path));
+    }
+
+    let meta = fs::metadata(target)
+        .map_err(|e| format!("Не удалось прочитать метаданные '{}': {}", path, e))?;
+    let size_bytes = meta.len();
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let ext = target
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+    let path_str = target.to_string_lossy().to_string();
+
+    if let Some(mime) = image_mime_for_ext(&ext) {
+        if size_bytes > MAX_ATTACHMENT_MEDIA_BYTES {
+            return Err(format!(
+                "Изображение слишком велико ({} МБ, максимум 6 МБ).",
+                size_bytes / (1024 * 1024)
+            ));
+        }
+        let bytes = fs::read(target)
+            .map_err(|e| format!("Не удалось прочитать изображение '{}': {}", path, e))?;
+        let b64 = crate::commands::vision::encode_base64(&bytes);
+        return Ok(ChatAttachmentReadResult {
+            kind: "image".to_string(),
+            path: path_str,
+            name,
+            extension: ext,
+            mime_type: mime.to_string(),
+            size_bytes,
+            base64: Some(b64),
+            text_content: None,
+            truncated: false,
+        });
+    }
+
+    if ext == "pdf" {
+        if size_bytes > MAX_ATTACHMENT_MEDIA_BYTES {
+            return Err(format!(
+                "PDF-файл слишком велик ({} МБ, максимум 6 МБ).",
+                size_bytes / (1024 * 1024)
+            ));
+        }
+        let bytes = fs::read(target)
+            .map_err(|e| format!("Не удалось прочитать PDF '{}': {}", path, e))?;
+        let b64 = crate::commands::vision::encode_base64(&bytes);
+        return Ok(ChatAttachmentReadResult {
+            kind: "pdf".to_string(),
+            path: path_str,
+            name,
+            extension: ext,
+            mime_type: "application/pdf".to_string(),
+            size_bytes,
+            base64: Some(b64),
+            text_content: None,
+            truncated: false,
+        });
+    }
+
+    if let Some(extracted) = extract_office_doc_text(target, &ext) {
+        let truncated = extracted.len() > MAX_ATTACHMENT_TEXT_BYTES;
+        let snippet: String = extracted.chars().take(MAX_ATTACHMENT_TEXT_BYTES).collect();
+        return Ok(ChatAttachmentReadResult {
+            kind: "text".to_string(),
+            path: path_str,
+            name,
+            extension: ext,
+            mime_type: "text/plain".to_string(),
+            size_bytes,
+            base64: None,
+            text_content: Some(snippet),
+            truncated,
+        });
+    }
+
+    let mut file = fs::File::open(target)
+        .map_err(|e| format!("Не удалось открыть файл '{}': {}", path, e))?;
+    let to_read = (size_bytes as usize).min(MAX_ATTACHMENT_TEXT_BYTES);
+    let mut buf = vec![0u8; to_read];
+    let n = file
+        .read(&mut buf)
+        .map_err(|e| format!("Ошибка чтения файла '{}': {}", path, e))?;
+    buf.truncate(n);
+
+    if buf[..buf.len().min(4096)].contains(&0) {
+        return Ok(ChatAttachmentReadResult {
+            kind: "binary".to_string(),
+            path: path_str,
+            name,
+            extension: ext,
+            mime_type: "application/octet-stream".to_string(),
+            size_bytes,
+            base64: None,
+            text_content: None,
+            truncated: false,
+        });
+    }
+
+    let text_content = String::from_utf8_lossy(&buf).into_owned();
+    let truncated = size_bytes > MAX_ATTACHMENT_TEXT_BYTES as u64;
+    Ok(ChatAttachmentReadResult {
+        kind: "text".to_string(),
+        path: path_str,
+        name,
+        extension: ext,
+        mime_type: "text/plain".to_string(),
+        size_bytes,
+        base64: None,
+        text_content: Some(text_content),
+        truncated,
+    })
+}
+
+#[tauri::command]
+pub fn read_text_file_full(path: String) -> Result<AssistantReadResult, String> {
+    read_text_file_full_impl(&path)
+}
+
+#[tauri::command]
+pub fn read_chat_attachment(path: String) -> Result<ChatAttachmentReadResult, String> {
+    read_chat_attachment_impl(&path)
+}
+
 #[tauri::command]
 pub fn assistant_edit_file(
     path: String,
@@ -538,5 +800,37 @@ mod tests {
         assert!(expanded.ends_with("Desktop"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn notepad_and_chat_attachment_readers_handle_text_binary_and_images() {
+        let dir = std::env::temp_dir().join(format!("jarvis_notepad_attach_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let md_path = dir.join("notes.md");
+        fs::write(&md_path, "# Title\nHello Notepad").unwrap();
+        let full = read_text_file_full_impl(&md_path.to_string_lossy()).unwrap();
+        assert_eq!(full.content, "# Title\nHello Notepad");
+        assert!(!full.truncated);
+
+        let att_txt = read_chat_attachment_impl(&md_path.to_string_lossy()).unwrap();
+        assert_eq!(att_txt.kind, "text");
+        assert_eq!(att_txt.text_content.as_deref(), Some("# Title\nHello Notepad"));
+
+        let png_path = dir.join("tiny.png");
+        fs::write(&png_path, &[0x89, b'P', b'N', b'G', 0x00, 0x01]).unwrap();
+        assert!(read_text_file_full_impl(&png_path.to_string_lossy()).is_err());
+        let att_img = read_chat_attachment_impl(&png_path.to_string_lossy()).unwrap();
+        assert_eq!(att_img.kind, "image");
+        assert_eq!(att_img.mime_type, "image/png");
+        assert!(att_img.base64.is_some());
+
+        let bin_path = dir.join("blob.bin");
+        fs::write(&bin_path, &[0x00, 0xFF, 0x10, 0x20]).unwrap();
+        let att_bin = read_chat_attachment_impl(&bin_path.to_string_lossy()).unwrap();
+        assert_eq!(att_bin.kind, "binary");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

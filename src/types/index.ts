@@ -218,14 +218,32 @@ export interface ScreenCaptureResult {
   capturedAt: string;
 }
 
-export interface JarvisMessageAttachment {
-  kind: "image";
+export interface ChatAttachmentReadResult {
+  kind: "image" | "pdf" | "text" | "binary" | string;
+  path: string;
+  name: string;
+  extension: string;
   mimeType: string;
-  base64: string;
+  sizeBytes: number;
+  base64?: string | null;
+  textContent?: string | null;
+  truncated: boolean;
+}
+
+export interface JarvisMessageAttachment {
+  kind: "image" | "file";
+  mimeType: string;
+  base64?: string;
   width?: number;
   height?: number;
   mode?: string;
   capturedAt?: string;
+  name?: string;
+  path?: string;
+  sizeBytes?: number;
+  textContent?: string;
+  extension?: string;
+  truncated?: boolean;
 }
 
 export interface JarvisToolOpenTarget {
@@ -270,6 +288,7 @@ export interface JarvisMessageRecord {
 export interface JarvisChatThread {
   id: string;
   title: string;
+  isCustomTitle?: boolean;
   messages: JarvisMessageRecord[];
   createdAt: string;
   updatedAt: string;

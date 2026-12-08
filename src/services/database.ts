@@ -351,7 +351,7 @@ export async function fetchJarvisMessages(): Promise<JarvisMessageRecord[]> {
     if (row.attachment_json) {
       try {
         const parsed = JSON.parse(row.attachment_json);
-        if (parsed && parsed.kind === "image" && typeof parsed.base64 === "string") {
+        if (parsed && (parsed.kind === "image" || parsed.kind === "file")) {
           attachment = parsed as JarvisMessageAttachment;
         }
       } catch {

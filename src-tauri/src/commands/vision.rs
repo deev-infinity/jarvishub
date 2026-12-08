@@ -117,37 +117,73 @@ fn make_temp_capture_path() -> PathBuf {
     ))
 }
 
+#[allow(dead_code)]
+pub fn is_excluded_self_window_owner(owner_name: &str) -> bool {
+    let lower = owner_name.trim().to_lowercase();
+    lower.is_empty()
+        || lower.contains("jarvishub")
+        || lower == "dock"
+        || lower == "window server"
+        || lower == "control center"
+        || lower == "notification center"
+        || lower == "spotlight"
+        || lower == "progman"
+        || lower == "shell_traywnd"
+}
+
 #[cfg(target_os = "macos")]
-fn get_front_window_region_mac() -> Option<String> {
-    let script = r#"
-tell application "System Events"
-    set frontApp to first application process whose frontmost is true
-    set {x, y} to position of front window of frontApp
-    set {w, h} to size of front window of frontApp
-    return (x as text) & "," & (y as text) & "," & (w as text) & "," & (h as text)
-end tell
-"#;
-    let output = Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
+fn get_target_window_mac() -> (Option<u32>, Option<String>) {
+    // Use CoreGraphics Z-order window list to pick the topmost visible app window that is NOT JarvisHub itself
+    let current_pid = std::process::id();
+    let jxa = format!(
+        r#"
+ObjC.import("CoreGraphics");
+ObjC.import("Foundation");
+const raw = $.CGWindowListCopyWindowInfo(
+  $.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements,
+  $.kCGNullWindowID
+);
+const wins = ObjC.deepUnwrap(ObjC.castRefToObject(raw)) || [];
+const selfPid = {current_pid};
+for (const w of wins) {{
+  if (w.kCGWindowLayer !== 0) continue;
+  if ((w.kCGWindowAlpha ?? 1) <= 0.05) continue;
+  if (w.kCGWindowOwnerPID === selfPid) continue;
+  const owner = String(w.kCGWindowOwnerName || "");
+  if (!owner || /jarvishub|dock|window server|control center|notification center|spotlight/i.test(owner)) continue;
+  const b = w.kCGWindowBounds || {{}};
+  const width = Math.round(b.Width || 0);
+  const height = Math.round(b.Height || 0);
+  if (width <= 80 || height <= 80) continue;
+  const x = Math.round(b.X || 0);
+  const y = Math.round(b.Y || 0);
+  const wid = Number(w.kCGWindowNumber || 0);
+  JSON.stringify({{ id: wid, region: x + "," + y + "," + width + "," + height }});
+  break;
+}}
+"#,
+    );
+
+    if let Ok(output) = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &jxa])
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    {
+        if output.status.success() {
+            let txt = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                let wid = val.get("id").and_then(|v| v.as_u64()).map(|v| v as u32);
+                let region = val
+                    .get("region")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                if wid.is_some() || region.is_some() {
+                    return (wid, region);
+                }
+            }
+        }
     }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let parts: Vec<i32> = text
-        .split(',')
-        .filter_map(|p| p.trim().parse::<i32>().ok())
-        .collect();
-    if parts.len() == 4 && parts[2] > 16 && parts[3] > 16 {
-        Some(format!(
-            "{},{},{},{}",
-            parts[0], parts[1], parts[2], parts[3]
-        ))
-    } else {
-        None
-    }
+
+    (None, None)
 }
 
 #[cfg(target_os = "macos")]
@@ -155,14 +191,28 @@ fn capture_to_file_os(temp_path: &PathBuf, mode: &str) -> Result<(), String> {
     let mut captured = false;
 
     if mode == "active_window" {
-        if let Some(region) = get_front_window_region_mac() {
+        let (window_id, region) = get_target_window_mac();
+        if let Some(wid) = window_id {
             if let Ok(status) = Command::new("/usr/sbin/screencapture")
-                .args(["-x", "-t", "jpg", "-R", &region])
+                .args(["-x", "-o", "-l", &wid.to_string(), "-t", "jpg"])
                 .arg(temp_path)
                 .status()
             {
                 if status.success() && temp_path.exists() {
                     captured = true;
+                }
+            }
+        }
+        if !captured {
+            if let Some(reg) = region {
+                if let Ok(status) = Command::new("/usr/sbin/screencapture")
+                    .args(["-x", "-t", "jpg", "-R", &reg])
+                    .arg(temp_path)
+                    .status()
+                {
+                    if status.success() && temp_path.exists() {
+                        captured = true;
+                    }
                 }
             }
         }
@@ -221,20 +271,36 @@ using System;
 using System.Runtime.InteropServices;
 public struct JRect {{ public int Left; public int Top; public int Right; public int Bottom; }}
 public class JWin32 {{
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetTopWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out JRect rect);
 }}
 "@
 $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
 $x = $bounds.Left; $y = $bounds.Top; $w = $bounds.Width; $h = $bounds.Height
 if ({use_active}) {{
-    $hwnd = [JWin32]::GetForegroundWindow()
-    if ($hwnd -ne [IntPtr]::Zero) {{
-        $r = New-Object JRect
-        if ([JWin32]::GetWindowRect($hwnd, [ref]$r)) {{
-            $rw = $r.Right - $r.Left; $rh = $r.Bottom - $r.Top
-            if ($rw -gt 20 -and $rh -gt 20) {{ $x = $r.Left; $y = $r.Top; $w = $rw; $h = $rh }}
+    $hwnd = [JWin32]::GetTopWindow([IntPtr]::Zero)
+    while ($hwnd -ne [IntPtr]::Zero) {{
+        if ([JWin32]::IsWindowVisible($hwnd) -and -not [JWin32]::IsIconic($hwnd)) {{
+            [uint32]$procId = 0
+            [void][JWin32]::GetWindowThreadProcessId($hwnd, [ref]$procId)
+            $procName = ""
+            try {{ $procName = (Get-Process -Id $procId -ErrorAction SilentlyContinue).ProcessName }} catch {{}}
+            if ($procName -and $procName -notmatch 'jarvishub|progman|shellexperiencehost|searchhost') {{
+                $r = New-Object JRect
+                if ([JWin32]::GetWindowRect($hwnd, [ref]$r)) {{
+                    $rw = $r.Right - $r.Left; $rh = $r.Bottom - $r.Top
+                    if ($rw -gt 80 -and $rh -gt 80) {{
+                        $x = $r.Left; $y = $r.Top; $w = $rw; $h = $rh
+                        break
+                    }}
+                }}
+            }}
         }}
+        $hwnd = [JWin32]::GetWindow($hwnd, 2)
     }}
 }}
 $bmp = New-Object System.Drawing.Bitmap($w, $h)
@@ -352,5 +418,8 @@ mod tests {
         assert_eq!(normalize_capture_mode(Some("screen")), "screen");
         assert_eq!(normalize_capture_mode(Some("active_window")), "active_window");
         assert_eq!(normalize_capture_mode(Some("WINDOW")), "active_window");
+        assert!(super::is_excluded_self_window_owner("JarvisHub"));
+        assert!(super::is_excluded_self_window_owner("jarvishub"));
+        assert!(!super::is_excluded_self_window_owner("Google Chrome"));
     }
 }
