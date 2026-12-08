@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildOnePromptMissionDraft,
+  findMissionLinkedItems,
+  getNextPrimaryLever,
+} from "../src/services/warRoom.ts";
+import {
   classifyBlackboxContent,
   structureBlackboxMarkdown,
 } from "../src/services/blackbox.ts";
@@ -587,8 +592,90 @@ test("renameThreadState marks custom titles, preserves them across new messages,
     g.window = prevWin;
   }
 
-  const startupGreetTurn = buildWakeActivationTurn({ greetOnStart: true });
+  const startupGreetTurn = buildWakeActivationTurn({
+    greetOnStart: true,
+    startupGreetingText: "Доброе утро, сэр, чем могу помочь",
+  });
   assert.ok(startupGreetTurn);
   assert.equal(startupGreetTurn.shouldCommitUser, false);
-  assert.ok(startupGreetTurn.text.includes("голосовой режим"));
+  assert.ok(startupGreetTurn.text.includes("Доброе утро, сэр, чем могу помочь"));
+});
+
+test("War Room builds 5-stage mission passport, identifies primary lever, and matches hub files", () => {
+  const nodes = [
+    { id: 1, parent_id: null, title: "IT", icon: "cpu", sort_order: 0, created_at: "2026-01-01" },
+    { id: 2, parent_id: 1, title: "Проекты", icon: "folder", sort_order: 0, created_at: "2026-01-01" },
+  ];
+  const items = [
+    {
+      id: 10,
+      node_id: 2,
+      name: "quotesnap-web",
+      physical_path: "/Users/dev/quotesnap-web",
+      item_type: "folder" as const,
+      tags: ["quotesnap", "nextjs"],
+      notes: "QuoteSnap workspace",
+      is_pinned: true,
+      added_at: "2026-01-01",
+    },
+    {
+      id: 11,
+      node_id: 2,
+      name: "spec.md",
+      physical_path: "/Users/dev/quotesnap-web/spec.md",
+      item_type: "file" as const,
+      tags: ["quotesnap"],
+      notes: "",
+      is_pinned: false,
+      added_at: "2026-01-01",
+    },
+  ];
+
+  const draft = buildOnePromptMissionDraft("Подготовить релиз QuoteSnap с лендингом", {
+    nodes,
+    items,
+  });
+  assert.equal(draft.status, "mvp");
+  assert.equal(draft.localPath, "/Users/dev/quotesnap-web");
+  assert.equal(draft.tasks?.length, 5);
+  assert.ok(draft.tasks?.[0].done);
+  assert.equal(draft.tasks?.[1].done, false);
+
+  const lever = getNextPrimaryLever({
+    id: 5,
+    title: draft.title,
+    description: draft.description ?? "",
+    status: "mvp",
+    stack: draft.stack ?? "",
+    localPath: draft.localPath ?? null,
+    nodeId: draft.nodeId ?? null,
+    githubUrl: null,
+    deployUrl: null,
+    devCommand: draft.devCommand ?? null,
+    tasks: draft.tasks ?? [],
+    priority: 2,
+    updatedAt: "2026-01-01",
+  });
+  assert.ok(lever.label.includes("Архитектура/ТЗ"));
+
+  const linked = findMissionLinkedItems(
+    {
+      id: 5,
+      title: "QuoteSnap",
+      description: "",
+      status: "mvp",
+      stack: "React",
+      localPath: "/Users/dev/quotesnap-web",
+      nodeId: null,
+      githubUrl: null,
+      deployUrl: null,
+      devCommand: null,
+      tasks: [],
+      priority: 2,
+      updatedAt: "2026-01-01",
+    },
+    items,
+    nodes
+  );
+  assert.equal(linked.length, 2);
 });

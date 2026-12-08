@@ -59,6 +59,7 @@ export function App() {
     refreshLocalItems,
     refreshPeersAndCache,
     refreshHardwareStats,
+    refreshPeerTelemetry,
     refreshAccessProfiles,
     refreshProjects,
     refreshJobsAndRuns,
@@ -86,9 +87,10 @@ export function App() {
   useEffect(() => {
     const timer = window.setInterval(() => {
       void refreshHardwareStats();
-    }, 5000);
+      void refreshPeerTelemetry();
+    }, 3500);
     return () => window.clearInterval(timer);
-  }, [refreshHardwareStats]);
+  }, [refreshHardwareStats, refreshPeerTelemetry]);
 
   // Tauri event listeners for P2P mesh (clipboard, progress, peer status, remote cache)
   useEffect(() => {

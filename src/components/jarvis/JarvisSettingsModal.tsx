@@ -13,6 +13,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
   Server,
   Sparkles,
   Trash2,
@@ -21,6 +22,7 @@ import {
 import { getSetting, saveSetting } from "../../services/database";
 import { getGeminiApiKey, saveGeminiApiKey } from "../../services/tauri";
 import {
+  DEFAULT_STARTUP_GREETING_TEXT,
   deriveDefaultWakePhrase,
   normalizeWakeIdleTimeoutSec,
 } from "../../services/wakeWord";
@@ -54,7 +56,7 @@ const PERSONA_MODE_OPTIONS: Array<{
   desc: string;
 }> = [
   { id: "core", label: "Core", desc: "Универсальный баланс для всех задач" },
-  { id: "dev", label: "Dev", desc: "Фокус на коде, ошибках, терминале и CRM" },
+  { id: "dev", label: "Dev", desc: "Фокус на коде, ошибках, терминале и Штабе" },
   { id: "ops", label: "Ops", desc: "Сеть, диски, WoL, бэкапы и безопасность" },
   { id: "voice", label: "Voice", desc: "Сверхкороткие разговорные ответы (в дороге)" },
 ];
@@ -76,6 +78,8 @@ export function JarvisSettingsModal({
     wakeWordPhrase,
     wakeIdleTimeoutSec,
     liveAutoStart,
+    startupGreetingEnabled,
+    startupGreetingText,
     skills,
     peers,
     localNodeCapabilities,
@@ -88,6 +92,7 @@ export function JarvisSettingsModal({
     setWakeWordPhrase,
     setWakeIdleTimeoutSec,
     setLiveAutoStart,
+    setStartupGreeting,
     setJarvisLiveVoice,
     refreshSkills,
     saveSkill,
@@ -114,6 +119,12 @@ export function JarvisSettingsModal({
   const [draftWakePhrase, setDraftWakePhrase] = useState(wakeWordPhrase);
   const [draftWakeTimeoutSec, setDraftWakeTimeoutSec] = useState(wakeIdleTimeoutSec);
   const [draftLiveAutoStart, setDraftLiveAutoStart] = useState(liveAutoStart);
+  const [draftStartupGreetingEnabled, setDraftStartupGreetingEnabled] = useState(
+    startupGreetingEnabled
+  );
+  const [draftStartupGreetingText, setDraftStartupGreetingText] = useState(
+    startupGreetingText
+  );
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -181,6 +192,10 @@ export function JarvisSettingsModal({
       await setWakeWordPhrase(draftWakePhrase);
       await setWakeIdleTimeoutSec(draftWakeTimeoutSec);
       await setLiveAutoStart(draftLiveAutoStart);
+      await setStartupGreeting({
+        enabled: draftStartupGreetingEnabled,
+        text: draftStartupGreetingText,
+      });
 
       pushToast({
         type: "success",
@@ -517,6 +532,55 @@ export function JarvisSettingsModal({
                   </p>
                 </div>
               </label>
+
+              <div className="pt-2 border-t border-[#1F2430]/70 space-y-2">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draftStartupGreetingEnabled}
+                    onChange={(e) =>
+                      setDraftStartupGreetingEnabled(e.target.checked)
+                    }
+                    className="mt-0.5 accent-cyan-400"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-slate-200">
+                      Голосовое приветствие при каждом запуске
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      При наличии API-ключа каждый новый запуск активирует голос и произносит приветствие (ручное выключение микрофона действует только в текущей сессии).
+                    </p>
+                  </div>
+                </label>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] text-slate-400">
+                      Текст вступительного приветствия
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraftStartupGreetingText(DEFAULT_STARTUP_GREETING_TEXT)
+                      }
+                      className="inline-flex items-center gap-1 text-[10px] text-cyan-300 hover:text-cyan-200"
+                      title="Сбросить на стандартное приветствие"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Сбросить
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={draftStartupGreetingText}
+                    onChange={(e) =>
+                      setDraftStartupGreetingText(e.target.value)
+                    }
+                    placeholder={DEFAULT_STARTUP_GREETING_TEXT}
+                    className="w-full rounded-lg bg-[#12151C] border border-[#1F2430] px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-500/60"
+                  />
+                </div>
+              </div>
             </div>
 
             <div className="rounded-lg bg-[#0B0D10] border border-[#1F2430] p-3 text-[11px] text-slate-400 leading-relaxed">

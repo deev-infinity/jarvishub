@@ -299,6 +299,22 @@ export interface CreatedNoteResult {
   fileName: string;
 }
 
+export interface DiskTelemetry {
+  mountPoint: string;
+  name: string;
+  freeGb: number;
+  totalGb: number;
+  usedPercent: number;
+  isRemovable: boolean;
+}
+
+export interface ProcessTelemetry {
+  pid: number;
+  name: string;
+  cpuPercent: number;
+  ramMb: number;
+}
+
 export interface HardwareStats {
   cpuPercent: number;
   ramUsedGb: number;
@@ -309,6 +325,32 @@ export interface HardwareStats {
   isCharging: boolean | null;
   hasBattery: boolean;
   lowBatteryWarning: boolean;
+  gpuPercent?: number | null;
+  gpuName?: string | null;
+  uptimeSeconds?: number;
+  disks?: DiskTelemetry[];
+  topProcesses?: ProcessTelemetry[];
+  tailscaleIp?: string | null;
+}
+
+export interface PeerTelemetrySnapshot {
+  peerId: number;
+  deviceName: string;
+  os: string;
+  ip: string;
+  port: number;
+  status: "online" | "offline" | "sleep" | string;
+  latencyMs: number | null;
+  hasMacAddress: boolean;
+  stats: HardwareStats | null;
+  checkedAt: string;
+}
+
+export interface TelemetryHistorySeries {
+  cpu: number[];
+  ram: number[];
+  gpu: number[];
+  latency?: number[];
 }
 
 export interface SessionControlResult {

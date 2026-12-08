@@ -23,6 +23,7 @@ import type {
   NodeCapabilities,
   PathInspection,
   PeerRecord,
+  PeerTelemetrySnapshot,
   ProjectRecord,
   RemoteFsListResponse,
   RemoteFsPullResult,
@@ -314,6 +315,18 @@ export async function controlPeerSession(
 
 export async function getHardwareStats(): Promise<HardwareStats> {
   return invoke<HardwareStats>("get_hardware_stats");
+}
+
+export async function killLocalProcess(pid: number): Promise<string> {
+  return invoke<string>("kill_local_process", { pid });
+}
+
+export async function getPeerTelemetry(
+  peerId?: number | null
+): Promise<PeerTelemetrySnapshot | null> {
+  return invoke<PeerTelemetrySnapshot | null>("get_peer_telemetry", {
+    peerId: peerId ?? null,
+  });
 }
 
 export async function listAccessProfiles(): Promise<AccessProfile[]> {

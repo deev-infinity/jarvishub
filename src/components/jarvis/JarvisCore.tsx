@@ -290,7 +290,7 @@ export function JarvisCore({
               <button
                 type="button"
                 onClick={onBriefing}
-                title="Быстрый системный брифинг (устройства, пиры, CRM)"
+                title="Быстрый системный брифинг (устройства, пиры, Штаб)"
                 className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium bg-[#12151C] hover:bg-cyan-500/15 border border-[#1F2430] hover:border-cyan-500/45 text-slate-300 hover:text-cyan-300 transition-all"
               >
                 <Activity className="w-3 h-3 text-cyan-400" />

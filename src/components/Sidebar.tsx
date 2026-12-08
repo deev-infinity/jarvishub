@@ -5,12 +5,12 @@ import {
   ClipboardPaste,
   FolderOpen,
   FolderPlus,
-  Kanban,
   Laptop,
   Lock,
   Pencil,
   Plus,
   QrCode,
+  Radar,
   Radio,
   RefreshCw,
   Search,
@@ -299,8 +299,8 @@ export function Sidebar({
                 : "bg-[#12151C] border-[#1F2430] text-slate-400 hover:text-slate-200"
             }`}
           >
-            <Kanban className="w-3.5 h-3.5" />
-            CRM ({projects.length})
+            <Radar className="w-3.5 h-3.5" />
+            Штаб ({projects.length})
           </button>
         </div>
 

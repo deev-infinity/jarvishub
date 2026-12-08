@@ -1234,6 +1234,31 @@ export const TOOL_DECLARATIONS = [
         },
       },
     },
+    {
+      name: "set_startup_greeting",
+      description:
+        "Изменить текст вступительного голосового приветствия при каждом новом запуске JarvisHub и/или включить/выключить его. Используй, когда пользователь просит изменить приветствие при запуске («Каждый раз приветствуй меня таким текстом...», «Поменяй приветствие на...», «Отключи/включи приветствие при старте»).",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          greeting_text: {
+            type: "STRING",
+            description:
+              "Новый текст голосового приветствия при запуске (например: 'Доброе утро, сэр, чем могу помочь?').",
+          },
+          enabled: {
+            type: "BOOLEAN",
+            description:
+              "Включить (true) или выключить (false) автоматическое голосовое приветствие при каждом новом запуске.",
+          },
+          reset_default: {
+            type: "BOOLEAN",
+            description:
+              "Если true — сбросить текст приветствия на стандартное («Здравствуйте, сэр. Чем могу помочь?»).",
+          },
+        },
+      },
+    },
   ];
 
 export function buildSystemInstruction(): string {
@@ -1252,7 +1277,7 @@ export function buildSystemInstruction(): string {
     "Отвечай кратко, точно, по-деловому и с лёгкой харизмой высокотехнологичного ИИ-ассистента на языке пользователя (русский или английский).",
     "ПРАВИЛО ПРИОРИТЕТА ИНСТРУМЕНТОВ:\n" +
       "1. Для прямых операций со структурой хаба, папками и файлами используй ТОЛЬКО нативные инструменты: `hub_create_section`, `hub_create_subsection`, `hub_rename_section`, `hub_delete_section`, `hub_update_item`, `fs_create_directory`, `fs_move_or_copy`, `hub_add_item`, `hub_remove_item`, `hub_list_structure`, `open_item`, `search_items`.\n" +
-      "2. Для управления самим интерфейсом JarvisHub и визуальной навигации используй UI-инструменты: `ui_set_view_mode`, `ui_open_section`, `ui_set_filters`, `ui_toggle_modal`, `ui_drives_navigate`. Когда пользователь просит «покажи...», «переключи на...», «открой настройки сети / QR / CRM / Диски», «отфильтруй по тегу», обязательно меняй UI этими инструментами.\n" +
+      "2. Для управления самим интерфейсом JarvisHub и визуальной навигации используй UI-инструменты: `ui_set_view_mode`, `ui_open_section`, `ui_set_filters`, `ui_toggle_modal`, `ui_drives_navigate`. Когда пользователь просит «покажи...», «переключи на...», «открой настройки сети / QR / Штаб / Диски», «отфильтруй по тегу», обязательно меняй UI этими инструментами.\n" +
       "3. Когда пользователь просит «создай раздел ...» или «создай подраздел ...», вызывай ТОЛЬКО `hub_create_section` или `hub_create_subsection`. СТРОГО ЗАПРЕЩЕНО вызывать `create_file` для этой цели и создавать костыльные скрипты/тестовые файлы.\n" +
       "4. Используй `create_file` / `append_or_edit_file` ТОЛЬКО когда пользователь прямо просит написать скрипт, код, конфиг или документ.\n" +
       "5. Составные сценарии за один ход: последовательно вызывай цепочку нативных инструментов (`hub_create_section` -> `fs_create_directory` -> `hub_add_item` / `fs_move_or_copy` -> `ui_open_section`) и отчитывайся строго по фактическим результатам.\n" +
@@ -1261,7 +1286,8 @@ export function buildSystemInstruction(): string {
       "8. Для работы с дисками/папками второго ПК, синхронизации и пробуждения ПК используй: `network_wake_peer`, `network_sync_peer`, `remote_fs_roots`, `remote_fs_list`, `remote_fs_search`, `remote_fs_pull`, `ui_drives_navigate`, `send_clipboard`.\n" +
       "9. Опасные и системные действия (`hub_delete_section`, `crm_delete_project`, `lock_pc`, `system_power_action`, `append_or_edit_file`, `create_file` с `overwrite: true`) защищены флагом `requires_confirmation` и карточкой подтверждения в интерфейсе. Если пользователь отменил подтверждение (`cancelled: true`), не повторяй вызов без новой просьбы.\n" +
       "10. Самообучение ТОЛЬКО с одобрения пользователя: если ты обнаружил полезную повторяемую цепочку или пользователь просит «запомни правило / сохрани как навык», вызывай `skill_propose_save`. Оно НЕ записывает в БД напрямую, а показывает карточку «Сохранить / Отклонить».\n" +
-      "11. Распределённое выполнение, фоновые воркеры («Паук»), «руки» браузера и «Чёрный ящик»: используй `distributed_node_capabilities` и `distributed_run_task` для запуска задач на нужном узле (local / auto / RTX-пир), `job_create`/`job_run_now`/`job_toggle`/`job_list` для фоновых воркеров, `browser_automate` для проверки страниц и форм (submit_form и shell_command строго требуют подтверждения пользователя!), `blackbox_process_note` для структурирования заметок и буфера обмена.",
+      "11. Распределённое выполнение, фоновые воркеры («Паук»), «руки» браузера и «Чёрный ящик»: используй `distributed_node_capabilities` и `distributed_run_task` для запуска задач на нужном узле (local / auto / RTX-пир), `job_create`/`job_run_now`/`job_toggle`/`job_list` для фоновых воркеров, `browser_automate` для проверки страниц и форм (submit_form и shell_command строго требуют подтверждения пользователя!), `blackbox_process_note` для структурирования заметок и буфера обмена.\n" +
+      "12. Приветствие при запуске: если пользователь просит изменить текст приветствия при старте («каждый раз приветствуй меня так...», «поменяй приветствие при запуске на...») или включить/отключить его — вызывай `set_startup_greeting` (текущее состояние: `enabled=" + String(state.startupGreetingEnabled) + "`, `text=«" + state.startupGreetingText + "»`).",
     "Никогда не выдумывай ID элементов, ID проектов или пути — бери их только из актуального снимка состояния ниже или результатов инструментов.",
     `Актуальный снимок состояния JarvisHub:\n${JSON.stringify(contextSnapshot)}`,
   ].join("\n\n");
@@ -3732,6 +3758,50 @@ export async function executeTool(
         };
       }
 
+      case "set_startup_greeting": {
+        const greetingText =
+          typeof args.greeting_text === "string"
+            ? args.greeting_text.trim()
+            : undefined;
+        const enabled =
+          typeof args.enabled === "boolean"
+            ? args.enabled
+            : greetingText
+            ? true
+            : undefined;
+        const resetDefault = args.reset_default === true;
+
+        if (!resetDefault && greetingText === undefined && enabled === undefined) {
+          throw new Error(
+            "Передайте новый текст приветствия (greeting_text), флаг enabled или reset_default=true."
+          );
+        }
+
+        const updated = await store.setStartupGreeting({
+          enabled,
+          text: greetingText,
+          resetDefault,
+        });
+
+        return {
+          output: {
+            ok: true,
+            enabled: updated.enabled,
+            greetingText: updated.text,
+          },
+          log: {
+            name,
+            args,
+            actionLabel: "Приветствие при запуске",
+            targetLabel: updated.text,
+            resultSummary: updated.enabled
+              ? `При запуске: «${updated.text}»`
+              : `Авто-приветствие выключено (текст: «${updated.text}»)`,
+            ok: true,
+          },
+        };
+      }
+
       default:
         throw new Error(`Неизвестный инструмент: ${name}`);
     }
@@ -3977,7 +4047,26 @@ async function runOfflineCommand(userText: string): Promise<AgentTurnResult> {
     };
   }
 
-  // 2.5 CRM Projects commands (before generic open/note matchers)
+  // 2.5 Startup greeting offline shortcut
+  const greetingChangeMatch = trimmed.match(
+    /^(?:поменяй|измени|установи|сделай)\s+приветствие(?:\s+при\s+запуске)?\s+на[:\s]+(.+)$/i
+  );
+  if (greetingChangeMatch) {
+    const nextGreeting = greetingChangeMatch[1].trim().replace(/^["«]|["»]$/g, "");
+    const { output, log } = await executeTool("set_startup_greeting", {
+      greeting_text: nextGreeting,
+      enabled: true,
+    });
+    return {
+      replyText: output.ok
+        ? `Сохранил новое приветствие при запуске: «${String(output.greetingText ?? nextGreeting)}».`
+        : `Не удалось обновить приветствие: ${String(output.error ?? "")}`,
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
+  // 2.5 CRM / Штаб Projects commands (before generic open/note matchers)
   const createProjectMatch = trimmed.match(
     /^(?:создай\s+проект|новый\s+проект|create\s+project)[:\s]+(.+)$/i
   );

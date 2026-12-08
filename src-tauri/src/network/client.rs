@@ -15,6 +15,7 @@ use walkdir::WalkDir;
 use crate::commands::device::get_device_info;
 use crate::commands::files::expand_user_path;
 use crate::db::default_transfer_dir;
+use crate::system::monitor::HardwareStats;
 use crate::system::session::{execute_session_control, SessionControlRequest, SessionControlResult};
 use crate::system::wol::{parse_mac_address, send_magic_packet};
 
@@ -454,6 +455,129 @@ pub async fn sync_peer(
             ))
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTelemetrySnapshot {
+    pub peer_id: i64,
+    pub device_name: String,
+    pub os: String,
+    pub ip: String,
+    pub port: u16,
+    pub status: String,
+    pub latency_ms: Option<u64>,
+    pub has_mac_address: bool,
+    pub stats: Option<HardwareStats>,
+    pub checked_at: String,
+}
+
+#[tauri::command]
+pub async fn get_peer_telemetry(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: Option<i64>,
+) -> Result<Option<PeerTelemetrySnapshot>, String> {
+    let row: Option<(i64, String, String, String, i64, String, String, Option<String>)> =
+        if let Some(pid) = peer_id {
+            sqlx::query_as(
+                "SELECT id, device_name, os, last_ip, port, pairing_secret, status, mac_address FROM peers WHERE id = ?1 LIMIT 1",
+            )
+            .bind(pid)
+            .fetch_optional(&state.db_pool)
+            .await
+            .map_err(|e| format!("Ошибка чтения пира: {}", e))?
+        } else {
+            sqlx::query_as(
+                "SELECT id, device_name, os, last_ip, port, pairing_secret, status, mac_address FROM peers ORDER BY id ASC LIMIT 1",
+            )
+            .fetch_optional(&state.db_pool)
+            .await
+            .map_err(|e| format!("Ошибка чтения пира: {}", e))?
+        };
+
+    let Some((id, device_name, os, ip, port, secret, prev_status, mac_address)) = row else {
+        return Ok(None);
+    };
+
+    let has_mac_address = mac_address
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    let effective_secret = if secret.trim().is_empty() {
+        state.get_pairing_secret().await
+    } else {
+        secret
+    };
+
+    let client = Client::builder()
+        .timeout(Duration::from_millis(1800))
+        .build()
+        .unwrap_or_else(|_| http_client());
+    let url = format!("http://{}:{}/api/stats", ip, port);
+    let started = Instant::now();
+
+    let resp = client
+        .get(&url)
+        .header("x-jarvis-secret", &effective_secret)
+        .send()
+        .await;
+
+    let checked_at = Utc::now().to_rfc3339();
+    if let Ok(r) = resp {
+        if r.status().is_success() {
+            let latency_ms = Some(started.elapsed().as_millis().max(1) as u64);
+            if let Ok(stats) = r.json::<HardwareStats>().await {
+                if prev_status != "online" {
+                    let _ = sqlx::query(
+                        "UPDATE peers SET status = 'online', last_seen_at = ?1 WHERE id = ?2",
+                    )
+                    .bind(&checked_at)
+                    .bind(id)
+                    .execute(&state.db_pool)
+                    .await;
+                    state.emit_event("peers-updated", id);
+                }
+                return Ok(Some(PeerTelemetrySnapshot {
+                    peer_id: id,
+                    device_name,
+                    os,
+                    ip,
+                    port: port as u16,
+                    status: "online".to_string(),
+                    latency_ms,
+                    has_mac_address,
+                    stats: Some(stats),
+                    checked_at,
+                }));
+            }
+        }
+    }
+
+    if prev_status == "online" {
+        let _ = sqlx::query("UPDATE peers SET status = 'offline' WHERE id = ?1")
+            .bind(id)
+            .execute(&state.db_pool)
+            .await;
+        state.emit_event("peers-updated", id);
+    }
+
+    Ok(Some(PeerTelemetrySnapshot {
+        peer_id: id,
+        device_name,
+        os,
+        ip,
+        port: port as u16,
+        status: if has_mac_address {
+            "sleep".to_string()
+        } else {
+            "offline".to_string()
+        },
+        latency_ms: None,
+        has_mac_address,
+        stats: None,
+        checked_at,
+    }))
 }
 
 #[tauri::command]

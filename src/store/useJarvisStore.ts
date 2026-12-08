@@ -19,6 +19,7 @@ import {
   updateItemMeta,
 } from "../services/database";
 import {
+  DEFAULT_STARTUP_GREETING_TEXT,
   deriveDefaultWakePhrase,
   normalizeWakeIdleTimeoutSec,
   readStoredWakeWordEnabled,
@@ -37,6 +38,7 @@ import {
   switchThreadState,
 } from "../services/jarvisThreads";
 import { runJarvisAgentTurn } from "../services/jarvisAgent";
+import { DEFAULT_HQ_MISSIONS } from "../services/warRoom";
 import {
   captureScreen,
   connectPeerManual,
@@ -49,7 +51,9 @@ import {
   getHardwareStats,
   getLocalNodeCapabilities,
   getNetworkSettings,
+  getPeerTelemetry,
   inspectPath,
+  killLocalProcess,
   listAccessProfiles,
   listDiscoveredPeers,
   listJarvisJobRuns,
@@ -98,6 +102,7 @@ import type {
   NodeRecord,
   PathInspection,
   PeerRecord,
+  PeerTelemetrySnapshot,
   PendingActionConfirmation,
   PendingFileEditRequest,
   PendingSkillProposal,
@@ -109,6 +114,7 @@ import type {
   RemoteRootInfo,
   ScreenCaptureResult,
   SourceViewMode,
+  TelemetryHistorySeries,
   ToastMessage,
   TransferProgressEvent,
   UpsertJarvisSkillInput,
@@ -172,8 +178,13 @@ interface JarvisState {
   wakeWordPhrase: string;
   wakeIdleTimeoutSec: number;
   liveAutoStart: boolean;
+  startupGreetingEnabled: boolean;
+  startupGreetingText: string;
 
   hardwareStats: HardwareStats | null;
+  localTelemetryHistory: TelemetryHistorySeries;
+  peerTelemetry: PeerTelemetrySnapshot | null;
+  peerTelemetryHistory: TelemetryHistorySeries;
   accessProfiles: AccessProfile[];
   pendingFileEdit: PendingFileEditRequest | null;
   pendingFileEditResolver: ((confirmed: boolean) => void) | null;
@@ -265,6 +276,8 @@ interface JarvisState {
     durationMinutes?: number | null
   ) => Promise<void>;
   refreshHardwareStats: () => Promise<void>;
+  refreshPeerTelemetry: (peerId?: number | null) => Promise<void>;
+  killProcessByPid: (pid: number) => Promise<void>;
   refreshAccessProfiles: () => Promise<void>;
   saveNetworkSettings: (
     pairingSecret: string,
@@ -286,9 +299,15 @@ interface JarvisState {
   closeNotepad: () => void;
   setVisionAutoAnalyze: (enabled: boolean) => Promise<void>;
   setWakeWordEnabled: (enabled: boolean) => Promise<void>;
+  setSessionWakeWordEnabled: (enabled: boolean) => void;
   setWakeWordPhrase: (phrase: string) => Promise<void>;
   setWakeIdleTimeoutSec: (seconds: number) => Promise<void>;
   setLiveAutoStart: (enabled: boolean) => Promise<void>;
+  setStartupGreeting: (opts: {
+    enabled?: boolean;
+    text?: string;
+    resetDefault?: boolean;
+  }) => Promise<{ enabled: boolean; text: string }>;
   captureVisionScreenshot: (
     mode?: "screen" | "active_window",
     options?: {
@@ -439,8 +458,13 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   wakeWordPhrase: "Привет Джарвис",
   wakeIdleTimeoutSec: 18,
   liveAutoStart: false,
+  startupGreetingEnabled: true,
+  startupGreetingText: DEFAULT_STARTUP_GREETING_TEXT,
 
   hardwareStats: null,
+  localTelemetryHistory: { cpu: [], ram: [], gpu: [] },
+  peerTelemetry: null,
+  peerTelemetryHistory: { cpu: [], ram: [], gpu: [], latency: [] },
   accessProfiles: [],
   pendingFileEdit: null,
   pendingFileEditResolver: null,
@@ -491,6 +515,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         discoveredPeers,
         jarvisMessages,
         hardwareStats,
+        peerTelemetry,
         accessProfiles,
         projects,
         skills,
@@ -505,6 +530,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         savedWakePhrase,
         savedWakeTimeout,
         savedLiveAutoStart,
+        savedStartupGreetingEnabled,
+        savedStartupGreetingText,
         savedChatThreads,
         savedActiveThreadId,
       ] = await Promise.all([
@@ -515,6 +542,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         listDiscoveredPeers(),
         fetchJarvisMessages(),
         getHardwareStats().catch(() => null),
+        getPeerTelemetry().catch(() => null),
         listAccessProfiles().catch(() => []),
         listProjects().catch(() => []),
         listJarvisSkills().catch(() => []),
@@ -529,9 +557,31 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         getSetting("jarvis_wake_word_phrase").catch(() => null),
         getSetting("jarvis_wake_idle_timeout_sec").catch(() => null),
         getSetting("jarvis_live_auto_start").catch(() => null),
+        getSetting("jarvis_startup_greeting_enabled").catch(() => null),
+        getSetting("jarvis_startup_greeting_text").catch(() => null),
         getSetting("jarvis_chat_threads").catch(() => null),
         getSetting("jarvis_active_thread_id").catch(() => null),
       ]);
+
+      let resolvedProjects = projects;
+      if (resolvedProjects.length === 0) {
+        const seededFlag = await getSetting("hq_default_missions_seeded_v1").catch(
+          () => null
+        );
+        if (seededFlag !== "true") {
+          for (const mission of DEFAULT_HQ_MISSIONS) {
+            try {
+              await upsertProject(mission);
+            } catch {
+              // ignore outside Tauri
+            }
+          }
+          await saveSetting("hq_default_missions_seeded_v1", "true").catch(
+            () => {}
+          );
+          resolvedProjects = await listProjects().catch(() => []);
+        }
+      }
 
       const rootIds = nodes
         .filter((n) => n.parent_id === null)
@@ -553,10 +603,18 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
           : "core";
 
       const resolvedAssistantName = savedAssistantName?.trim() || "Джарвис Ассистент";
-      const wakeWordEnabled =
-        savedWakeEnabled !== null
-          ? savedWakeEnabled !== "false"
-          : readStoredWakeWordEnabled(true);
+      const startupGreetingEnabled =
+        savedStartupGreetingEnabled !== null
+          ? savedStartupGreetingEnabled !== "false"
+          : true;
+      const startupGreetingText =
+        savedStartupGreetingText?.trim() || DEFAULT_STARTUP_GREETING_TEXT;
+      // On every cold start, if startup greeting is enabled, force voice/wake-word mode ready even if muted in previous session.
+      const wakeWordEnabled = startupGreetingEnabled
+        ? true
+        : savedWakeEnabled !== null
+        ? savedWakeEnabled !== "false"
+        : readStoredWakeWordEnabled(true);
       writeStoredWakeWordEnabled(wakeWordEnabled);
       const wakeWordPhrase =
         savedWakePhrase?.trim() || deriveDefaultWakePhrase(resolvedAssistantName);
@@ -583,8 +641,40 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         jarvisThreads: threadState.threads,
         activeThreadId: threadState.activeThreadId,
         hardwareStats,
+        localTelemetryHistory: hardwareStats
+          ? {
+              cpu: [Math.round(hardwareStats.cpuPercent)],
+              ram: [
+                hardwareStats.ramTotalGb > 0
+                  ? Math.round((hardwareStats.ramUsedGb / hardwareStats.ramTotalGb) * 100)
+                  : 0,
+              ],
+              gpu:
+                hardwareStats.gpuPercent != null
+                  ? [Math.round(hardwareStats.gpuPercent)]
+                  : [],
+            }
+          : { cpu: [], ram: [], gpu: [] },
+        peerTelemetry,
+        peerTelemetryHistory: peerTelemetry?.stats
+          ? {
+              cpu: [Math.round(peerTelemetry.stats.cpuPercent)],
+              ram: [
+                peerTelemetry.stats.ramTotalGb > 0
+                  ? Math.round(
+                      (peerTelemetry.stats.ramUsedGb / peerTelemetry.stats.ramTotalGb) * 100
+                    )
+                  : 0,
+              ],
+              gpu:
+                peerTelemetry.stats.gpuPercent != null
+                  ? [Math.round(peerTelemetry.stats.gpuPercent)]
+                  : [],
+              latency: peerTelemetry.latencyMs != null ? [peerTelemetry.latencyMs] : [],
+            }
+          : { cpu: [], ram: [], gpu: [], latency: [] },
         accessProfiles,
-        projects,
+        projects: resolvedProjects,
         skills,
         localNodeCapabilities,
         jobs,
@@ -597,6 +687,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         wakeWordPhrase,
         wakeIdleTimeoutSec,
         liveAutoStart,
+        startupGreetingEnabled,
+        startupGreetingText,
         expandedNodeIds: rootIds,
         selectedNodeId: initialSelected,
         isInitialized: true,
@@ -1242,9 +1334,98 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   refreshHardwareStats: async () => {
     try {
       const hardwareStats = await getHardwareStats();
-      set({ hardwareStats });
+      set((state) => {
+        const pushRing = (arr: number[], next: number, max = 24) =>
+          [...arr, next].slice(-max);
+        const ramPct =
+          hardwareStats.ramTotalGb > 0
+            ? Math.round(
+                (hardwareStats.ramUsedGb / hardwareStats.ramTotalGb) * 100
+              )
+            : 0;
+        return {
+          hardwareStats,
+          localTelemetryHistory: {
+            cpu: pushRing(
+              state.localTelemetryHistory.cpu,
+              Math.round(hardwareStats.cpuPercent)
+            ),
+            ram: pushRing(state.localTelemetryHistory.ram, ramPct),
+            gpu:
+              hardwareStats.gpuPercent != null
+                ? pushRing(
+                    state.localTelemetryHistory.gpu,
+                    Math.round(hardwareStats.gpuPercent)
+                  )
+                : state.localTelemetryHistory.gpu,
+          },
+        };
+      });
     } catch {
       // ignore outside Tauri
+    }
+  },
+
+  refreshPeerTelemetry: async (peerId) => {
+    try {
+      const targetId = peerId ?? get().activePeerId;
+      const peerTelemetry = await getPeerTelemetry(targetId);
+      set((state) => {
+        if (!peerTelemetry?.stats) {
+          return { peerTelemetry };
+        }
+        const pushRing = (arr: number[], next: number, max = 24) =>
+          [...arr, next].slice(-max);
+        const st = peerTelemetry.stats;
+        const ramPct =
+          st.ramTotalGb > 0
+            ? Math.round((st.ramUsedGb / st.ramTotalGb) * 100)
+            : 0;
+        return {
+          peerTelemetry,
+          peerTelemetryHistory: {
+            cpu: pushRing(
+              state.peerTelemetryHistory.cpu,
+              Math.round(st.cpuPercent)
+            ),
+            ram: pushRing(state.peerTelemetryHistory.ram, ramPct),
+            gpu:
+              st.gpuPercent != null
+                ? pushRing(
+                    state.peerTelemetryHistory.gpu,
+                    Math.round(st.gpuPercent)
+                  )
+                : state.peerTelemetryHistory.gpu,
+            latency:
+              peerTelemetry.latencyMs != null
+                ? pushRing(
+                    state.peerTelemetryHistory.latency ?? [],
+                    peerTelemetry.latencyMs
+                  )
+                : state.peerTelemetryHistory.latency,
+          },
+        };
+      });
+    } catch {
+      // ignore outside Tauri
+    }
+  },
+
+  killProcessByPid: async (pid) => {
+    try {
+      const msg = await killLocalProcess(pid);
+      get().pushToast({
+        type: "success",
+        title: "Процесс завершён",
+        description: msg,
+      });
+      await get().refreshHardwareStats();
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Не удалось завершить процесс",
+        description: extractErrorMessage(err),
+      });
     }
   },
 
@@ -1465,6 +1646,10 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
     }
   },
 
+  setSessionWakeWordEnabled: (enabled) => {
+    set({ wakeWordEnabled: enabled });
+  },
+
   setWakeWordPhrase: async (phrase) => {
     const clean = phrase.trim() || deriveDefaultWakePhrase(get().assistantName);
     set({ wakeWordPhrase: clean });
@@ -1492,6 +1677,33 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
     } catch {
       // ignore setting write outside Tauri
     }
+  },
+
+  setStartupGreeting: async (opts) => {
+    const cur = get();
+    const nextEnabled =
+      opts.enabled !== undefined ? opts.enabled : cur.startupGreetingEnabled;
+    const nextText = opts.resetDefault
+      ? DEFAULT_STARTUP_GREETING_TEXT
+      : opts.text !== undefined
+      ? opts.text.trim() || DEFAULT_STARTUP_GREETING_TEXT
+      : cur.startupGreetingText;
+    set({
+      startupGreetingEnabled: nextEnabled,
+      startupGreetingText: nextText,
+    });
+    try {
+      await Promise.all([
+        saveSetting(
+          "jarvis_startup_greeting_enabled",
+          nextEnabled ? "true" : "false"
+        ),
+        saveSetting("jarvis_startup_greeting_text", nextText),
+      ]);
+    } catch {
+      // ignore setting write outside Tauri
+    }
+    return { enabled: nextEnabled, text: nextText };
   },
 
   captureVisionScreenshot: async (mode = "screen", options) => {
@@ -1733,7 +1945,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       await get().refreshProjects();
       get().pushToast({
         type: "success",
-        title: input.id ? "Проект обновлён" : "Проект создан",
+        title: input.id ? "Миссия обновлена" : "Миссия создана",
         description: saved.title,
       });
       return saved;
@@ -1753,7 +1965,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       await get().refreshProjects();
       get().pushToast({
         type: "info",
-        title: "Проект удалён из CRM",
+        title: "Миссия удалена из Штаба",
       });
     } catch (err) {
       get().pushToast({

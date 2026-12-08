@@ -5,6 +5,7 @@ export interface WakeWordMatchResult {
 }
 
 const DEFAULT_WAKE_PHRASE = "Привет Джарвис";
+export const DEFAULT_STARTUP_GREETING_TEXT = "Здравствуйте, сэр. Чем могу помочь?";
 export const WAKE_WORD_ENABLED_STORAGE_KEY = "jarvishub_wake_word_enabled";
 
 export function readStoredWakeWordEnabled(fallback = true): boolean {
@@ -166,6 +167,7 @@ export function buildWakeActivationTurn(options?: {
   triggeredByWakeWord?: boolean;
   matchedPhrase?: string | null;
   greetOnStart?: boolean;
+  startupGreetingText?: string | null;
 }): WakeActivationTurn | null {
   const cleanCommand = (options?.initialPrompt ?? "").trim();
   if (cleanCommand) {
@@ -175,13 +177,21 @@ export function buildWakeActivationTurn(options?: {
     };
   }
 
-  if (options?.triggeredByWakeWord || options?.greetOnStart) {
+  if (options?.triggeredByWakeWord) {
     const phraseLabel = (options?.matchedPhrase ?? "").trim() || DEFAULT_WAKE_PHRASE;
-    const triggerReason = options?.triggeredByWakeWord
-      ? `активировал тебя голосовой фразой «${phraseLabel}»`
-      : "только что запустил с тобой живой голосовой режим";
+    const greetingHint =
+      (options?.startupGreetingText ?? "").trim() || DEFAULT_STARTUP_GREETING_TEXT;
     return {
-      text: `Пользователь ${triggerReason}. Немедленно, с первого слова поприветствуй его вслух коротким ответом (например: «Здравствуйте, сэр. Чем могу помочь?» или в стиле твоей текущей роли) и жди следующую команду.`,
+      text: `Пользователь активировал тебя голосовой фразой «${phraseLabel}». Немедленно, с первого слова поприветствуй его вслух коротким ответом (ориентир: «${greetingHint}») и жди следующую команду.`,
+      shouldCommitUser: false,
+    };
+  }
+
+  if (options?.greetOnStart) {
+    const greetingText =
+      (options?.startupGreetingText ?? "").trim() || DEFAULT_STARTUP_GREETING_TEXT;
+    return {
+      text: `Пользователь только что запустил живой голосовой режим JarvisHub. Немедленно, с первого слова произнеси вслух приветствие строго (или максимально близко) следующим текстом: «${greetingText}». После приветствия сразу жди следующую команду.`,
       shouldCommitUser: false,
     };
   }

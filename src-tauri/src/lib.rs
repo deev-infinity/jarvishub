@@ -37,13 +37,13 @@ use db::{get_db_url, get_default_transfer_dir};
 use network::client::{
     connect_peer_manual, control_local_session, control_peer_session, copy_to_clipboard,
     create_access_profile, delete_access_profile, fetch_peer_remote_tree, get_local_node_capabilities,
-    get_network_settings, get_peer_capabilities, list_access_profiles, list_discovered_peers,
+    get_network_settings, get_peer_capabilities, get_peer_telemetry, list_access_profiles, list_discovered_peers,
     notify_peers_tree_changed, pull_from_peer, remote_fs_list, remote_fs_pull, remote_fs_roots,
     remote_fs_search, run_distributed_task, send_clipboard_to_peer, set_local_node_capabilities,
     sync_peer, toggle_access_profile, transfer_to_peer, update_network_settings, update_peer_mac,
     wake_peer,
 };
-use system::monitor::get_hardware_stats;
+use system::monitor::{get_hardware_stats, kill_local_process};
 use system::tray::{handle_window_close_to_tray, setup_tray};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -138,6 +138,8 @@ pub fn run() {
             control_local_session,
             control_peer_session,
             get_hardware_stats,
+            kill_local_process,
+            get_peer_telemetry,
             list_access_profiles,
             create_access_profile,
             toggle_access_profile,

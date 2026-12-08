@@ -82,8 +82,8 @@ function seedStore() {
   });
 }
 
-test("TOOL_DECLARATIONS includes all 54 expected tools", () => {
-  assert.equal(TOOL_DECLARATIONS.length, 54);
+test("TOOL_DECLARATIONS includes all 55 expected tools", () => {
+  assert.equal(TOOL_DECLARATIONS.length, 55);
   const names = new Set(TOOL_DECLARATIONS.map((t) => t.name));
   for (const required of [
     "ui_set_view_mode",
@@ -108,6 +108,7 @@ test("TOOL_DECLARATIONS includes all 54 expected tools", () => {
     "job_list",
     "browser_automate",
     "blackbox_process_note",
+    "set_startup_greeting",
   ]) {
     assert.ok(names.has(required), `Missing tool: ${required}`);
   }
@@ -365,7 +366,24 @@ test("multi-thread Jarvis chat sessions support create, switch, clear active, de
   useJarvisStore.getState().setPendingFileAttachment(null);
   assert.equal(useJarvisStore.getState().pendingFileAttachment, null);
 
-  // 8. Clear entire chat history -> leaves a single fresh empty thread
+  // 8. set_startup_greeting AI tool updates greeting text & enabled state, and session mute does not break store state
+  const greetRes = await executeTool("set_startup_greeting", {
+    greeting_text: "Доброе утро, сэр, чем могу помочь",
+    enabled: true,
+  });
+  assert.equal(greetRes.output.ok, true);
+  assert.equal(
+    useJarvisStore.getState().startupGreetingText,
+    "Доброе утро, сэр, чем могу помочь"
+  );
+  assert.equal(useJarvisStore.getState().startupGreetingEnabled, true);
+
+  useJarvisStore.getState().setSessionWakeWordEnabled(false);
+  assert.equal(useJarvisStore.getState().wakeWordEnabled, false);
+  useJarvisStore.getState().setSessionWakeWordEnabled(true);
+  assert.equal(useJarvisStore.getState().wakeWordEnabled, true);
+
+  // 9. Clear entire chat history -> leaves a single fresh empty thread
   await useJarvisStore.getState().clearAllJarvisThreads();
   assert.equal(useJarvisStore.getState().jarvisThreads.length, 1);
   assert.equal(useJarvisStore.getState().jarvisMessages.length, 0);

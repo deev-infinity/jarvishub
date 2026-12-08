@@ -970,6 +970,7 @@ export function useGeminiLive(options: {
       triggeredByWakeWord?: boolean;
       matchedPhrase?: string;
       greetOnStart?: boolean;
+      startupGreetingText?: string;
     }) => {
       if (isActiveRef.current) {
         const cleanTail = startOpts?.initialPrompt?.trim();
@@ -991,7 +992,13 @@ export function useGeminiLive(options: {
         return;
       }
 
-      pendingActivationTurnRef.current = buildWakeActivationTurn(startOpts);
+      const effectiveGreetingText =
+        startOpts?.startupGreetingText ??
+        useJarvisStore.getState().startupGreetingText;
+      pendingActivationTurnRef.current = buildWakeActivationTurn({
+        ...startOpts,
+        startupGreetingText: effectiveGreetingText,
+      });
       manualStopRef.current = false;
       isActiveRef.current = true;
       setupReadyRef.current = false;

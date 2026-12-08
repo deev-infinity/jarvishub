@@ -92,6 +92,8 @@ export function JarvisPanel() {
     wakeWordPhrase,
     wakeIdleTimeoutSec,
     liveAutoStart,
+    startupGreetingEnabled,
+    startupGreetingText,
     isInitialized,
     pendingActionConfirmation,
     pendingSkillProposal,
@@ -102,7 +104,7 @@ export function JarvisPanel() {
     setPendingVisionCapture,
     setPendingFileAttachment,
     setVisionAutoAnalyze,
-    setWakeWordEnabled,
+    setSessionWakeWordEnabled,
     captureVisionScreenshot,
     sendJarvisPrompt,
     appendJarvisExchange,
@@ -226,18 +228,31 @@ export function JarvisPanel() {
     startupGreetedRef.current = true;
 
     void (async () => {
-      const shouldGreetAtLaunch = wakeWordEnabled || liveAutoStart;
+      const shouldGreetAtLaunch = startupGreetingEnabled || liveAutoStart;
       if (!shouldGreetAtLaunch) {
         setStartupCheckDone(true);
         return;
       }
       const key = (await getGeminiApiKey().catch(() => "")).trim();
+      if (key && startupGreetingEnabled && !useJarvisStore.getState().wakeWordEnabled) {
+        setSessionWakeWordEnabled(true);
+      }
       setStartupCheckDone(true);
       if (key && !live.isActive) {
-        void live.startSession({ greetOnStart: true });
+        void live.startSession({
+          greetOnStart: true,
+          startupGreetingText,
+        });
       }
     })();
-  }, [isInitialized, live, liveAutoStart, wakeWordEnabled]);
+  }, [
+    isInitialized,
+    live,
+    liveAutoStart,
+    setSessionWakeWordEnabled,
+    startupGreetingEnabled,
+    startupGreetingText,
+  ]);
 
   const handleClipboardAction = async (
     actionLabel: "Перевести" | "Выжимка" | "Ответить" | "Разобрать код"
@@ -333,13 +348,13 @@ export function JarvisPanel() {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "j") {
         e.preventDefault();
         const nextEnabled = !wakeWordEnabled;
-        void setWakeWordEnabled(nextEnabled);
+        setSessionWakeWordEnabled(nextEnabled);
         pushToast({
           type: "info",
-          title: nextEnabled ? "Слушать: ВКЛ" : "Микрофон выкл",
+          title: nextEnabled ? "Слушать: ВКЛ" : "Микрофон выкл (сессия)",
           description: nextEnabled
             ? `Ожидаю «${wakeWordPhrase}» (⌘⇧J / Ctrl+Shift+J)`
-            : "Фоновое прослушивание остановлено (⌘⇧J / Ctrl+Shift+J)",
+            : "Прослушивание отключено только до следующего запуска (⌘⇧J / Ctrl+Shift+J)",
         });
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "e") {
         e.preventDefault();
@@ -369,7 +384,7 @@ export function JarvisPanel() {
     live,
     pushToast,
     setJarvisPanelMode,
-    setWakeWordEnabled,
+    setSessionWakeWordEnabled,
     toggleJarvisFullscreen,
     wakeWordEnabled,
     wakeWordPhrase,
@@ -745,7 +760,7 @@ export function JarvisPanel() {
               })
             }
             onBriefing={handleBriefingTrigger}
-            onToggleWakeWord={() => void setWakeWordEnabled(!wakeWordEnabled)}
+            onToggleWakeWord={() => setSessionWakeWordEnabled(!wakeWordEnabled)}
           />
 
           {!live.isActive && wakeWordEnabled && wakeWord.status === "unsupported" && (
