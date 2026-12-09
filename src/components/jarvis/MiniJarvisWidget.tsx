@@ -3,12 +3,12 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow, LogicalPosition, LogicalSize } from "@tauri-apps/api/window";
 import {
   Activity,
-  Camera,
   Check,
   ChevronDown,
   Eraser,
   ExternalLink,
   History,
+  Layers,
   Loader2,
   Maximize2,
   MessageSquarePlus,
@@ -24,10 +24,9 @@ import {
   Square,
   Trash2,
   UploadCloud,
-  Volume2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef, useState } from "react";
 import { useGeminiLive } from "../../hooks/useGeminiLive";
 import { useWakeWord } from "../../hooks/useWakeWord";
 import {
@@ -42,6 +41,7 @@ import {
 import {
   matchesWidgetToggleShortcut,
   readStoredWidgetConfig,
+  UNIVERSAL_ACTION_OPTIONS,
   WIDGET_CAPSULE_SIZE,
   WIDGET_EXPANDED_SIZE,
   writeStoredWidgetConfig,
@@ -49,6 +49,156 @@ import {
 import { useJarvisStore } from "../../store/useJarvisStore";
 import type { JarvisCoreState } from "../../types";
 import { ToolCallCard } from "./ToolCallCard";
+
+function MiniCoreOrb({
+  state,
+  audioLevel,
+  size = 36,
+  statusTitle,
+  onClick,
+}: {
+  state: JarvisCoreState;
+  audioLevel: number;
+  size?: number;
+  statusTitle: string;
+  onClick: () => void;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stateRef = useRef(state);
+  const audioRef = useRef(audioLevel);
+  stateRef.current = state;
+  audioRef.current = audioLevel;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    let rafId = 0;
+    let phase = 0;
+
+    const frame = () => {
+      const dpr = window.devicePixelRatio || 1;
+      const px = Math.round(size * dpr);
+      if (canvas.width !== px || canvas.height !== px) {
+        canvas.width = px;
+        canvas.height = px;
+      }
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, size, size);
+
+      const st = stateRef.current;
+      phase +=
+        st === "thinking"
+          ? 0.08
+          : st === "speaking" || st === "listening"
+          ? 0.055
+          : st === "wake_waiting"
+          ? 0.028
+          : 0.014;
+
+      const cx = size / 2;
+      const cy = size / 2;
+      const boost =
+        st === "listening"
+          ? Math.min(1, Math.max(0.15, audioRef.current)) * 3.5
+          : st === "speaking"
+          ? 1.5 + Math.abs(Math.sin(phase * 3)) * 2
+          : st === "thinking"
+          ? 1.6
+          : st === "wake_waiting"
+          ? 0.8 + Math.sin(phase * 2) * 0.8
+          : 0;
+      const r = size * 0.36 + boost * 0.35;
+
+      const ringColor =
+        st === "speaking"
+          ? "#34D399"
+          : st === "listening"
+          ? "#22D3EE"
+          : st === "thinking"
+          ? "#818CF8"
+          : st === "wake_waiting"
+          ? "#38BDF8"
+          : "#475569";
+
+      ctx.strokeStyle = ringColor;
+      ctx.lineWidth = 1.6;
+      for (let i = 0; i < 3; i++) {
+        ctx.beginPath();
+        ctx.arc(
+          cx,
+          cy,
+          r,
+          phase + (i * Math.PI * 2) / 3,
+          phase + (i * Math.PI * 2) / 3 + 1.25
+        );
+        ctx.stroke();
+      }
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.72, -phase * 1.4, -phase * 1.4 + Math.PI * 1.35);
+      ctx.strokeStyle =
+        st === "idle" ? "rgba(100,116,139,0.5)" : "rgba(56,189,248,0.65)";
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+
+      const grad = ctx.createRadialGradient(cx, cy, 1, cx, cy, r * 0.56);
+      grad.addColorStop(0, st === "idle" ? "#CBD5E1" : "#E0F2FE");
+      grad.addColorStop(
+        0.55,
+        st === "speaking"
+          ? "rgba(52,211,153,0.75)"
+          : st === "thinking"
+          ? "rgba(129,140,248,0.75)"
+          : st === "idle"
+          ? "rgba(56,189,248,0.22)"
+          : "rgba(34,211,238,0.72)"
+      );
+      grad.addColorStop(1, "rgba(11,13,16,0.05)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.56, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+      rafId = requestAnimationFrame(frame);
+    };
+
+    rafId = requestAnimationFrame(frame);
+    return () => cancelAnimationFrame(rafId);
+  }, [size]);
+
+  const activeGlow =
+    state === "listening" || state === "speaking"
+      ? "ring-1 ring-cyan-400/70 shadow-[0_0_16px_rgba(34,211,238,0.45)]"
+      : state === "wake_waiting"
+      ? "ring-1 ring-sky-400/45 shadow-[0_0_10px_rgba(56,189,248,0.25)]"
+      : "ring-1 ring-[#1F2430] hover:ring-sky-400/60";
+
+  return (
+    <button
+      type="button"
+      data-no-drag="true"
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+      title={statusTitle}
+      style={{ width: size, height: size }}
+      className={`relative rounded-full bg-[#0B0D10] flex items-center justify-center shrink-0 cursor-pointer transition-all hover:scale-105 active:scale-95 focus:outline-none ${activeGlow}`}
+    >
+      <canvas
+        ref={canvasRef}
+        style={{ width: size, height: size }}
+        className="block pointer-events-none"
+      />
+    </button>
+  );
+}
 
 export function MiniJarvisWidget() {
   const {
@@ -65,6 +215,9 @@ export function MiniJarvisWidget() {
     wakeIdleTimeoutSec,
     audioFocusOwner,
     widgetToggleShortcut,
+    universalAction,
+    universalAppName,
+    focusModeActive,
     isInitialized,
     peers,
     activePeerId,
@@ -72,12 +225,14 @@ export function MiniJarvisWidget() {
     pendingSkillProposal,
     initialize,
     setAudioFocusOwner,
+    setFocusModeActiveState,
     syncThreadsFromStorage,
     syncThreadsFromSqlite,
     refreshMemories,
     setPendingFileAttachment,
     setSessionWakeWordEnabled,
-    captureVisionScreenshot,
+    toggleFocusMode,
+    runUniversalButtonAction,
     sendJarvisPrompt,
     appendJarvisExchange,
     createNewJarvisChat,
@@ -107,10 +262,11 @@ export function MiniJarvisWidget() {
     void initialize();
   }, [initialize]);
 
-  // Apply persisted position, size, and alwaysOnTop; persist subsequent moves/resizes per device
+  // Apply persisted position, size, and alwaysOnTop; persist subsequent moves/resizes cleanly across Retina/HiDPI displays
   useEffect(() => {
     let unlistenMove: (() => void) | undefined;
     let unlistenResize: (() => void) | undefined;
+    let unlistenFocus: (() => void) | undefined;
     let saveTimer: number | undefined;
 
     const win = getCurrentWindow();
@@ -127,8 +283,8 @@ export function MiniJarvisWidget() {
         if (
           typeof stored.x === "number" &&
           typeof stored.y === "number" &&
-          stored.x >= -100 &&
-          stored.y >= -40
+          Number.isFinite(stored.x) &&
+          Number.isFinite(stored.y)
         ) {
           await win
             .setPosition(new LogicalPosition(stored.x, stored.y))
@@ -139,20 +295,35 @@ export function MiniJarvisWidget() {
           window.clearTimeout(saveTimer);
           saveTimer = window.setTimeout(() => {
             const latest = readStoredWidgetConfig();
-            writeStoredWidgetConfig({ ...latest, ...patch });
-          }, 220);
+            const merged = { ...latest, ...patch };
+            writeStoredWidgetConfig(merged);
+            setCfg(merged);
+          }, 180);
         };
 
         unlistenMove = await win.onMoved((ev) => {
-          scheduleSave({ x: ev.payload.x, y: ev.payload.y });
+          const dpr = window.devicePixelRatio || 1;
+          scheduleSave({
+            x: Math.round(ev.payload.x / dpr),
+            y: Math.round(ev.payload.y / dpr),
+          });
         });
         unlistenResize = await win.onResized((ev) => {
           const current = readStoredWidgetConfig();
           if (!current.collapsedCapsule) {
+            const dpr = window.devicePixelRatio || 1;
             scheduleSave({
-              width: ev.payload.width,
-              height: ev.payload.height,
+              width: Math.round(ev.payload.width / dpr),
+              height: Math.round(ev.payload.height / dpr),
             });
+          }
+        });
+        unlistenFocus = await win.onFocusChanged(({ payload: focused }) => {
+          if (!focused) {
+            const latest = readStoredWidgetConfig();
+            if (latest.alwaysOnTop) {
+              void setWidgetAlwaysOnTop(true).catch(() => {});
+            }
           }
         });
       } catch {
@@ -160,11 +331,21 @@ export function MiniJarvisWidget() {
       }
     };
 
+    const onBlurReassert = () => {
+      const latest = readStoredWidgetConfig();
+      if (latest.alwaysOnTop) {
+        void setWidgetAlwaysOnTop(true).catch(() => {});
+      }
+    };
+    window.addEventListener("blur", onBlurReassert);
+
     void setupWindowGeometry();
     return () => {
       window.clearTimeout(saveTimer);
+      window.removeEventListener("blur", onBlurReassert);
       unlistenMove?.();
       unlistenResize?.();
+      unlistenFocus?.();
     };
   }, []);
 
@@ -177,6 +358,11 @@ export function MiniJarvisWidget() {
         unlisteners.push(
           await listen<{ owner: string }>("jarvis-audio-owner-changed", (ev) => {
             setAudioFocusOwner(ev.payload?.owner === "widget" ? "widget" : "main");
+          })
+        );
+        unlisteners.push(
+          await listen<{ active?: boolean }>("jarvis-focus-mode-changed", (ev) => {
+            setFocusModeActiveState(Boolean(ev.payload?.active));
           })
         );
         unlisteners.push(
@@ -250,6 +436,7 @@ export function MiniJarvisWidget() {
     dropToPeer,
     refreshMemories,
     setAudioFocusOwner,
+    setFocusModeActiveState,
     setPendingFileAttachment,
     syncThreadsFromSqlite,
     syncThreadsFromStorage,
@@ -337,7 +524,8 @@ export function MiniJarvisWidget() {
         explicitCollapsed !== undefined
           ? explicitCollapsed
           : !cfg.collapsedCapsule;
-      const nextCfg = { ...cfg, collapsedCapsule: nextCollapsed };
+      const latest = readStoredWidgetConfig();
+      const nextCfg = { ...latest, ...cfg, collapsedCapsule: nextCollapsed };
       setCfg(nextCfg);
       writeStoredWidgetConfig(nextCfg);
       try {
@@ -349,6 +537,15 @@ export function MiniJarvisWidget() {
               height: nextCfg.height || WIDGET_EXPANDED_SIZE.height,
             };
         await win.setSize(new LogicalSize(size.width, size.height));
+        if (
+          typeof nextCfg.x === "number" &&
+          typeof nextCfg.y === "number" &&
+          Number.isFinite(nextCfg.x) &&
+          Number.isFinite(nextCfg.y)
+        ) {
+          await win.setPosition(new LogicalPosition(nextCfg.x, nextCfg.y)).catch(() => {});
+        }
+        await setWidgetAlwaysOnTop(nextCfg.alwaysOnTop).catch(() => {});
       } catch {
         // ignore outside Tauri
       }
@@ -387,6 +584,29 @@ export function MiniJarvisWidget() {
     }
   };
 
+  const handleWidgetDragStart = (e: ReactPointerEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        "button, input, textarea, select, a, [role='button'], [data-no-drag='true']"
+      )
+    ) {
+      return;
+    }
+    void getCurrentWindow()
+      .startDragging()
+      .catch(() => {});
+  };
+
+  const universalMeta = UNIVERSAL_ACTION_OPTIONS.find(
+    (o) => o.id === universalAction
+  );
+  const universalLabel =
+    universalAction === "launch_app"
+      ? universalAppName.trim() || "Запуск"
+      : universalMeta?.shortLabel ?? "Универс.";
+
   const coreState: JarvisCoreState = activeToolName
     ? "thinking"
     : jarvisThinking
@@ -421,30 +641,21 @@ export function MiniJarvisWidget() {
     return (
       <div
         data-tauri-drag-region
-        className="h-screen w-screen bg-[#0B0D10] border border-cyan-500/35 rounded-2xl px-3 flex items-center justify-between gap-2 select-none overflow-hidden shadow-2xl"
+        onPointerDown={handleWidgetDragStart}
+        onContextMenu={(e) => e.preventDefault()}
+        className="h-screen w-screen bg-[#0B0D10] border border-cyan-500/35 rounded-2xl px-3 flex items-center justify-between gap-2 select-none overflow-hidden shadow-2xl cursor-grab active:cursor-grabbing"
       >
         <div
           data-tauri-drag-region
-          className="flex items-center gap-2 min-w-0 flex-1"
+          className="flex items-center gap-2.5 min-w-0 flex-1"
         >
-          <button
-            type="button"
+          <MiniCoreOrb
+            state={coreState}
+            audioLevel={live.audioLevel}
+            size={38}
+            statusTitle={`${statusText} — нажмите для активации/остановки голоса`}
             onClick={() => void handleToggleVoice()}
-            title={live.isActive ? "Остановить голос" : "Активировать голос"}
-            className={`w-9 h-9 rounded-full flex items-center justify-center border shrink-0 transition-all ${
-              coreState === "speaking" || coreState === "listening"
-                ? "bg-cyan-500/25 border-cyan-400 text-cyan-200 animate-pulse shadow-[0_0_16px_rgba(34,211,238,0.4)]"
-                : coreState === "wake_waiting"
-                ? "bg-sky-500/15 border-sky-400/50 text-sky-300"
-                : "bg-[#12151C] border-[#1F2430] text-slate-300 hover:border-sky-400/50"
-            }`}
-          >
-            {live.isActive ? (
-              <Volume2 className="w-4 h-4" />
-            ) : (
-              <Sparkles className="w-4 h-4" />
-            )}
-          </button>
+          />
 
           <div data-tauri-drag-region className="min-w-0 flex-1">
             <div className="text-xs font-semibold text-slate-100 truncate">
@@ -458,7 +669,7 @@ export function MiniJarvisWidget() {
           </div>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1 shrink-0" data-no-drag="true">
           <button
             type="button"
             onClick={() => void toggleCapsuleMode(false)}
@@ -482,32 +693,36 @@ export function MiniJarvisWidget() {
 
   // Mode 2: Full Futuristic Floating Mini-Jarvis HUD
   return (
-    <div className="relative h-screen w-screen bg-[#0B0D10] text-slate-100 border border-[#1F2430] flex flex-col overflow-hidden select-none">
+    <div
+      onContextMenu={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (!target?.closest("input, textarea")) {
+          e.preventDefault();
+        }
+      }}
+      className="relative h-screen w-screen bg-[#0B0D10] text-slate-100 border border-[#1F2430] flex flex-col overflow-hidden select-none"
+    >
       {/* Custom Draggable Top Bar */}
       <header
         data-tauri-drag-region
-        className="px-3 py-2 border-b border-[#1F2430] bg-[#0E1116]/95 flex items-center justify-between gap-2 shrink-0"
+        onPointerDown={handleWidgetDragStart}
+        className="px-3 py-2 border-b border-[#1F2430] bg-[#0E1116]/95 flex items-center justify-between gap-2 shrink-0 cursor-grab active:cursor-grabbing"
       >
         <div
           data-tauri-drag-region
           className="flex items-center gap-2 min-w-0 flex-1"
         >
-          <div
-            data-tauri-drag-region
-            className={`w-6 h-6 rounded-full border flex items-center justify-center shrink-0 ${
-              live.isActive
-                ? "bg-cyan-500/20 border-cyan-400 text-cyan-300 animate-pulse"
-                : coreState === "wake_waiting"
-                ? "bg-sky-500/15 border-sky-400/50 text-sky-300"
-                : "bg-[#12151C] border-[#1F2430] text-sky-400"
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-          </div>
+          <MiniCoreOrb
+            state={coreState}
+            audioLevel={live.audioLevel}
+            size={32}
+            statusTitle={`${statusText} — нажмите для активации/остановки голоса`}
+            onClick={() => void handleToggleVoice()}
+          />
 
           <div data-tauri-drag-region className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span className="text-xs font-semibold text-slate-100 truncate">
+            <div data-tauri-drag-region className="flex items-center gap-1.5 min-w-0">
+              <span data-tauri-drag-region className="text-xs font-semibold text-slate-100 truncate">
                 {assistantName === "Джарвис Ассистент"
                   ? "Мини-Джарвис"
                   : assistantName}
@@ -519,13 +734,13 @@ export function MiniJarvisWidget() {
                 </span>
               )}
             </div>
-            <p className="text-[10px] font-mono text-slate-400 truncate">
+            <p data-tauri-drag-region className="text-[10px] font-mono text-slate-400 truncate">
               {statusText}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1 shrink-0" data-no-drag="true">
           <button
             type="button"
             onClick={() => void toggleAlwaysOnTop()}
@@ -577,41 +792,65 @@ export function MiniJarvisWidget() {
         </div>
       </header>
 
-      {/* Compact Core & Quick Action Strip */}
-      <div className="px-3 py-2 border-b border-[#1F2430] bg-[#0B0D10]/90 flex items-center justify-between gap-2 shrink-0">
-        <button
-          type="button"
-          onClick={() => void handleToggleVoice()}
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-all ${
-            live.isActive
-              ? "bg-cyan-500/20 border-cyan-400/60 text-cyan-200 shadow-[0_0_16px_rgba(34,211,238,0.2)]"
-              : "bg-[#12151C] hover:bg-[#171B24] border-[#1F2430] text-slate-200"
-          }`}
-        >
-          {live.isActive ? (
-            <Square className="w-3 h-3 text-cyan-300" />
-          ) : (
-            <Mic className="w-3 h-3 text-sky-400" />
-          )}
-          <span>{live.isActive ? "Стоп" : "Голос"}</span>
-        </button>
-
-        <div className="flex items-center gap-1">
+      {/* Compact Interactive Core & Quick Action Strip (Draggable background!) */}
+      <div
+        data-tauri-drag-region
+        onPointerDown={handleWidgetDragStart}
+        className="px-3 py-2 border-b border-[#1F2430] bg-[#0B0D10]/90 flex items-center justify-between gap-2 shrink-0 cursor-grab active:cursor-grabbing"
+      >
+        <div className="flex items-center gap-1.5">
+          <MiniCoreOrb
+            state={coreState}
+            audioLevel={live.audioLevel}
+            size={44}
+            statusTitle={`${statusText} — нажмите на ядро для голоса`}
+            onClick={() => void handleToggleVoice()}
+          />
           <button
             type="button"
-            onClick={() =>
-              void captureVisionScreenshot("active_window", {
-                openPanel: false,
-                autoAnalyze: true,
-                analysisPrompt:
-                  "Разбери проблему или содержимое переднего окна и предложи чёткие пошаговые действия.",
-              })
-            }
-            title="Разовый снимок активного окна и подсказка"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-[10px] text-slate-300 hover:text-sky-300"
+            onClick={() => void handleToggleVoice()}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-medium transition-all ${
+              live.isActive
+                ? "bg-cyan-500/20 border-cyan-400/60 text-cyan-200 shadow-[0_0_16px_rgba(34,211,238,0.2)]"
+                : "bg-[#12151C] hover:bg-[#171B24] border-[#1F2430] text-slate-200"
+            }`}
           >
-            <Camera className="w-3 h-3 text-sky-400" />
-            <span>Окно</span>
+            {live.isActive ? (
+              <Square className="w-3 h-3 text-cyan-300" />
+            ) : (
+              <Mic className="w-3 h-3 text-sky-400" />
+            )}
+            <span>{live.isActive ? "Стоп" : "Голос"}</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1 flex-wrap justify-end">
+          <button
+            type="button"
+            onClick={() => void toggleFocusMode("widget")}
+            title={
+              focusModeActive
+                ? "Выключить режим «Фокус» главного окна"
+                : "Включить режим «Фокус» (компактный JarvisHub поверх всех окон)"
+            }
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] transition-colors ${
+              focusModeActive
+                ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.25)]"
+                : "bg-[#12151C] hover:bg-[#171B24] border-[#1F2430] text-slate-300 hover:text-sky-300"
+            }`}
+          >
+            <Layers className="w-3 h-3 text-sky-400" />
+            <span>{focusModeActive ? "Фокус ●" : "Фокус"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void runUniversalButtonAction("widget")}
+            title={`Универсальная: ${universalMeta?.label ?? universalAction}`}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-[10px] text-slate-300 hover:text-cyan-300 max-w-[92px]"
+          >
+            <Sparkles className="w-3 h-3 text-sky-400 shrink-0" />
+            <span className="truncate">{universalLabel}</span>
           </button>
 
           <button
@@ -625,7 +864,6 @@ export function MiniJarvisWidget() {
             className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-[10px] text-slate-300 hover:text-cyan-300"
           >
             <Activity className="w-3 h-3 text-cyan-400" />
-            <span>Брифинг</span>
           </button>
         </div>
       </div>
@@ -739,7 +977,10 @@ export function MiniJarvisWidget() {
       </div>
 
       {/* Chat Stream */}
-      <div className="flex-1 overflow-y-auto px-3 py-2.5 space-y-2.5">
+      <div
+        data-no-drag="true"
+        className="flex-1 overflow-y-auto px-3 py-2.5 space-y-2.5 select-text"
+      >
         {jarvisMessages.length === 0 ? (
           <div className="rounded-xl bg-[#12151C]/70 border border-[#1F2430] p-3 text-[11px] text-slate-400 space-y-1.5">
             <p className="text-slate-200 font-medium">

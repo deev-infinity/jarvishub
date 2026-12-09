@@ -46,9 +46,13 @@ import {
 } from "../services/layoutConfig";
 import {
   DEFAULT_WIDGET_SHORTCUT,
+  normalizeUniversalAction,
   normalizeWidgetShortcut,
   readStoredWidgetConfig,
+  readUniversalButtonConfig,
+  type UniversalButtonAction,
   writeStoredWidgetConfig,
+  writeUniversalButtonConfig,
 } from "../services/widgetConfig";
 import { DEFAULT_HQ_MISSIONS } from "../services/warRoom";
 import {
@@ -68,6 +72,7 @@ import {
   getPeerTelemetry,
   inspectPath,
   killLocalProcess,
+  launchApp,
   listAccessProfiles,
   listDiscoveredPeers,
   listJarvisJobRuns,
@@ -78,6 +83,8 @@ import {
   memoryList,
   memoryRemember,
   notifyPeersTreeChanged,
+  openMainWindow,
+  openWidgetWindow,
   pushFileToMobile,
   regenerateMobilePin,
   remoteFsList,
@@ -86,6 +93,7 @@ import {
   runJarvisJobNow,
   sendClipboardToPeer,
   setLocalNodeCapabilities,
+  setMainFocusMode,
   syncPeer,
   toggleJarvisJob,
   toggleJarvisSkill,
@@ -414,6 +422,17 @@ interface JarvisState {
   forgetMemory: (idOrKey: string) => Promise<void>;
   setAudioFocusOwner: (owner: "main" | "widget") => void;
   setWidgetToggleShortcut: (shortcut: string) => Promise<void>;
+  universalAction: UniversalButtonAction;
+  universalAppName: string;
+  focusModeActive: boolean;
+  setFocusModeActiveState: (active: boolean) => void;
+  toggleFocusMode: (sourceWindow?: "main" | "widget") => Promise<void>;
+  setUniversalButtonConfig: (
+    action: UniversalButtonAction,
+    appName?: string
+  ) => Promise<void>;
+  switchWindowFocus: (fromWindow: "main" | "widget") => Promise<void>;
+  runUniversalButtonAction: (sourceWindow: "main" | "widget") => Promise<void>;
   syncThreadsFromStorage: () => void;
   syncThreadsFromSqlite: () => Promise<void>;
   regenerateMobileAccessPin: () => Promise<string | null>;
@@ -437,6 +456,7 @@ function extractErrorMessage(err: unknown): string {
 
 const initialLayout = readStoredLayoutConfig();
 const initialWidgetCfg = readStoredWidgetConfig();
+const initialUniversalCfg = readUniversalButtonConfig();
 const initialThread = createEmptyThread();
 
 function emitCrossWindowEvent(eventName: string, payload?: unknown): void {
@@ -541,6 +561,9 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   rightPanelWidth: initialLayout.rightWidth,
   audioFocusOwner: "main",
   widgetToggleShortcut: initialWidgetCfg.toggleShortcut || DEFAULT_WIDGET_SHORTCUT,
+  universalAction: initialUniversalCfg.action,
+  universalAppName: initialUniversalCfg.appName,
+  focusModeActive: false,
 
   toasts: [],
   isLoading: false,
@@ -600,6 +623,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         savedChatThreads,
         savedActiveThreadId,
         savedWidgetShortcut,
+        savedUniversalAction,
+        savedUniversalApp,
         initialAudioOwner,
       ] = await Promise.all([
         fetchAllNodes(),
@@ -630,6 +655,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         getSetting("jarvis_chat_threads").catch(() => null),
         getSetting("jarvis_active_thread_id").catch(() => null),
         getSetting("jarvis_widget_shortcut").catch(() => null),
+        getSetting("jarvis_universal_action").catch(() => null),
+        getSetting("jarvis_universal_app").catch(() => null),
         getAudioFocusOwner().catch(() => "main"),
       ]);
 
@@ -652,10 +679,6 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
           resolvedProjects = await listProjects().catch(() => []);
         }
       }
-
-      const rootIds = nodes
-        .filter((n) => n.parent_id === null)
-        .map((n) => n.id);
 
       const firstSubsection = nodes.find((n) => n.parent_id !== null);
       const initialSelected = firstSubsection?.id ?? nodes[0]?.id ?? null;
@@ -764,7 +787,12 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         widgetToggleShortcut: normalizeWidgetShortcut(
           savedWidgetShortcut ?? initialWidgetCfg.toggleShortcut
         ),
-        expandedNodeIds: rootIds,
+        universalAction: normalizeUniversalAction(
+          savedUniversalAction ?? initialUniversalCfg.action
+        ),
+        universalAppName:
+          (savedUniversalApp ?? initialUniversalCfg.appName).trim() || "Google Chrome",
+        expandedNodeIds: [],
         selectedNodeId: initialSelected,
         isInitialized: true,
         isLoading: false,
@@ -2375,6 +2403,121 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
       await saveSetting("jarvis_widget_shortcut", clean);
     } catch {
       // ignore
+    }
+  },
+
+  setFocusModeActiveState: (active) => {
+    set({ focusModeActive: active });
+  },
+
+  toggleFocusMode: async (sourceWindow = "main") => {
+    const next = !get().focusModeActive;
+    set({ focusModeActive: next });
+    try {
+      await setMainFocusMode(next);
+      if (next && sourceWindow === "widget") {
+        await openWidgetWindow().catch(() => {});
+      }
+      get().pushToast({
+        type: "info",
+        title: next
+          ? "Режим «Фокус» включён (поверх всех окон)"
+          : "Режим «Фокус» выключен (полный интерфейс)",
+      });
+    } catch (err) {
+      set({ focusModeActive: !next });
+      get().pushToast({
+        type: "error",
+        title: "Не удалось переключить режим «Фокус»",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  setUniversalButtonConfig: async (action, appName) => {
+    const curApp = appName !== undefined ? appName : get().universalAppName;
+    const saved = writeUniversalButtonConfig(action, curApp);
+    set({
+      universalAction: saved.action,
+      universalAppName: saved.appName,
+    });
+    try {
+      await Promise.all([
+        saveSetting("jarvis_universal_action", saved.action),
+        saveSetting("jarvis_universal_app", saved.appName),
+      ]);
+    } catch {
+      // ignore
+    }
+  },
+
+  switchWindowFocus: async (fromWindow) => {
+    try {
+      if (fromWindow === "widget") {
+        await openMainWindow();
+      } else {
+        await openWidgetWindow();
+      }
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Не удалось переключить фокус окна",
+        description: extractErrorMessage(err),
+      });
+    }
+  },
+
+  runUniversalButtonAction: async (sourceWindow) => {
+    const st = get();
+    const action = st.universalAction;
+    try {
+      if (action === "capture_screen") {
+        await st.captureVisionScreenshot("screen", {
+          openPanel: sourceWindow === "main",
+          autoAnalyze: true,
+          analysisPrompt:
+            "Обзор всего экрана: опиши общую обстановку, какие приложения и окна открыты, есть ли ошибки или предупреждения, какие процессы активны и что требует внимания.",
+        });
+        return;
+      }
+      if (action === "toggle_window") {
+        await st.switchWindowFocus(sourceWindow);
+        return;
+      }
+      if (action === "launch_app") {
+        const appName = st.universalAppName.trim() || "Google Chrome";
+        const msg = await launchApp(appName);
+        st.pushToast({
+          type: "success",
+          title: `Запуск: ${appName}`,
+          description: msg,
+        });
+        return;
+      }
+      if (action === "send_clipboard") {
+        const targetPeerId = st.activePeerId ?? st.peers[0]?.id;
+        if (!targetPeerId) {
+          st.pushToast({
+            type: "warning",
+            title: "Нет подключённого второго ПК",
+            description: "Добавьте или выберите устройство в левой панели.",
+          });
+          return;
+        }
+        await st.sendClipboard(targetPeerId);
+        return;
+      }
+      if (action === "briefing") {
+        await st.sendJarvisPrompt(
+          "Сделай краткий системный брифинг по открытым разделам, Штабу и подключённым устройствам."
+        );
+      }
+    } catch (err) {
+      st.pushToast({
+        type: "error",
+        title: "Ошибка универсальной кнопки",
+        description: extractErrorMessage(err),
+      });
     }
   },
 

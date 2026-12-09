@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -102,6 +102,27 @@ export function Sidebar({
   const [deleteTarget, setDeleteTarget] = useState<NodeTree | null>(null);
   const [syncingPeer, setSyncingPeer] = useState(false);
   const [dragOverPeerId, setDragOverPeerId] = useState<number | null>(null);
+  const [nodeCtxMenu, setNodeCtxMenu] = useState<{
+    node: NodeTree;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!nodeCtxMenu) return;
+    const close = () => setNodeCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [nodeCtxMenu]);
 
   const tree = useMemo(() => buildTree(nodes), [nodes]);
   const activePeer = peers.find((p) => p.id === activePeerId) ?? peers[0] ?? null;
@@ -143,6 +164,13 @@ export function Sidebar({
             if (mainView !== "explorer") setMainView("explorer");
             if (searchQuery.trim()) setSearchQuery("");
             selectNode(node.id);
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (mainView !== "explorer") setMainView("explorer");
+            selectNode(node.id);
+            setNodeCtxMenu({ node, x: e.clientX, y: e.clientY });
           }}
           className={`group flex items-center gap-1.5 pr-2 py-1.5 rounded-lg cursor-pointer transition-all select-none ${
             isSelected
@@ -700,6 +728,86 @@ export function Sidebar({
             await removeNodeById(deleteTarget.id);
           }}
         />
+      )}
+
+      {nodeCtxMenu && (
+        <div
+          style={{
+            left: `${Math.min(nodeCtxMenu.x, Math.max(12, window.innerWidth - 210))}px`,
+            top: `${Math.min(nodeCtxMenu.y, Math.max(12, window.innerHeight - 190))}px`,
+          }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          className="fixed z-[80] w-48 rounded-xl bg-[#12151C]/95 backdrop-blur-md border border-[#283042] shadow-2xl py-1.5 text-xs text-slate-200 select-none"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const target = nodeCtxMenu.node;
+              setNodeCtxMenu(null);
+              setNodeModal({ mode: "rename", node: target });
+            }}
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-sky-500/15 hover:text-sky-300"
+          >
+            <Pencil className="w-3.5 h-3.5 text-sky-400" />
+            Переименовать
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const target = nodeCtxMenu.node;
+              setNodeCtxMenu(null);
+              setNodeModal({ mode: "create-child", node: target });
+            }}
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-sky-500/15 hover:text-sky-300"
+          >
+            <FolderPlus className="w-3.5 h-3.5 text-emerald-400" />
+            Добавить подраздел
+          </button>
+
+          {nodeCtxMenu.node.children.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = nodeCtxMenu.node;
+                setNodeCtxMenu(null);
+                toggleExpandNode(target.id);
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-[#171B24]"
+            >
+              {expandedNodeIds.includes(nodeCtxMenu.node.id) ? (
+                <>
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                  Свернуть
+                </>
+              ) : (
+                <>
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                  Развернуть
+                </>
+              )}
+            </button>
+          )}
+
+          <div className="my-1 border-t border-[#1F2430]" />
+
+          <button
+            type="button"
+            onClick={() => {
+              const target = nodeCtxMenu.node;
+              setNodeCtxMenu(null);
+              setDeleteTarget(target);
+            }}
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-rose-300 hover:bg-rose-500/15"
+          >
+            <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+            Удалить раздел
+          </button>
+        </div>
       )}
     </aside>
   );

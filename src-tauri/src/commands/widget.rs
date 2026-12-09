@@ -1,8 +1,20 @@
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::RwLock;
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State};
+use tokio::sync::{Mutex, RwLock};
+
+#[derive(Debug, Default)]
+pub struct FocusModeState {
+    pub active: RwLock<bool>,
+    pub saved_main_geometry: Mutex<Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusModePayload {
+    pub active: bool,
+}
 
 #[derive(Debug, Default)]
 pub struct AudioFocusState {
@@ -68,6 +80,8 @@ pub fn show_main_window_sync(app: &AppHandle) {
 pub fn show_widget_window_sync(app: &AppHandle) -> bool {
     if let Some(win) = app.get_webview_window("widget") {
         let _ = win.unminimize();
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_visible_on_all_workspaces(true);
         let _ = win.show();
         let _ = win.set_focus();
         if let Some(focus) = app.try_state::<Arc<AudioFocusState>>() {
@@ -119,6 +133,8 @@ pub async fn open_widget_window_cmd(
 ) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("widget") {
         let _ = win.unminimize();
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_visible_on_all_workspaces(true);
         win.show()
             .map_err(|e| format!("Не удалось открыть окно Мини-Джарвис: {}", e))?;
         let _ = win.set_focus();
@@ -158,6 +174,8 @@ pub async fn toggle_widget_window_cmd(
         Ok(false)
     } else {
         let _ = win.unminimize();
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_visible_on_all_workspaces(true);
         win.show()
             .map_err(|e| format!("Не удалось показать виджет: {}", e))?;
         let _ = win.set_focus();
@@ -173,6 +191,71 @@ pub fn set_widget_always_on_top(app: AppHandle, always_on_top: bool) -> Result<b
     };
     win.set_always_on_top(always_on_top)
         .map_err(|e| format!("Не удалось обновить alwaysOnTop: {}", e))?;
+    let _ = win.set_visible_on_all_workspaces(always_on_top);
+    Ok(always_on_top)
+}
+
+#[tauri::command]
+pub async fn set_main_focus_mode(
+    app: AppHandle,
+    focus_mode: State<'_, Arc<FocusModeState>>,
+    active: bool,
+) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Err("Главное окно JarvisHub не найдено.".to_string());
+    };
+
+    if active {
+        {
+            let mut saved = focus_mode.saved_main_geometry.lock().await;
+            if saved.is_none() {
+                if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
+                    *saved = Some((pos, size));
+                }
+            }
+        }
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_min_size(Some(LogicalSize::new(340.0, 520.0)));
+        let _ = win.set_size(LogicalSize::new(410.0, 740.0));
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_visible_on_all_workspaces(true);
+        let _ = win.set_focus();
+    } else {
+        let _ = win.set_always_on_top(false);
+        let _ = win.set_visible_on_all_workspaces(false);
+        let _ = win.set_min_size(Some(LogicalSize::new(960.0, 620.0)));
+        let restored = {
+            let mut saved = focus_mode.saved_main_geometry.lock().await;
+            saved.take()
+        };
+        if let Some((pos, size)) = restored {
+            let _ = win.set_size(size);
+            let _ = win.set_position(pos);
+        } else {
+            let _ = win.set_size(LogicalSize::new(1280.0, 820.0));
+        }
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+
+    {
+        let mut flag = focus_mode.active.write().await;
+        *flag = active;
+    }
+    let _ = app.emit("jarvis-focus-mode-changed", FocusModePayload { active });
+    Ok(active)
+}
+
+#[tauri::command]
+pub fn set_main_always_on_top(app: AppHandle, always_on_top: bool) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Err("Главное окно JarvisHub не найдено.".to_string());
+    };
+    win.set_always_on_top(always_on_top)
+        .map_err(|e| format!("Не удалось обновить alwaysOnTop для главного окна: {}", e))?;
+    let _ = win.set_visible_on_all_workspaces(always_on_top);
     Ok(always_on_top)
 }
 

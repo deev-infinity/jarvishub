@@ -1,4 +1,53 @@
 export const WIDGET_CONFIG_STORAGE_KEY = "jarvishub_widget_window_config_v1";
+export const UNIVERSAL_BUTTON_STORAGE_KEY = "jarvishub_universal_button_v1";
+
+export type UniversalButtonAction =
+  | "capture_screen"
+  | "toggle_window"
+  | "launch_app"
+  | "send_clipboard"
+  | "briefing";
+
+export const DEFAULT_UNIVERSAL_ACTION: UniversalButtonAction = "capture_screen";
+export const DEFAULT_UNIVERSAL_APP = "Google Chrome";
+
+export const UNIVERSAL_ACTION_OPTIONS: Array<{
+  id: UniversalButtonAction;
+  label: string;
+  shortLabel: string;
+  description: string;
+}> = [
+  {
+    id: "capture_screen",
+    label: "Захват экрана",
+    shortLabel: "Экран",
+    description: "Разовый снимок экрана для анализа Джарвисом",
+  },
+  {
+    id: "toggle_window",
+    label: "Окно JarvisHub / Виджет",
+    shortLabel: "Окно",
+    description: "Открыть или переключить виджет «Мини-Джарвис» и главное окно",
+  },
+  {
+    id: "launch_app",
+    label: "Запуск программы",
+    shortLabel: "Запуск",
+    description: "Мгновенно запустить выбранную программу (Chrome, Opera, VS Code и др.)",
+  },
+  {
+    id: "send_clipboard",
+    label: "Буфер на второй ПК",
+    shortLabel: "Буфер",
+    description: "Отправить текст буфера обмена на активный второй компьютер",
+  },
+  {
+    id: "briefing",
+    label: "Быстрый брифинг",
+    shortLabel: "Брифинг",
+    description: "Сформировать оперативную сводку по хабу, Штабу и сети",
+  },
+];
 
 export const DEFAULT_WIDGET_SHORTCUT = "CmdOrCtrl+Shift+W";
 export const WIDGET_SHORTCUT_OPTIONS = [
@@ -91,4 +140,54 @@ export function writeStoredWidgetConfig(cfg: WidgetWindowConfig): void {
   } catch {
     // ignore storage quota errors
   }
+}
+
+export function normalizeUniversalAction(raw?: string | null): UniversalButtonAction {
+  const clean = (raw ?? "").trim();
+  if (UNIVERSAL_ACTION_OPTIONS.some((o) => o.id === clean)) {
+    return clean as UniversalButtonAction;
+  }
+  return DEFAULT_UNIVERSAL_ACTION;
+}
+
+export function readUniversalButtonConfig(): {
+  action: UniversalButtonAction;
+  appName: string;
+} {
+  const fallback = {
+    action: DEFAULT_UNIVERSAL_ACTION,
+    appName: DEFAULT_UNIVERSAL_APP,
+  };
+  if (typeof window === "undefined" || !window.localStorage) {
+    return fallback;
+  }
+  try {
+    const raw = window.localStorage.getItem(UNIVERSAL_BUTTON_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as { action?: string; appName?: string };
+    return {
+      action: normalizeUniversalAction(parsed.action),
+      appName: (parsed.appName ?? "").trim() || DEFAULT_UNIVERSAL_APP,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function writeUniversalButtonConfig(
+  action: UniversalButtonAction,
+  appName: string
+): { action: UniversalButtonAction; appName: string } {
+  const next = {
+    action: normalizeUniversalAction(action),
+    appName: appName.trim() || DEFAULT_UNIVERSAL_APP,
+  };
+  if (typeof window !== "undefined" && window.localStorage) {
+    try {
+      window.localStorage.setItem(UNIVERSAL_BUTTON_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }
+  return next;
 }

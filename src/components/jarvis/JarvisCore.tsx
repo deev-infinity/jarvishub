@@ -1,10 +1,11 @@
 import { useEffect, useRef } from "react";
 import {
   Activity,
-  AppWindow,
-  Camera,
+  Layers,
   Loader2,
   Mic,
+  Settings2,
+  Sparkles,
   Square,
   Wrench,
 } from "lucide-react";
@@ -20,9 +21,13 @@ interface JarvisCoreProps {
   activeToolName?: string | null;
   isLiveActive?: boolean;
   isCapturingScreen?: boolean;
+  focusActive?: boolean;
   onClick?: () => void;
-  onCaptureScreen?: () => void;
-  onCaptureWindow?: () => void;
+  onFocusSwitch?: () => void;
+  onUniversalAction?: () => void;
+  onOpenUniversalConfig?: () => void;
+  universalLabel?: string;
+  universalDescription?: string;
   onBriefing?: () => void;
   onToggleWakeWord?: () => void;
 }
@@ -45,9 +50,13 @@ export function JarvisCore({
   activeToolName = null,
   isLiveActive = false,
   isCapturingScreen = false,
+  focusActive = false,
   onClick,
-  onCaptureScreen,
-  onCaptureWindow,
+  onFocusSwitch,
+  onUniversalAction,
+  onOpenUniversalConfig,
+  universalLabel = "Универс.",
+  universalDescription = "Настраиваемое действие (выберите в настройках или правым кликом)",
   onBriefing,
   onToggleWakeWord,
 }: JarvisCoreProps) {
@@ -262,28 +271,31 @@ export function JarvisCore({
   }, [size]);
 
   const meta = STATE_LABELS[state];
-  const hasFlanks = Boolean(onCaptureScreen || onBriefing || onCaptureWindow);
+  const hasFlanks = Boolean(onFocusSwitch || onBriefing || onUniversalAction);
 
   return (
     <div className="flex flex-col items-center justify-center select-none w-full">
-      <div className="flex items-center justify-center gap-2.5 w-full">
+      <div className="flex items-center justify-center gap-2 w-full">
         {/* Left Orbital Triggers */}
         {hasFlanks && (
-          <div className="flex flex-col gap-1.5 w-[78px] shrink-0 items-end">
-            {onCaptureScreen && (
+          <div className="flex flex-col gap-1.5 w-[86px] shrink-0 items-end">
+            {onFocusSwitch && (
               <button
                 type="button"
-                onClick={onCaptureScreen}
-                disabled={isCapturingScreen}
-                title="Глаза Джарвиса: скриншот экрана (⌘⇧E)"
-                className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium bg-[#12151C] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/45 text-slate-300 hover:text-sky-300 disabled:opacity-45 transition-all"
+                onClick={onFocusSwitch}
+                title={
+                  focusActive
+                    ? "Выйти из режима «Фокус» и вернуть полный интерфейс JarvisHub"
+                    : "Включить режим «Фокус»: компактный HUD поверх всех окон"
+                }
+                className={`w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium border transition-all ${
+                  focusActive
+                    ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.28)]"
+                    : "bg-[#12151C] hover:bg-sky-500/15 border-[#1F2430] hover:border-sky-500/45 text-slate-300 hover:text-sky-300"
+                }`}
               >
-                {isCapturingScreen ? (
-                  <Loader2 className="w-3 h-3 animate-spin text-sky-400" />
-                ) : (
-                  <Camera className="w-3 h-3 text-sky-400" />
-                )}
-                <span>Экран</span>
+                <Layers className="w-3 h-3 text-sky-400 shrink-0" />
+                <span className="truncate">{focusActive ? "Фокус ●" : "Фокус"}</span>
               </button>
             )}
             {onBriefing && (
@@ -293,8 +305,8 @@ export function JarvisCore({
                 title="Быстрый системный брифинг (устройства, пиры, Штаб)"
                 className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium bg-[#12151C] hover:bg-cyan-500/15 border border-[#1F2430] hover:border-cyan-500/45 text-slate-300 hover:text-cyan-300 transition-all"
               >
-                <Activity className="w-3 h-3 text-cyan-400" />
-                <span>Брифинг</span>
+                <Activity className="w-3 h-3 text-cyan-400 shrink-0" />
+                <span className="truncate">Брифинг</span>
               </button>
             )}
           </div>
@@ -348,7 +360,7 @@ export function JarvisCore({
 
         {/* Right Orbital Triggers */}
         {hasFlanks && (
-          <div className="flex flex-col gap-1.5 w-[78px] shrink-0 items-start">
+          <div className="flex flex-col gap-1.5 w-[86px] shrink-0 items-start">
             <button
               type="button"
               onClick={onClick}
@@ -364,23 +376,46 @@ export function JarvisCore({
               }`}
             >
               {isLiveActive ? (
-                <Square className="w-3 h-3 text-cyan-300" />
+                <Square className="w-3 h-3 text-cyan-300 shrink-0" />
               ) : (
-                <Mic className="w-3 h-3 text-cyan-400" />
+                <Mic className="w-3 h-3 text-cyan-400 shrink-0" />
               )}
-              <span>{isLiveActive ? "Стоп" : "Голос"}</span>
+              <span className="truncate">{isLiveActive ? "Стоп" : "Голос"}</span>
             </button>
-            {onCaptureWindow && (
-              <button
-                type="button"
-                onClick={onCaptureWindow}
-                disabled={isCapturingScreen}
-                title="Скриншот активного окна"
-                className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium bg-[#12151C] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/45 text-slate-300 hover:text-sky-300 disabled:opacity-45 transition-all"
-              >
-                <AppWindow className="w-3 h-3 text-sky-400" />
-                <span>Окно</span>
-              </button>
+            {onUniversalAction && (
+              <div className="w-full flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={onUniversalAction}
+                  onContextMenu={(e) => {
+                    if (onOpenUniversalConfig) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onOpenUniversalConfig();
+                    }
+                  }}
+                  disabled={isCapturingScreen}
+                  title={universalDescription}
+                  className="flex-1 min-w-0 inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded-lg text-[10px] font-medium bg-[#12151C] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/45 text-slate-300 hover:text-sky-300 disabled:opacity-45 transition-all"
+                >
+                  {isCapturingScreen ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-sky-400 shrink-0" />
+                  ) : (
+                    <Sparkles className="w-3 h-3 text-sky-400 shrink-0" />
+                  )}
+                  <span className="truncate">{universalLabel}</span>
+                </button>
+                {onOpenUniversalConfig && (
+                  <button
+                    type="button"
+                    onClick={onOpenUniversalConfig}
+                    title="Настроить действие универсальной кнопки"
+                    className="p-1 rounded-lg bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-400 hover:text-sky-300 shrink-0"
+                  >
+                    <Settings2 className="w-2.5 h-2.5" />
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}

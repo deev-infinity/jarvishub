@@ -42,12 +42,13 @@
 ### macOS (Apple Silicon)
 ```bash
 npm install
-npm run build:extension
 npm test
 npm run build
 DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo check --manifest-path src-tauri/Cargo.toml
 DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo test --manifest-path src-tauri/Cargo.toml
-npm run tauri build -- --bundles app
+
+# Автосборка, стабильная локальная подпись, сброс TCC ScreenCapture и установка в /Applications:
+npm run build:mac
 ```
 
 ### Windows 11 (обновление и сборка одной командой)

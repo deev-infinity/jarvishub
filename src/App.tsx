@@ -22,7 +22,7 @@ import { Sidebar } from "./components/Sidebar";
 import { ToastContainer } from "./components/ToastContainer";
 import { Toolbar } from "./components/Toolbar";
 import { JarvisPanel } from "./components/jarvis/JarvisPanel";
-import { copyToClipboard, openInSystem } from "./services/tauri";
+import { copyToClipboard, openInSystem, setMainAlwaysOnTop } from "./services/tauri";
 import {
   DEFAULT_LEFT_SIDEBAR_WIDTH,
   DEFAULT_RIGHT_PANEL_WIDTH,
@@ -56,6 +56,7 @@ export function App() {
     activeNotepadPath,
     jarvisPanelMode,
     leftSidebarCollapsed,
+    focusModeActive,
     isLoading,
     initialize,
     selectItem,
@@ -76,6 +77,7 @@ export function App() {
     refreshJobsAndRuns,
     refreshMemories,
     setAudioFocusOwner,
+    setFocusModeActiveState,
     syncThreadsFromStorage,
     syncThreadsFromSqlite,
     upsertDiscoveredPeer,
@@ -198,6 +200,12 @@ export function App() {
         );
 
         unlisteners.push(
+          await listen<{ active?: boolean }>("jarvis-focus-mode-changed", (ev) => {
+            setFocusModeActiveState(Boolean(ev.payload?.active));
+          })
+        );
+
+        unlisteners.push(
           await listen<{ activeThreadId?: string; source?: string }>(
             "jarvis-threads-updated",
             (ev) => {
@@ -255,10 +263,21 @@ export function App() {
     refreshProjects,
     setActiveTransfer,
     setAudioFocusOwner,
+    setFocusModeActiveState,
     syncThreadsFromSqlite,
     syncThreadsFromStorage,
     upsertDiscoveredPeer,
   ]);
+
+  // Re-assert always-on-top in Focus Mode whenever user switches focus to browsers/editors
+  useEffect(() => {
+    if (!focusModeActive) return;
+    const onBlur = () => {
+      void setMainAlwaysOnTop(true).catch(() => {});
+    };
+    window.addEventListener("blur", onBlur);
+    return () => window.removeEventListener("blur", onBlur);
+  }, [focusModeActive]);
 
   // Cross-window localStorage thread sync
   useEffect(() => {
@@ -630,26 +649,36 @@ export function App() {
   };
 
   return (
-    <div className="flex h-screen w-screen bg-[#0B0D10] text-slate-100 overflow-hidden select-none">
-      <Sidebar
-        onOpenNetworkModal={() => setActiveModal("p2p_settings")}
-        onOpenMobileAccessModal={() => setActiveModal("mobile_access")}
-      />
+    <div
+      onContextMenu={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (!target?.closest("input, textarea")) {
+          e.preventDefault();
+        }
+      }}
+      className="flex h-screen w-screen bg-[#0B0D10] text-slate-100 overflow-hidden select-none"
+    >
+      {!focusModeActive && (
+        <>
+          <Sidebar
+            onOpenNetworkModal={() => setActiveModal("p2p_settings")}
+            onOpenMobileAccessModal={() => setActiveModal("mobile_access")}
+          />
 
-      {/* Interactive Left Column Resize Handle */}
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        title="Потяните для изменения ширины левой панели (двойной клик — сброс)"
-        onMouseDown={startResizeLeftColumn}
-        onDoubleClick={() => {
-          toggleLeftSidebarCollapsed(false);
-          setLeftSidebarWidth(DEFAULT_LEFT_SIDEBAR_WIDTH);
-        }}
-        className="w-1 shrink-0 h-full cursor-col-resize bg-transparent hover:bg-sky-500/45 active:bg-sky-400/70 transition-colors"
-      />
+          {/* Interactive Left Column Resize Handle */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            title="Потяните для изменения ширины левой панели (двойной клик — сброс)"
+            onMouseDown={startResizeLeftColumn}
+            onDoubleClick={() => {
+              toggleLeftSidebarCollapsed(false);
+              setLeftSidebarWidth(DEFAULT_LEFT_SIDEBAR_WIDTH);
+            }}
+            className="w-1 shrink-0 h-full cursor-col-resize bg-transparent hover:bg-sky-500/45 active:bg-sky-400/70 transition-colors"
+          />
 
-      <main className="relative flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+          <main className="relative flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {mainView === "projects" ? (
           <ProjectsBoard />
         ) : (
@@ -733,7 +762,9 @@ export function App() {
         )}
 
         <HardwareStatusBar onOpenMobileQr={() => setActiveModal("mobile_access")} />
-      </main>
+          </main>
+        </>
+      )}
 
       {editingItem && (
         <EditItemModal
@@ -772,7 +803,7 @@ export function App() {
 
       <ToastContainer />
 
-      {jarvisPanelMode === "dock" && (
+      {!focusModeActive && jarvisPanelMode === "dock" && (
         <div
           role="separator"
           aria-orientation="vertical"

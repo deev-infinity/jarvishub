@@ -132,6 +132,13 @@ pub fn is_excluded_self_window_owner(owner_name: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+#[cfg(target_os = "macos")]
 struct MacWindowLookup {
     id: Option<u32>,
     region: Option<String>,
@@ -146,6 +153,7 @@ fn lookup_target_window_mac() -> Option<MacWindowLookup> {
     let jxa = format!(
         r#"
 ObjC.import("CoreGraphics");
+ObjC.import("AppKit");
 ObjC.import("Foundation");
 const raw = $.CGWindowListCopyWindowInfo(
   $.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements,
@@ -153,6 +161,7 @@ const raw = $.CGWindowListCopyWindowInfo(
 );
 const wins = ObjC.deepUnwrap(ObjC.castRefToObject(raw)) || [];
 const selfPid = {current_pid};
+let result = "";
 for (const w of wins) {{
   if (w.kCGWindowLayer !== 0) continue;
   if ((w.kCGWindowAlpha ?? 1) <= 0.05) continue;
@@ -167,9 +176,20 @@ for (const w of wins) {{
   const y = Math.round(b.Y || 0);
   const wid = Number(w.kCGWindowNumber || 0);
   const title = String(w.kCGWindowName || "");
-  JSON.stringify({{ id: wid, region: x + "," + y + "," + width + "," + height, owner, title }});
+  result = JSON.stringify({{ id: wid, region: x + "," + y + "," + width + "," + height, owner, title }});
   break;
 }}
+if (!result) {{
+  const front = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+  if (front) {{
+    const owner = ObjC.unwrap(front.localizedName) || "";
+    const fpid = Number(front.processIdentifier || 0);
+    if (fpid !== selfPid && owner && !/jarvishub|dock/i.test(owner)) {{
+      result = JSON.stringify({{ id: null, region: null, owner, title: "" }});
+    }}
+  }}
+}}
+result;
 "#,
     );
 
@@ -204,6 +224,39 @@ for (const w of wins) {{
     None
 }
 
+#[allow(dead_code)]
+pub fn format_macos_capture_error(
+    has_preflight: bool,
+    exit_code: Option<i32>,
+    stderr_msg: &str,
+) -> String {
+    let clean_err = stderr_msg.trim();
+    let code_label = exit_code
+        .map(|c| format!(" (код {})", c))
+        .unwrap_or_default();
+    if !has_preflight {
+        format!(
+            "macOS отклонила доступ к захвату экрана для этой сборки (CGPreflightScreenCaptureAccess=false{}){}. После обновления JarvisHub.app откройте «Системные настройки → Конфиденциальность и безопасность → Запись экрана и системного звука», выключите и снова включите тумблер JarvisHub (либо удалите кнопкой «−» и добавьте /Applications/JarvisHub.app заново) и перезапустите приложение.",
+            code_label,
+            if clean_err.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", clean_err)
+            }
+        )
+    } else {
+        format!(
+            "Не удалось сделать снимок экрана macOS{}{}. Проверьте разрешение «Запись экрана» в Системных настройках.",
+            code_label,
+            if clean_err.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", clean_err)
+            }
+        )
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn get_target_window_mac() -> (Option<u32>, Option<String>) {
     match lookup_target_window_mac() {
@@ -214,6 +267,11 @@ fn get_target_window_mac() -> (Option<u32>, Option<String>) {
 
 #[cfg(target_os = "macos")]
 fn capture_to_file_os(temp_path: &PathBuf, mode: &str) -> Result<(), String> {
+    let has_preflight = unsafe { CGPreflightScreenCaptureAccess() };
+    if !has_preflight {
+        let _ = unsafe { CGRequestScreenCaptureAccess() };
+    }
+
     let mut captured = false;
 
     if mode == "active_window" {
@@ -253,14 +311,19 @@ fn capture_to_file_os(temp_path: &PathBuf, mode: &str) -> Result<(), String> {
 
         if !output.status.success() || !temp_path.exists() {
             let err_txt = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(format!(
-                "Не удалось сделать снимок экрана macOS{}. Проверьте разрешение «Запись экрана» в Настройках системы.",
-                if err_txt.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", err_txt)
-                }
+            return Err(format_macos_capture_error(
+                has_preflight,
+                output.status.code(),
+                &err_txt,
             ));
+        }
+    }
+
+    if !has_preflight {
+        if let Ok(meta) = fs::metadata(temp_path) {
+            if meta.len() == 0 {
+                return Err(format_macos_capture_error(has_preflight, Some(0), "получен пустой кадр"));
+            }
         }
     }
 
@@ -531,5 +594,8 @@ mod tests {
         assert!(super::is_excluded_self_window_owner("JarvisHub"));
         assert!(super::is_excluded_self_window_owner("jarvishub"));
         assert!(!super::is_excluded_self_window_owner("Google Chrome"));
+        let msg = super::format_macos_capture_error(false, Some(1), "could not create image");
+        assert!(msg.contains("CGPreflightScreenCaptureAccess=false"));
+        assert!(msg.contains("could not create image"));
     }
 }

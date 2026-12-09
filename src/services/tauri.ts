@@ -728,3 +728,11 @@ export async function browserCompanionCommand(
     targetBrowser: targetBrowser ?? null,
   });
 }
+
+export async function setMainFocusMode(active: boolean): Promise<boolean> {
+  return invoke<boolean>("set_main_focus_mode", { active });
+}
+
+export async function setMainAlwaysOnTop(alwaysOnTop: boolean): Promise<boolean> {
+  return invoke<boolean>("set_main_always_on_top", { alwaysOnTop });
+}

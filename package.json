@@ -8,6 +8,7 @@
     "build": "tsc && vite build",
     "build:extension": "node browser-extension/build.mjs",
     "check:extension": "./node_modules/.bin/tsc -p browser-extension/tsconfig.json --noEmit",
+    "build:mac": "bash scripts/build-macos-app.sh",
     "setup:win": "npm install && npm run build:extension && npm run tauri build",
     "test": "node --experimental-strip-types --test tests/hubState.test.ts && ./node_modules/.bin/esbuild tests/agentUiActions.test.ts --bundle --platform=node --format=esm --outfile=/tmp/jarvishub-agentUiActions.test.mjs && node --test /tmp/jarvishub-agentUiActions.test.mjs",
     "preview": "vite preview",

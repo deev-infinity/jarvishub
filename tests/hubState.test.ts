@@ -5,7 +5,10 @@ import {
   formatShortcutLabel,
   matchesWidgetToggleShortcut,
   readStoredWidgetConfig,
+  readUniversalButtonConfig,
+  UNIVERSAL_ACTION_OPTIONS,
   writeStoredWidgetConfig,
+  writeUniversalButtonConfig,
 } from "../src/services/widgetConfig.ts";
 import {
   buildOnePromptMissionDraft,
@@ -807,6 +810,13 @@ test("Mini-Jarvis widget config persists geometry, alwaysOnTop, capsule state, a
     assert.equal(restored.x, 120);
     assert.equal(restored.y, 80);
     assert.equal(restored.toggleShortcut, "CmdOrCtrl+Shift+M");
+
+    assert.equal(UNIVERSAL_ACTION_OPTIONS.length, 5);
+    assert.equal(readUniversalButtonConfig().action, "capture_screen");
+    writeUniversalButtonConfig("launch_app", "Opera");
+    const savedUniv = readUniversalButtonConfig();
+    assert.equal(savedUniv.action, "launch_app");
+    assert.equal(savedUniv.appName, "Opera");
   } finally {
     g.window = prevWin;
   }

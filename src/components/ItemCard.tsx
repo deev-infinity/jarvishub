@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   AlertCircle,
   Code2,
@@ -69,6 +70,157 @@ export function ItemCard({
   const activePeer =
     peers.find((p) => p.id === activePeerId) ?? peers[0] ?? null;
   const peerOnline = activePeer?.status === "online";
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [ctxMenu]);
+
+  const contextMenuOverlay = ctxMenu && (
+    <div
+      style={{
+        left: `${Math.min(ctxMenu.x, Math.max(12, window.innerWidth - 224))}px`,
+        top: `${Math.min(ctxMenu.y, Math.max(12, window.innerHeight - 330))}px`,
+      }}
+      onClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      className="fixed z-[80] w-52 rounded-xl bg-[#12151C]/95 backdrop-blur-md border border-[#283042] shadow-2xl py-1.5 text-xs text-slate-200 select-none"
+    >
+      <button
+        type="button"
+        onClick={() => {
+          setCtxMenu(null);
+          void runAction(() => openInSystem(item.physical_path), "Ошибка открытия в системе");
+        }}
+        className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-sky-500/15 hover:text-sky-300"
+      >
+        <ExternalLink className="w-3.5 h-3.5 text-sky-400" />
+        Открыть в системе
+      </button>
+
+      {item.item_type === "file" && !isMissing && (
+        <button
+          type="button"
+          onClick={() => {
+            setCtxMenu(null);
+            openNotepad(item.physical_path);
+          }}
+          className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-emerald-500/15 hover:text-emerald-300"
+        >
+          <FileText className="w-3.5 h-3.5 text-emerald-400" />
+          Открыть в Блокноте
+        </button>
+      )}
+
+      <button
+        type="button"
+        onClick={() => {
+          setCtxMenu(null);
+          handleEditor("code");
+        }}
+        className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-sky-500/15 hover:text-sky-300"
+      >
+        <Code2 className="w-3.5 h-3.5 text-sky-400" />
+        Открыть в VS Code
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          setCtxMenu(null);
+          handleEditor("cursor");
+        }}
+        className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-cyan-500/15 hover:text-cyan-300"
+      >
+        <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+        Открыть в Cursor
+      </button>
+
+      {item.item_type === "file" && !isMissing && (
+        <button
+          type="button"
+          onClick={() => {
+            setCtxMenu(null);
+            void pushFilesToMobile([item.physical_path]);
+          }}
+          className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-sky-500/15 hover:text-sky-300"
+        >
+          <Smartphone className="w-3.5 h-3.5 text-sky-400" />
+          Отправить на телефон
+        </button>
+      )}
+
+      {activePeer && onTransfer && !isMissing && (
+        <button
+          type="button"
+          disabled={!peerOnline}
+          onClick={() => {
+            setCtxMenu(null);
+            onTransfer(item);
+          }}
+          className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-sky-500/15 hover:text-sky-300 disabled:opacity-40"
+        >
+          <Send className="w-3.5 h-3.5 text-sky-400" />
+          Перенести на {activePeer.device_name}
+        </button>
+      )}
+
+      <div className="my-1 border-t border-[#1F2430]" />
+
+      <button
+        type="button"
+        onClick={() => {
+          setCtxMenu(null);
+          onEdit(item);
+        }}
+        className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-[#171B24] hover:text-sky-300"
+      >
+        <Pencil className="w-3.5 h-3.5 text-slate-400" />
+        Переименовать / Теги
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          setCtxMenu(null);
+          void handleCopyPath();
+        }}
+        className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-[#171B24]"
+      >
+        <Copy className="w-3.5 h-3.5 text-slate-400" />
+        Копировать путь
+      </button>
+
+      <div className="my-1 border-t border-[#1F2430]" />
+
+      <button
+        type="button"
+        onClick={() => {
+          setCtxMenu(null);
+          void unlinkItemById(item.id);
+        }}
+        className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-rose-300 hover:bg-rose-500/15"
+      >
+        <Unlink className="w-3.5 h-3.5 text-rose-400" />
+        Удалить из раздела
+      </button>
+    </div>
+  );
 
   const formattedSize = formatBytes(inspection?.sizeBytes);
 
@@ -255,6 +407,12 @@ export function ItemCard({
           e.dataTransfer.effectAllowed = "copy";
         }}
         onClick={() => selectItem(item.id)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          selectItem(item.id);
+          setCtxMenu({ x: e.clientX, y: e.clientY });
+        }}
         className={`group flex items-center justify-between gap-4 rounded-xl bg-[#12151C] border px-4 py-3 transition-all ${
           isSelected
             ? "border-sky-400/60 ring-1 ring-sky-400/35 shadow-[0_0_20px_rgba(56,189,248,0.1)]"
@@ -341,6 +499,7 @@ export function ItemCard({
         </div>
 
         <div className="shrink-0">{actionButtons}</div>
+        {contextMenuOverlay}
       </div>
     );
   }
@@ -353,6 +512,12 @@ export function ItemCard({
         e.dataTransfer.effectAllowed = "copy";
       }}
       onClick={() => selectItem(item.id)}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        selectItem(item.id);
+        setCtxMenu({ x: e.clientX, y: e.clientY });
+      }}
       className={`group flex flex-col justify-between rounded-xl bg-[#12151C] border p-4 transition-all ${
         isSelected
           ? "border-sky-400/60 ring-1 ring-sky-400/35 shadow-[0_0_24px_rgba(56,189,248,0.12)]"
@@ -456,6 +621,7 @@ export function ItemCard({
       </div>
 
       <div className="mt-4 pt-3 border-t border-[#1F2430]">{actionButtons}</div>
+      {contextMenuOverlay}
     </div>
   );
 }

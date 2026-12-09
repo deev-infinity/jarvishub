@@ -57,6 +57,7 @@ import {
 } from "../../services/tauri";
 import { matchesWidgetToggleShortcut } from "../../services/widgetConfig";
 import { useJarvisStore } from "../../store/useJarvisStore";
+import { UNIVERSAL_ACTION_OPTIONS } from "../../services/widgetConfig";
 import type { AssistantPersonaMode, JarvisCoreState } from "../../types";
 import { JarvisCore } from "./JarvisCore";
 import {
@@ -102,6 +103,9 @@ export function JarvisPanel() {
     startupGreetingText,
     audioFocusOwner,
     widgetToggleShortcut,
+    universalAction,
+    universalAppName,
+    focusModeActive,
     isInitialized,
     pendingActionConfirmation,
     pendingSkillProposal,
@@ -114,6 +118,8 @@ export function JarvisPanel() {
     setVisionAutoAnalyze,
     setSessionWakeWordEnabled,
     captureVisionScreenshot,
+    toggleFocusMode,
+    runUniversalButtonAction,
     sendJarvisPrompt,
     appendJarvisExchange,
     clearJarvisHistory,
@@ -224,7 +230,7 @@ export function JarvisPanel() {
     assistantName,
     onDetected: (commandTail, matchedPhrase) => {
       if (!hasAudioFocus) return;
-      if (jarvisPanelMode === "collapsed") {
+      if (jarvisPanelMode === "collapsed" && !focusModeActive) {
         setJarvisPanelMode("dock");
       }
       void live.startSession({
@@ -415,7 +421,7 @@ export function JarvisPanel() {
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
         void claimAudioFocus("main");
-        if (jarvisPanelMode === "collapsed") {
+        if (jarvisPanelMode === "collapsed" && !focusModeActive) {
           setJarvisPanelMode("dock");
         }
         live.toggleSession();
@@ -539,7 +545,7 @@ export function JarvisPanel() {
       ? "wake_waiting"
       : "idle";
 
-  if (jarvisPanelMode === "collapsed") {
+  if (jarvisPanelMode === "collapsed" && !focusModeActive) {
     return (
       <aside className="w-12 shrink-0 h-full bg-[#0E1116] border-l border-[#1F2430] flex flex-col items-center py-4 justify-between">
         <div className="flex flex-col items-center gap-3">
@@ -593,23 +599,38 @@ export function JarvisPanel() {
     );
   }
 
-  const isFullscreen = jarvisPanelMode === "fullscreen";
+  const isFullscreen = jarvisPanelMode === "fullscreen" && !focusModeActive;
   const activeThread =
     jarvisThreads.find((t) => t.id === activeThreadId) ?? jarvisThreads[0] ?? null;
   const headerDisplayName =
     assistantName === "Джарвис Ассистент" ? "Джарвис" : assistantName;
 
-  const containerClass = isFullscreen
+  const containerClass = focusModeActive
+    ? "relative flex-1 min-w-0 h-full bg-[#0E1116] flex flex-col"
+    : isFullscreen
     ? "fixed inset-0 z-40 bg-[#0B0D10]/95 backdrop-blur-xl flex flex-col"
     : "relative shrink-0 h-full bg-[#0E1116] border-l border-[#1F2430] flex flex-col";
 
   return (
     <aside
       className={containerClass}
-      style={isFullscreen ? undefined : { width: `${rightPanelWidth}px` }}
+      style={isFullscreen || focusModeActive ? undefined : { width: `${rightPanelWidth}px` }}
     >
       {/* Assistant Header */}
-      <div className="px-3.5 py-2.5 border-b border-[#1F2430] flex items-center justify-between gap-2">
+      <div
+        data-tauri-drag-region={focusModeActive ? true : undefined}
+        onPointerDown={(e) => {
+          if (!focusModeActive || e.button !== 0) return;
+          const target = e.target as HTMLElement | null;
+          if (target?.closest("button, input, textarea, select, a")) return;
+          void import("@tauri-apps/api/window")
+            .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
+            .catch(() => {});
+        }}
+        className={`px-3.5 py-2.5 border-b border-[#1F2430] flex items-center justify-between gap-2 ${
+          focusModeActive ? "cursor-grab active:cursor-grabbing" : ""
+        }`}
+      >
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <div className="w-7 h-7 rounded-lg bg-sky-500/15 border border-sky-500/35 flex items-center justify-center text-sky-400 shrink-0">
             <Sparkles className="w-3.5 h-3.5" />
@@ -808,26 +829,27 @@ export function JarvisPanel() {
             activeToolName={activeToolName}
             isLiveActive={live.isActive}
             isCapturingScreen={visionCapturing}
+            focusActive={focusModeActive}
             onClick={() => {
               void claimAudioFocus("main");
               live.toggleSession();
             }}
-            onCaptureScreen={() =>
-              void captureVisionScreenshot("screen", {
-                openPanel: true,
-                autoAnalyze: true,
-                analysisPrompt:
-                  "Обзор всего экрана: опиши общую обстановку, какие приложения и окна открыты, есть ли ошибки или предупреждения, какие процессы активны и что требует внимания.",
-              })
+            onFocusSwitch={() => void toggleFocusMode("main")}
+            onUniversalAction={() => void runUniversalButtonAction("main")}
+            onOpenUniversalConfig={() => {
+              setSettingsTab("general");
+              setSettingsOpen(true);
+            }}
+            universalLabel={
+              universalAction === "launch_app"
+                ? universalAppName.trim() || "Запуск"
+                : UNIVERSAL_ACTION_OPTIONS.find((o) => o.id === universalAction)
+                    ?.shortLabel ?? "Универс."
             }
-            onCaptureWindow={() =>
-              void captureVisionScreenshot("active_window", {
-                openPanel: true,
-                autoAnalyze: true,
-                analysisPrompt:
-                  "Предметный разбор активного окна: определи, какое это приложение и контекст, разбери содержимое (код, терминал, браузер, документ или ошибку) и предложи конкретные шаги и подсказки по этому окну.",
-              })
-            }
+            universalDescription={`Универсальная кнопка: ${
+              UNIVERSAL_ACTION_OPTIONS.find((o) => o.id === universalAction)
+                ?.label ?? universalAction
+            }${universalAction === "launch_app" ? ` (${universalAppName})` : ""}`}
             onBriefing={handleBriefingTrigger}
             onToggleWakeWord={() => {
               if (!wakeWordEnabled) void claimAudioFocus("main");

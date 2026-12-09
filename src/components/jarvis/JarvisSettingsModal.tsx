@@ -28,6 +28,8 @@ import {
 } from "../../services/wakeWord";
 import {
   formatShortcutLabel,
+  UNIVERSAL_ACTION_OPTIONS,
+  type UniversalButtonAction,
   WIDGET_SHORTCUT_OPTIONS,
 } from "../../services/widgetConfig";
 import { useJarvisStore } from "../../store/useJarvisStore";
@@ -85,6 +87,8 @@ export function JarvisSettingsModal({
     startupGreetingEnabled,
     startupGreetingText,
     widgetToggleShortcut,
+    universalAction,
+    universalAppName,
     skills,
     peers,
     localNodeCapabilities,
@@ -100,6 +104,7 @@ export function JarvisSettingsModal({
     setLiveAutoStart,
     setStartupGreeting,
     setWidgetToggleShortcut,
+    setUniversalButtonConfig,
     setJarvisLiveVoice,
     refreshSkills,
     saveSkill,
@@ -137,6 +142,9 @@ export function JarvisSettingsModal({
   const [draftWidgetShortcut, setDraftWidgetShortcut] = useState(
     widgetToggleShortcut
   );
+  const [draftUniversalAction, setDraftUniversalAction] =
+    useState<UniversalButtonAction>(universalAction);
+  const [draftUniversalApp, setDraftUniversalApp] = useState(universalAppName);
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -210,6 +218,7 @@ export function JarvisSettingsModal({
         text: draftStartupGreetingText,
       });
       await setWidgetToggleShortcut(draftWidgetShortcut);
+      await setUniversalButtonConfig(draftUniversalAction, draftUniversalApp);
 
       pushToast({
         type: "success",
@@ -609,6 +618,44 @@ export function JarvisSettingsModal({
                       </option>
                     ))}
                   </select>
+                </div>
+
+                <div className="pt-2 border-t border-[#1F2430]/70 space-y-2">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Универсальная кнопка возле ядра
+                    </label>
+                    <select
+                      value={draftUniversalAction}
+                      onChange={(e) =>
+                        setDraftUniversalAction(
+                          e.target.value as UniversalButtonAction
+                        )
+                      }
+                      className="w-full rounded-lg bg-[#12151C] border border-[#1F2430] px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-500/60"
+                    >
+                      {UNIVERSAL_ACTION_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label} — {opt.description}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {draftUniversalAction === "launch_app" && (
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Программа для запуска (Chrome, Opera, VS Code, Cursor…)
+                      </label>
+                      <input
+                        type="text"
+                        value={draftUniversalApp}
+                        onChange={(e) => setDraftUniversalApp(e.target.value)}
+                        placeholder="Google Chrome"
+                        className="w-full rounded-lg bg-[#12151C] border border-[#1F2430] px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-500/60"
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
