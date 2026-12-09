@@ -38,6 +38,18 @@ import {
   switchThreadState,
 } from "../services/jarvisThreads";
 import { runJarvisAgentTurn } from "../services/jarvisAgent";
+import {
+  clampLeftWidth,
+  clampRightWidth,
+  readStoredLayoutConfig,
+  writeStoredLayoutConfig,
+} from "../services/layoutConfig";
+import {
+  DEFAULT_WIDGET_SHORTCUT,
+  normalizeWidgetShortcut,
+  readStoredWidgetConfig,
+  writeStoredWidgetConfig,
+} from "../services/widgetConfig";
 import { DEFAULT_HQ_MISSIONS } from "../services/warRoom";
 import {
   captureScreen,
@@ -47,6 +59,8 @@ import {
   deleteJarvisJob,
   deleteJarvisSkill,
   deleteProject,
+  dropPathsToPeer,
+  getAudioFocusOwner,
   getDeviceInfo,
   getHardwareStats,
   getLocalNodeCapabilities,
@@ -60,7 +74,12 @@ import {
   listJarvisJobs,
   listJarvisSkills,
   listProjects,
+  memoryForget,
+  memoryList,
+  memoryRemember,
   notifyPeersTreeChanged,
+  pushFileToMobile,
+  regenerateMobilePin,
   remoteFsList,
   remoteFsRoots,
   remoteFsSearch,
@@ -91,6 +110,7 @@ import type {
   JarvisChatThread,
   JarvisJobRecord,
   JarvisJobRunRecord,
+  JarvisMemoryRecord,
   JarvisMessageAttachment,
   JarvisMessageRecord,
   JarvisSkillKind,
@@ -197,6 +217,12 @@ interface JarvisState {
   localNodeCapabilities: NodeCapabilities | null;
   jobs: JarvisJobRecord[];
   jobRuns: JarvisJobRunRecord[];
+  memories: JarvisMemoryRecord[];
+  leftSidebarWidth: number;
+  leftSidebarCollapsed: boolean;
+  rightPanelWidth: number;
+  audioFocusOwner: "main" | "widget";
+  widgetToggleShortcut: string;
 
   toasts: ToastMessage[];
   isLoading: boolean;
@@ -374,6 +400,25 @@ interface JarvisState {
     }
   ) => Promise<NodeCapabilities | null>;
 
+  setLeftSidebarWidth: (width: number) => void;
+  toggleLeftSidebarCollapsed: (collapsed?: boolean) => void;
+  setRightPanelWidth: (width: number) => void;
+  dropToPeer: (peerId: number, paths: string[]) => Promise<void>;
+  refreshMemories: () => Promise<void>;
+  rememberMemory: (
+    category: string,
+    key: string,
+    content: string,
+    confidence?: number
+  ) => Promise<JarvisMemoryRecord | null>;
+  forgetMemory: (idOrKey: string) => Promise<void>;
+  setAudioFocusOwner: (owner: "main" | "widget") => void;
+  setWidgetToggleShortcut: (shortcut: string) => Promise<void>;
+  syncThreadsFromStorage: () => void;
+  syncThreadsFromSqlite: () => Promise<void>;
+  regenerateMobileAccessPin: () => Promise<string | null>;
+  pushFilesToMobile: (paths: string[]) => Promise<void>;
+
   pushToast: (toast: Omit<ToastMessage, "id">) => void;
   dismissToast: (id: string) => void;
 }
@@ -390,7 +435,19 @@ function extractErrorMessage(err: unknown): string {
   return "Произошла неизвестная ошибка";
 }
 
+const initialLayout = readStoredLayoutConfig();
+const initialWidgetCfg = readStoredWidgetConfig();
 const initialThread = createEmptyThread();
+
+function emitCrossWindowEvent(eventName: string, payload?: unknown): void {
+  try {
+    void import("@tauri-apps/api/event")
+      .then(({ emit }) => emit(eventName, payload))
+      .catch(() => {});
+  } catch {
+    // ignore outside Tauri
+  }
+}
 
 function syncThreadsToSqlite(
   threads: JarvisChatThread[],
@@ -399,6 +456,7 @@ function syncThreadsToSqlite(
   try {
     void saveSetting("jarvis_chat_threads", serializeThreadsForSqlite(threads)).catch(() => {});
     void saveSetting("jarvis_active_thread_id", activeThreadId).catch(() => {});
+    emitCrossWindowEvent("jarvis-threads-updated", { activeThreadId });
   } catch {
     // ignore SQLite write outside Tauri
   }
@@ -477,6 +535,12 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   localNodeCapabilities: null,
   jobs: [],
   jobRuns: [],
+  memories: [],
+  leftSidebarWidth: initialLayout.leftWidth,
+  leftSidebarCollapsed: initialLayout.leftCollapsed,
+  rightPanelWidth: initialLayout.rightWidth,
+  audioFocusOwner: "main",
+  widgetToggleShortcut: initialWidgetCfg.toggleShortcut || DEFAULT_WIDGET_SHORTCUT,
 
   toasts: [],
   isLoading: false,
@@ -522,6 +586,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         localNodeCapabilities,
         jobs,
         jobRuns,
+        memories,
         savedLiveVoice,
         savedAssistantName,
         savedAssistantMode,
@@ -534,6 +599,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         savedStartupGreetingText,
         savedChatThreads,
         savedActiveThreadId,
+        savedWidgetShortcut,
+        initialAudioOwner,
       ] = await Promise.all([
         fetchAllNodes(),
         fetchAllItems(),
@@ -549,6 +616,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         getLocalNodeCapabilities().catch(() => null),
         listJarvisJobs().catch(() => []),
         listJarvisJobRuns(undefined, 20).catch(() => []),
+        memoryList(null, 80).catch(() => []),
         getSetting("gemini_live_voice").catch(() => null),
         getSetting("jarvis_assistant_name").catch(() => null),
         getSetting("jarvis_assistant_mode").catch(() => null),
@@ -561,6 +629,8 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         getSetting("jarvis_startup_greeting_text").catch(() => null),
         getSetting("jarvis_chat_threads").catch(() => null),
         getSetting("jarvis_active_thread_id").catch(() => null),
+        getSetting("jarvis_widget_shortcut").catch(() => null),
+        getAudioFocusOwner().catch(() => "main"),
       ]);
 
       let resolvedProjects = projects;
@@ -679,6 +749,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         localNodeCapabilities,
         jobs,
         jobRuns,
+        memories,
         jarvisLiveVoice: savedLiveVoice?.trim() || "Charon",
         assistantName: resolvedAssistantName,
         assistantMode,
@@ -689,6 +760,10 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         liveAutoStart,
         startupGreetingEnabled,
         startupGreetingText,
+        audioFocusOwner: initialAudioOwner === "widget" ? "widget" : "main",
+        widgetToggleShortcut: normalizeWidgetShortcut(
+          savedWidgetShortcut ?? initialWidgetCfg.toggleShortcut
+        ),
         expandedNodeIds: rootIds,
         selectedNodeId: initialSelected,
         isInitialized: true,
@@ -2193,6 +2268,184 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         description: extractErrorMessage(err),
       });
       return null;
+    }
+  },
+
+  setLeftSidebarWidth: (width) => {
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
+    const clamped = clampLeftWidth(width, vw);
+    set((state) => {
+      writeStoredLayoutConfig({
+        leftWidth: clamped,
+        leftCollapsed: state.leftSidebarCollapsed,
+        rightWidth: state.rightPanelWidth,
+      });
+      return { leftSidebarWidth: clamped };
+    });
+  },
+
+  toggleLeftSidebarCollapsed: (collapsed) => {
+    set((state) => {
+      const nextCollapsed =
+        collapsed !== undefined ? collapsed : !state.leftSidebarCollapsed;
+      writeStoredLayoutConfig({
+        leftWidth: state.leftSidebarWidth,
+        leftCollapsed: nextCollapsed,
+        rightWidth: state.rightPanelWidth,
+      });
+      return { leftSidebarCollapsed: nextCollapsed };
+    });
+  },
+
+  setRightPanelWidth: (width) => {
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
+    const clamped = clampRightWidth(width, vw);
+    set((state) => {
+      writeStoredLayoutConfig({
+        leftWidth: state.leftSidebarWidth,
+        leftCollapsed: state.leftSidebarCollapsed,
+        rightWidth: clamped,
+      });
+      return { rightPanelWidth: clamped };
+    });
+  },
+
+  dropToPeer: async (peerId, paths) => {
+    if (paths.length === 0) return;
+    const peer = get().peers.find((p) => p.id === peerId);
+    const peerName = peer?.device_name ?? `Узел #${peerId}`;
+    try {
+      const res = await dropPathsToPeer(peerId, paths);
+      get().pushToast({
+        type: "success",
+        title: `Отправлено на ${peerName} (JarvisDrop)`,
+        description: `${res.filesTransferred} файл(ов) → ${res.targetDir}`,
+      });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: `Не удалось отправить на ${peerName}`,
+        description: extractErrorMessage(err),
+      });
+    } finally {
+      set({ activeTransfer: null });
+    }
+  },
+
+  refreshMemories: async () => {
+    try {
+      const memories = await memoryList(null, 80);
+      set({ memories });
+    } catch {
+      // ignore outside Tauri
+    }
+  },
+
+  rememberMemory: async (category, key, content, confidence = 1.0) => {
+    try {
+      const saved = await memoryRemember(category, key, content, confidence);
+      await get().refreshMemories();
+      emitCrossWindowEvent("jarvis-memories-updated");
+      return saved;
+    } catch {
+      return null;
+    }
+  },
+
+  forgetMemory: async (idOrKey) => {
+    try {
+      await memoryForget(idOrKey);
+      await get().refreshMemories();
+      emitCrossWindowEvent("jarvis-memories-updated");
+    } catch {
+      // ignore
+    }
+  },
+
+  setAudioFocusOwner: (owner) => {
+    set({ audioFocusOwner: owner });
+  },
+
+  setWidgetToggleShortcut: async (shortcut) => {
+    const clean = normalizeWidgetShortcut(shortcut);
+    set({ widgetToggleShortcut: clean });
+    const prev = readStoredWidgetConfig();
+    writeStoredWidgetConfig({ ...prev, toggleShortcut: clean });
+    try {
+      await saveSetting("jarvis_widget_shortcut", clean);
+    } catch {
+      // ignore
+    }
+  },
+
+  syncThreadsFromStorage: () => {
+    const synced = loadOrMigrateJarvisThreads([]);
+    set({
+      jarvisThreads: synced.threads,
+      activeThreadId: synced.activeThreadId,
+      jarvisMessages: synced.activeMessages,
+    });
+  },
+
+  syncThreadsFromSqlite: async () => {
+    try {
+      const [savedThreads, savedActiveId] = await Promise.all([
+        getSetting("jarvis_chat_threads").catch(() => null),
+        getSetting("jarvis_active_thread_id").catch(() => null),
+      ]);
+      const synced = loadOrMigrateJarvisThreads([], savedThreads, savedActiveId);
+      set({
+        jarvisThreads: synced.threads,
+        activeThreadId: synced.activeThreadId,
+        jarvisMessages: synced.activeMessages,
+      });
+    } catch {
+      // ignore outside Tauri
+    }
+  },
+
+  regenerateMobileAccessPin: async () => {
+    try {
+      const nextPin = await regenerateMobilePin();
+      const prev = get().networkSettings;
+      if (prev) {
+        set({ networkSettings: { ...prev, mobilePin: nextPin } });
+      }
+      get().pushToast({
+        type: "success",
+        title: "PIN пульта обновлён",
+        description: `Новый 6-значный PIN: ${nextPin}`,
+      });
+      return nextPin;
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Не удалось обновить PIN",
+        description: extractErrorMessage(err),
+      });
+      return null;
+    }
+  },
+
+  pushFilesToMobile: async (paths) => {
+    if (paths.length === 0) return;
+    try {
+      const sent = await pushFileToMobile(paths);
+      const names = sent.map((d) => d.name).join(", ");
+      get().pushToast({
+        type: "success",
+        title: "Отправлено на телефон (PWA)",
+        description:
+          sent.length === 1
+            ? `Файл «${names}» доступен для скачивания в мобильном пульте.`
+            : `Файлов в очереди для iPhone/iPad: ${sent.length}`,
+      });
+    } catch (err) {
+      get().pushToast({
+        type: "error",
+        title: "Ошибка отправки на телефон",
+        description: extractErrorMessage(err),
+      });
     }
   },
 }));

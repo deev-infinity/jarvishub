@@ -20,19 +20,29 @@ pub struct CreatedNoteResult {
     pub file_name: String,
 }
 
-/// Creates a physical Markdown note/task file in `<app_data_dir>/notes/` so it can be linked and opened in JarvisHub.
-#[tauri::command]
-pub fn create_note_file(
-    app: AppHandle,
+/// Creates a physical Markdown/text note file with an explicit fallback default directory.
+pub fn create_note_file_with_fallback_dir(
+    default_notes_dir: PathBuf,
     title: String,
     content: String,
+    filename: Option<String>,
+    directory: Option<String>,
 ) -> Result<CreatedNoteResult, String> {
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Не удалось определить app_data_dir: {}", e))?;
+    let notes_dir = if let Some(dir_raw) = directory.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match dir_raw.to_lowercase().as_str() {
+            "desktop" | "рабочий стол" => dirs::desktop_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(std::env::temp_dir),
+            "documents" | "notes" | "jarvisnotes" | "документы" => dirs::document_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("JarvisNotes"),
+            other => crate::commands::files::expand_user_path(other)?,
+        }
+    } else {
+        default_notes_dir
+    };
 
-    let notes_dir = data_dir.join("notes");
     fs::create_dir_all(&notes_dir).map_err(|e| {
         format!(
             "Не удалось создать директорию заметок '{}': {}",
@@ -41,25 +51,60 @@ pub fn create_note_file(
         )
     })?;
 
-    let slug = sanitize_note_filename(&title);
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let file_name = format!("{}-{}.md", slug, stamp);
+    let file_name = if let Some(explicit_name) = filename.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = explicit_name.replace(['/', '\\', '\0'], "-");
+        if clean.ends_with(".md") || clean.ends_with(".txt") {
+            clean
+        } else {
+            format!("{}.md", clean)
+        }
+    } else {
+        let slug = sanitize_note_filename(&title);
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+        format!("{}-{}.md", slug, stamp)
+    };
     let file_path: PathBuf = notes_dir.join(&file_name);
 
-    let markdown = format!(
-        "# {}\n\n_Создано JarvisHub • {}_\n\n{}\n",
-        title.trim(),
-        Utc::now().to_rfc3339(),
-        content.trim()
-    );
+    let body = if file_name.ends_with(".txt") {
+        format!("{}\n\n{}\n", title.trim(), content.trim())
+    } else {
+        format!(
+            "# {}\n\n_Создано JarvisHub • {}_\n\n{}\n",
+            title.trim(),
+            Utc::now().to_rfc3339(),
+            content.trim()
+        )
+    };
 
-    fs::write(&file_path, markdown)
+    fs::write(&file_path, body)
         .map_err(|e| format!("Не удалось записать заметку '{}': {}", file_path.display(), e))?;
 
     Ok(CreatedNoteResult {
         file_path: file_path.to_string_lossy().to_string(),
         file_name,
     })
+}
+
+/// Creates a physical Markdown/text note file in `<app_data_dir>/notes/`, Desktop, or `~/Documents/JarvisNotes`.
+#[tauri::command]
+pub fn create_note_file(
+    app: AppHandle,
+    title: String,
+    content: String,
+    filename: Option<String>,
+    directory: Option<String>,
+) -> Result<CreatedNoteResult, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Не удалось определить app_data_dir: {}", e))?;
+    create_note_file_with_fallback_dir(
+        data_dir.join("notes"),
+        title,
+        content,
+        filename,
+        directory,
+    )
 }
 
 /// Proxies a Gemini API `generateContent` request through Rust to avoid WebView CORS/CSP limitations.

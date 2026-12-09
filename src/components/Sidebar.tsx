@@ -7,6 +7,8 @@ import {
   FolderPlus,
   Laptop,
   Lock,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   Plus,
   QrCode,
@@ -14,6 +16,7 @@ import {
   Radio,
   RefreshCw,
   Search,
+  Send,
   Settings2,
   Sparkles,
   Trash2,
@@ -23,6 +26,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { pickDropFiles } from "../services/tauri";
 import { useJarvisStore } from "../store/useJarvisStore";
 import type { NodeRecord, NodeTree } from "../types";
 import { NodeIcon } from "./IconResolver";
@@ -65,12 +69,16 @@ export function Sidebar({
     items,
     projects,
     peers,
+    discoveredPeers,
+    networkSettings,
     activePeerId,
     remoteItems,
     selectedNodeId,
     expandedNodeIds,
     searchQuery,
     mainView,
+    leftSidebarWidth,
+    leftSidebarCollapsed,
     selectNode,
     selectPeer,
     setMainView,
@@ -83,6 +91,8 @@ export function Sidebar({
     sendClipboard,
     wakeActivePeer,
     runPeerSessionAction,
+    dropToPeer,
+    toggleLeftSidebarCollapsed,
   } = useJarvisStore();
 
   const [nodeModal, setNodeModal] = useState<{
@@ -91,6 +101,7 @@ export function Sidebar({
   } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<NodeTree | null>(null);
   const [syncingPeer, setSyncingPeer] = useState(false);
+  const [dragOverPeerId, setDragOverPeerId] = useState<number | null>(null);
 
   const tree = useMemo(() => buildTree(nodes), [nodes]);
   const activePeer = peers.find((p) => p.id === activePeerId) ?? peers[0] ?? null;
@@ -239,22 +250,98 @@ export function Sidebar({
         selectedRootOrNode ??
         null;
 
+  const handleDropSendPicker = async (peerId: number) => {
+    const picked = await pickDropFiles();
+    if (picked.length > 0) {
+      await dropToPeer(peerId, picked);
+    }
+  };
+
+  if (leftSidebarCollapsed) {
+    return (
+      <aside className="w-12 shrink-0 h-full bg-[#0E1116] border-r border-[#1F2430] flex flex-col items-center py-3 gap-3">
+        <button
+          type="button"
+          onClick={() => toggleLeftSidebarCollapsed(false)}
+          title="Развернуть левую панель"
+          className="p-2 rounded-lg bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-sky-400 transition-colors"
+        >
+          <PanelLeftOpen className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setMainView("explorer")}
+          title="Проводник"
+          className={`p-2 rounded-lg border transition-colors ${
+            mainView === "explorer"
+              ? "bg-sky-500/15 border-sky-500/35 text-sky-300"
+              : "bg-[#12151C] border-[#1F2430] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <FolderOpen className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setMainView("projects")}
+          title={`Штаб (${projects.length})`}
+          className={`p-2 rounded-lg border transition-colors ${
+            mainView === "projects"
+              ? "bg-sky-500/15 border-sky-500/35 text-sky-300"
+              : "bg-[#12151C] border-[#1F2430] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <Radar className="w-4 h-4" />
+        </button>
+        <div className="flex-1" />
+        <button
+          type="button"
+          onClick={onOpenNetworkModal}
+          title="Устройства в сети"
+          className="p-2 rounded-lg bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-400 hover:text-sky-300 transition-colors"
+        >
+          <Radio className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={onOpenMobileAccessModal}
+          title="Мобильный пульт (QR)"
+          className="p-2 rounded-lg bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-sky-400 transition-colors"
+        >
+          <QrCode className="w-4 h-4" />
+        </button>
+      </aside>
+    );
+  }
+
   return (
-    <aside className="w-72 shrink-0 h-full bg-[#0E1116] border-r border-[#1F2430] flex flex-col">
+    <aside
+      style={{ width: `${leftSidebarWidth}px` }}
+      className="shrink-0 h-full bg-[#0E1116] border-r border-[#1F2430] flex flex-col overflow-hidden"
+    >
       {/* Brand + Device Online Status */}
-      <div className="p-4 border-b border-[#1F2430]">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-sky-400/20 to-cyan-500/10 border border-sky-400/30 flex items-center justify-center text-sky-400 shadow-[0_0_15px_rgba(56,189,248,0.15)]">
+      <div className="p-3.5 border-b border-[#1F2430]">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-sky-400/20 to-cyan-500/10 border border-sky-400/30 flex items-center justify-center text-sky-400 shadow-[0_0_15px_rgba(56,189,248,0.15)] shrink-0">
             <Sparkles className="w-4 h-4" />
           </div>
           <div className="min-w-0 flex-1">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold tracking-tight text-slate-100">
+            <div className="flex items-center justify-between gap-1.5 min-w-0">
+              <span className="text-sm font-semibold tracking-tight text-slate-100 truncate">
                 JarvisHub
               </span>
-              <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#12151C] border border-[#1F2430] text-slate-400">
-                {deviceInfo?.os ?? "os"}
-              </span>
+              <div className="flex items-center gap-1 shrink-0">
+                <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#12151C] border border-[#1F2430] text-slate-400">
+                  {deviceInfo?.os ?? "os"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => toggleLeftSidebarCollapsed(true)}
+                  title="Свернуть левую панель"
+                  className="p-1 rounded bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-slate-400 hover:text-slate-200 transition-colors"
+                >
+                  <PanelLeftClose className="w-3 h-3" />
+                </button>
+              </div>
             </div>
             <div
               className="flex items-center gap-1.5 mt-0.5 text-[11px] text-slate-400"
@@ -304,14 +391,46 @@ export function Sidebar({
           </button>
         </div>
 
-        {/* Network Devices (P2P Mesh) */}
-        <div className="mt-3 rounded-lg bg-[#12151C] border border-[#1F2430] p-2.5 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-              <Radio className="w-3 h-3 text-sky-400" />
-              Сеть устройств
+        {/* Network Devices (LAN Mesh & JarvisDrop) */}
+        <div
+          data-drop-peer-id={activePeer?.id ?? undefined}
+          onDragOver={(e) => {
+            if (!activePeer || !peerOnline) return;
+            if (e.dataTransfer.types.includes("application/x-jarvishub-path")) {
+              e.preventDefault();
+              setDragOverPeerId(activePeer.id);
+            }
+          }}
+          onDragLeave={() => setDragOverPeerId(null)}
+          onDrop={(e) => {
+            if (!activePeer || !peerOnline) return;
+            const droppedPath = e.dataTransfer.getData("application/x-jarvishub-path");
+            setDragOverPeerId(null);
+            if (droppedPath) {
+              e.preventDefault();
+              void dropToPeer(activePeer.id, [droppedPath]);
+            }
+          }}
+          className={`mt-3 rounded-lg border p-2.5 space-y-2 transition-colors ${
+            dragOverPeerId === activePeer?.id && activePeer
+              ? "bg-sky-500/15 border-sky-400/70"
+              : "bg-[#12151C] border-[#1F2430]"
+          }`}
+        >
+          <div className="flex items-center justify-between gap-1 min-w-0">
+            <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
+              <Radio className="w-3 h-3 text-sky-400 shrink-0" />
+              <span className="truncate">Устройства в сети</span>
             </span>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
+              {discoveredPeers.length > 0 && (
+                <span
+                  title={`Найдено по LAN: ${discoveredPeers.map((d) => d.hostname).join(", ")}`}
+                  className="px-1 py-0.5 rounded text-[9px] font-mono bg-emerald-500/15 border border-emerald-500/30 text-emerald-300"
+                >
+                  LAN:{discoveredPeers.length}
+                </span>
+              )}
               {activePeer && (
                 <button
                   type="button"
@@ -384,22 +503,36 @@ export function Sidebar({
                 </span>
               </div>
 
-              <button
-                type="button"
-                disabled={!peerOnline}
-                onClick={() => void sendClipboard(activePeer.id)}
-                title={
-                  peerOnline
-                    ? `Отправить текст из буфера обмена на ${activePeer.device_name}`
-                    : "Устройство Offline"
-                }
-                className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium bg-[#0B0D10] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-              >
-                <ClipboardPaste className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                <span className="truncate">
-                  Буфер на {activePeer.device_name}
-                </span>
-              </button>
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  disabled={!peerOnline}
+                  onClick={() => void sendClipboard(activePeer.id)}
+                  title={
+                    peerOnline
+                      ? `Отправить текст из буфера обмена на ${activePeer.device_name}`
+                      : "Устройство Offline"
+                  }
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-md text-[10px] font-medium bg-[#0B0D10] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors min-w-0"
+                >
+                  <ClipboardPaste className="w-3 h-3 text-sky-400 shrink-0" />
+                  <span className="truncate">Буфер</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!peerOnline}
+                  onClick={() => void handleDropSendPicker(activePeer.id)}
+                  title={
+                    peerOnline
+                      ? `Передать файл в ~/Downloads/JarvisDrop на ${activePeer.device_name} (или перетащите файл прямо на этот блок)`
+                      : "Устройство Offline"
+                  }
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-md text-[10px] font-medium bg-[#0B0D10] hover:bg-emerald-500/15 border border-[#1F2430] hover:border-emerald-500/40 text-slate-300 hover:text-emerald-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors min-w-0"
+                >
+                  <Send className="w-3 h-3 text-emerald-400 shrink-0" />
+                  <span className="truncate">Drop файл</span>
+                </button>
+              </div>
 
               <div className="grid grid-cols-3 gap-1">
                 <button
@@ -451,10 +584,16 @@ export function Sidebar({
           <button
             type="button"
             onClick={onOpenMobileAccessModal}
-            className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium bg-[#0B0D10] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 transition-colors"
+            title={`Открыть QR-код и PIN (${networkSettings?.mobilePin ?? "------"}) для iPhone / iPad`}
+            className="w-full flex items-center justify-between gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium bg-[#0B0D10] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 transition-colors min-w-0"
           >
-            <QrCode className="w-3 h-3 text-sky-400" />
-            Мобильный пульт (QR)
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <QrCode className="w-3 h-3 text-sky-400 shrink-0" />
+              <span className="truncate">Мобильный пульт</span>
+            </span>
+            <span className="text-[9px] font-mono text-amber-300/90 shrink-0">
+              PIN:{networkSettings?.mobilePin ?? "••••••"}
+            </span>
           </button>
         </div>
 

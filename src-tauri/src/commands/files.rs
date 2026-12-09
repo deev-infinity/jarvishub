@@ -833,4 +833,139 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn list_or_manage_files_lists_creates_renames_and_copies() {
+        let base = std::env::temp_dir().join(format!("jarvis_list_manage_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let sub = base.join("docs");
+        list_or_manage_files_impl("mkdir", &sub.to_string_lossy(), None).unwrap();
+        let file_a = sub.join("note.txt");
+        fs::write(&file_a, "hello").unwrap();
+
+        let listed = list_or_manage_files_impl("list", &sub.to_string_lossy(), None).unwrap();
+        assert_eq!(listed["count"].as_u64(), Some(1));
+
+        list_or_manage_files_impl("rename", &file_a.to_string_lossy(), Some("renamed.txt")).unwrap();
+        assert!(sub.join("renamed.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedFileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+pub fn list_or_manage_files_impl(
+    action: &str,
+    path: &str,
+    target: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let act = action.trim().to_lowercase();
+    let clean_path = expand_user_path(path)?;
+
+    match act.as_str() {
+        "list" | "ls" | "dir" => {
+            if !clean_path.exists() {
+                return Err(format!("Папка не найдена: {}", clean_path.display()));
+            }
+            if !clean_path.is_dir() {
+                return Err(format!("Путь не является папкой: {}", clean_path.display()));
+            }
+            let mut entries = Vec::new();
+            let rd = fs::read_dir(&clean_path)
+                .map_err(|e| format!("Не удалось прочитать папку '{}': {}", clean_path.display(), e))?;
+            for entry in rd.flatten().take(200) {
+                let p = entry.path();
+                let meta = entry.metadata().ok();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                entries.push(ManagedFileEntry {
+                    name,
+                    path: p.to_string_lossy().to_string(),
+                    is_dir: meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+                    size_bytes: meta.as_ref().map(|m| if m.is_dir() { 0 } else { m.len() }).unwrap_or(0),
+                });
+            }
+            entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+            Ok(serde_json::json!({
+                "ok": true,
+                "action": "list",
+                "path": clean_path.to_string_lossy(),
+                "count": entries.len(),
+                "entries": entries,
+            }))
+        }
+        "mkdir" | "create_dir" => {
+            let res = create_directory_impl(&clean_path.to_string_lossy())?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "action": "mkdir",
+                "path": res.path,
+                "created": res.created,
+            }))
+        }
+        "move" | "copy" => {
+            let dst = target
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Укажите целевую папку (target) для перемещения/копирования.".to_string())?;
+            let res = move_or_copy_impl(&clean_path.to_string_lossy(), dst, &act)?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "action": res.mode,
+                "sourcePath": res.source_path,
+                "destinationPath": res.destination_path,
+            }))
+        }
+        "rename" => {
+            let new_name_raw = target
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Укажите новое имя или путь (target) для переименования.".to_string())?;
+            if !clean_path.exists() {
+                return Err(format!("Исходный путь не найден: {}", clean_path.display()));
+            }
+            let new_path = if new_name_raw.contains('/') || new_name_raw.contains('\\') || new_name_raw.starts_with('~') {
+                expand_user_path(new_name_raw)?
+            } else {
+                let parent = clean_path.parent().ok_or_else(|| "Не удалось определить родительскую папку.".to_string())?;
+                parent.join(new_name_raw)
+            };
+            if new_path.exists() {
+                return Err(format!("Целевой путь уже существует: {}", new_path.display()));
+            }
+            fs::rename(&clean_path, &new_path)
+                .map_err(|e| format!("Не удалось переименовать: {}", e))?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "action": "rename",
+                "sourcePath": clean_path.to_string_lossy(),
+                "destinationPath": new_path.to_string_lossy(),
+            }))
+        }
+        other => Err(format!(
+            "Неизвестное действие '{}'. Допустимы: list, mkdir, move, copy, rename.",
+            other
+        )),
+    }
+}
+
+#[tauri::command]
+pub fn list_or_manage_files(
+    action: String,
+    path: String,
+    target: Option<String>,
+) -> Result<serde_json::Value, String> {
+    list_or_manage_files_impl(&action, &path, target.as_deref())
 }

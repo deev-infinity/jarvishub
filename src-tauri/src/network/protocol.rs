@@ -144,6 +144,18 @@ pub struct TransferProgressEvent {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileDropItemDto {
+    pub id: String,
+    pub name: String,
+    pub physical_path: String,
+    pub size_bytes: u64,
+    pub mime_type: String,
+    pub sender_hostname: String,
+    pub created_at: String,
+}
+
 /// Builds a map from `node.id` -> `"Parent / Child"` path string with cycle protection.
 pub fn build_node_path_map(nodes: &[TreeNodeDto]) -> HashMap<i64, String> {
     let by_id: HashMap<i64, &TreeNodeDto> = nodes.iter().map(|n| (n.id, n)).collect();

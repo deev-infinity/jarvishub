@@ -597,3 +597,172 @@ pub async fn browser_automate(
         results,
     })
 }
+
+fn percent_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    out
+}
+
+pub fn build_url_or_search_target(query: &str) -> Result<String, String> {
+    let clean = query.trim();
+    if clean.is_empty() {
+        return Err("Укажите URL или поисковый запрос.".to_string());
+    }
+    let lower = clean.to_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return validate_http_url(clean);
+    }
+
+    if let Some(yt_rest) = clean
+        .strip_prefix("youtube:")
+        .or_else(|| clean.strip_prefix("yt:"))
+        .or_else(|| clean.strip_prefix("ютуб:"))
+    {
+        let q = yt_rest.trim();
+        if q.is_empty() {
+            return Ok("https://www.youtube.com".to_string());
+        }
+        return Ok(format!(
+            "https://www.youtube.com/results?search_query={}",
+            percent_encode_query(q)
+        ));
+    }
+
+    if !clean.contains(' ') && clean.contains('.') && !clean.starts_with('.') {
+        let candidate = format!("https://{}", clean);
+        if validate_http_url(&candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+
+    Ok(format!(
+        "https://www.google.com/search?q={}",
+        percent_encode_query(clean)
+    ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn map_browser_app_name(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "chrome" | "google chrome" | "хром" | "гугл хром" => {
+            #[cfg(target_os = "macos")]
+            {
+                "Google Chrome".to_string()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                "chrome".to_string()
+            }
+        }
+        "opera" | "опера" => {
+            #[cfg(target_os = "macos")]
+            {
+                "Opera".to_string()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                "opera".to_string()
+            }
+        }
+        "safari" | "сафари" => "Safari".to_string(),
+        "firefox" | "файрфокс" | "лиса" => "Firefox".to_string(),
+        "arc" | "арк" => "Arc".to_string(),
+        "edge" | "msedge" | "эдж" => {
+            #[cfg(target_os = "macos")]
+            {
+                "Microsoft Edge".to_string()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                "msedge".to_string()
+            }
+        }
+        "yandex" | "яндекс" => "Yandex".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Opens a validated URL or Google/YouTube search query, optionally targeting a specific browser.
+#[tauri::command]
+pub fn open_url_or_search(query: String, browser: Option<String>) -> Result<String, String> {
+    let target_url = build_url_or_search_target(&query)?;
+    let chosen_browser = browser
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && !b.eq_ignore_ascii_case("default"));
+
+    let Some(browser_raw) = chosen_browser else {
+        return open_url(target_url);
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_name = map_browser_app_name(browser_raw);
+        let output = Command::new("/usr/bin/open")
+            .args(["-a", &app_name, &target_url])
+            .output()
+            .map_err(|e| format!("Не удалось открыть '{}' в {}: {}", target_url, app_name, e))?;
+        if !output.status.success() {
+            // Fallback to default browser if the requested browser isn't installed
+            return open_url(target_url);
+        }
+        return Ok(target_url);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let exe = map_browser_app_name(browser_raw);
+        let res = Command::new("cmd")
+            .args(["/C", "start", "", &exe, &target_url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        if res.is_err() {
+            return open_url(target_url);
+        }
+        return Ok(target_url);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = browser_raw;
+        open_url(target_url)
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::build_url_or_search_target;
+
+    #[test]
+    fn builds_direct_url_domain_youtube_and_google_queries() {
+        assert_eq!(
+            build_url_or_search_target("https://tauri.app").unwrap(),
+            "https://tauri.app"
+        );
+        assert_eq!(
+            build_url_or_search_target("github.com").unwrap(),
+            "https://github.com"
+        );
+        assert_eq!(
+            build_url_or_search_target("youtube: lofi beats").unwrap(),
+            "https://www.youtube.com/results?search_query=lofi+beats"
+        );
+        assert_eq!(
+            build_url_or_search_target("rust tauri v2").unwrap(),
+            "https://www.google.com/search?q=rust+tauri+v2"
+        );
+    }
+}

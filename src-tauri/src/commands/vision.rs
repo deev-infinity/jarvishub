@@ -132,7 +132,15 @@ pub fn is_excluded_self_window_owner(owner_name: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn get_target_window_mac() -> (Option<u32>, Option<String>) {
+struct MacWindowLookup {
+    id: Option<u32>,
+    region: Option<String>,
+    owner: String,
+    title: String,
+}
+
+#[cfg(target_os = "macos")]
+fn lookup_target_window_mac() -> Option<MacWindowLookup> {
     // Use CoreGraphics Z-order window list to pick the topmost visible app window that is NOT JarvisHub itself
     let current_pid = std::process::id();
     let jxa = format!(
@@ -158,7 +166,8 @@ for (const w of wins) {{
   const x = Math.round(b.X || 0);
   const y = Math.round(b.Y || 0);
   const wid = Number(w.kCGWindowNumber || 0);
-  JSON.stringify({{ id: wid, region: x + "," + y + "," + width + "," + height }});
+  const title = String(w.kCGWindowName || "");
+  JSON.stringify({{ id: wid, region: x + "," + y + "," + width + "," + height, owner, title }});
   break;
 }}
 "#,
@@ -171,19 +180,36 @@ for (const w of wins) {{
         if output.status.success() {
             let txt = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                let wid = val.get("id").and_then(|v| v.as_u64()).map(|v| v as u32);
-                let region = val
-                    .get("region")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                if wid.is_some() || region.is_some() {
-                    return (wid, region);
-                }
+                return Some(MacWindowLookup {
+                    id: val.get("id").and_then(|v| v.as_u64()).map(|v| v as u32),
+                    region: val
+                        .get("region")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    owner: val
+                        .get("owner")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    title: val
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                });
             }
         }
     }
 
-    (None, None)
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn get_target_window_mac() -> (Option<u32>, Option<String>) {
+    match lookup_target_window_mac() {
+        Some(info) if info.id.is_some() || info.region.is_some() => (info.id, info.region),
+        _ => (None, None),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -373,6 +399,90 @@ pub async fn capture_screen(mode: Option<String>) -> Result<ScreenCaptureResult,
     })
     .await
     .map_err(|e| format!("Ошибка потока захвата экрана: {}", e))?
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveWindowContext {
+    pub owner_name: String,
+    pub window_title: String,
+}
+
+/// Lightweight foreground application/window context without taking any screenshot.
+#[tauri::command]
+pub async fn get_active_window_context() -> Result<ActiveWindowContext, String> {
+    tokio::task::spawn_blocking(|| {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(info) = lookup_target_window_mac() {
+                return Ok(ActiveWindowContext {
+                    owner_name: info.owner,
+                    window_title: info.title,
+                });
+            }
+            return Ok(ActiveWindowContext {
+                owner_name: String::new(),
+                window_title: String::new(),
+            });
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let script = r#"
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class WinCtx {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+}
+"@
+$h = [WinCtx]::GetForegroundWindow()
+if ($h -ne [IntPtr]::Zero) {
+  $sb = New-Object System.Text.StringBuilder 512
+  [void][WinCtx]::GetWindowText($h, $sb, 512)
+  $pid = 0
+  [void][WinCtx]::GetWindowThreadProcessId($h, [ref]$pid)
+  $p = Get-Process -Id $pid -ErrorAction SilentlyContinue
+  Write-Output "$($p.ProcessName)`t$($sb.ToString())"
+}
+"#;
+            if let Ok(out) = Command::new("powershell")
+                .args(["-NoProfile", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let mut parts = line.splitn(2, '\t');
+                let owner = parts.next().unwrap_or("").trim().to_string();
+                let title = parts.next().unwrap_or("").trim().to_string();
+                if !is_excluded_self_window_owner(&owner) {
+                    return Ok(ActiveWindowContext {
+                        owner_name: owner,
+                        window_title: title,
+                    });
+                }
+            }
+            return Ok(ActiveWindowContext {
+                owner_name: String::new(),
+                window_title: String::new(),
+            });
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Ok(ActiveWindowContext {
+                owner_name: String::new(),
+                window_title: String::new(),
+            })
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка чтения контекста активного окна: {}", e))?
 }
 
 #[cfg(test)]

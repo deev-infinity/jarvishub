@@ -22,11 +22,16 @@ import { Sidebar } from "./components/Sidebar";
 import { ToastContainer } from "./components/ToastContainer";
 import { Toolbar } from "./components/Toolbar";
 import { JarvisPanel } from "./components/jarvis/JarvisPanel";
-import { copyToClipboard } from "./services/tauri";
+import { copyToClipboard, openInSystem } from "./services/tauri";
+import {
+  DEFAULT_LEFT_SIDEBAR_WIDTH,
+  DEFAULT_RIGHT_PANEL_WIDTH,
+} from "./services/layoutConfig";
 import { useJarvisStore } from "./store/useJarvisStore";
 import type {
   ClipboardReceivedEvent,
   DiscoveredPeer,
+  DropReceivedEvent,
   ItemRecord,
   RemoteCachedItem,
   TransferProgressEvent,
@@ -49,12 +54,18 @@ export function App() {
     mainView,
     activeModal,
     activeNotepadPath,
+    jarvisPanelMode,
+    leftSidebarCollapsed,
     isLoading,
     initialize,
     selectItem,
     setActiveModal,
     closeNotepad,
     attachPaths,
+    dropToPeer,
+    setLeftSidebarWidth,
+    toggleLeftSidebarCollapsed,
+    setRightPanelWidth,
     updateItemDetails,
     refreshLocalItems,
     refreshPeersAndCache,
@@ -63,6 +74,10 @@ export function App() {
     refreshAccessProfiles,
     refreshProjects,
     refreshJobsAndRuns,
+    refreshMemories,
+    setAudioFocusOwner,
+    syncThreadsFromStorage,
+    syncThreadsFromSqlite,
     upsertDiscoveredPeer,
     setActiveTransfer,
     captureVisionScreenshot,
@@ -175,6 +190,48 @@ export function App() {
             void refreshJobsAndRuns();
           })
         );
+
+        unlisteners.push(
+          await listen<{ owner: string }>("jarvis-audio-owner-changed", (ev) => {
+            setAudioFocusOwner(ev.payload?.owner === "widget" ? "widget" : "main");
+          })
+        );
+
+        unlisteners.push(
+          await listen<{ activeThreadId?: string; source?: string }>(
+            "jarvis-threads-updated",
+            (ev) => {
+              if (ev.payload?.source === "mobile") {
+                void syncThreadsFromSqlite();
+              } else {
+                syncThreadsFromStorage();
+              }
+            }
+          )
+        );
+
+        unlisteners.push(
+          await listen("jarvis-memories-updated", () => {
+            void refreshMemories();
+          })
+        );
+
+        unlisteners.push(
+          await listen<DropReceivedEvent>("jarvis-drop-received", (ev) => {
+            const { fileName, savedPath, senderHostname } = ev.payload;
+            pushToast({
+              type: "success",
+              title: `JarvisDrop от ${senderHostname}`,
+              description: `${fileName} сохранён в JarvisDrop`,
+              action: {
+                label: "Открыть",
+                onClick: () => {
+                  void openInSystem(savedPath);
+                },
+              },
+            });
+          })
+        );
       } catch {
         // Ignore outside Tauri runtime
       }
@@ -193,11 +250,29 @@ export function App() {
     refreshAccessProfiles,
     refreshJobsAndRuns,
     refreshLocalItems,
+    refreshMemories,
     refreshPeersAndCache,
     refreshProjects,
     setActiveTransfer,
+    setAudioFocusOwner,
+    syncThreadsFromSqlite,
+    syncThreadsFromStorage,
     upsertDiscoveredPeer,
   ]);
+
+  // Cross-window localStorage thread sync
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (
+        e.key === "jarvishub_chat_threads" ||
+        e.key === "jarvishub_active_thread_id"
+      ) {
+        syncThreadsFromStorage();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [syncThreadsFromStorage]);
 
   // Native Tauri v2 Drag-and-Drop listener (Finder / Windows Explorer -> JarvisHub)
   useEffect(() => {
@@ -214,7 +289,26 @@ export function App() {
           } else if (event.payload.type === "drop") {
             setIsDraggingOver(false);
             if (event.payload.paths.length > 0) {
-              void attachPaths(event.payload.paths);
+              const pos = event.payload.position;
+              let targetPeerId: number | null = null;
+              if (pos && typeof document.elementsFromPoint === "function") {
+                const els = document.elementsFromPoint(pos.x, pos.y);
+                for (const el of els) {
+                  const attr = el.getAttribute("data-drop-peer-id");
+                  if (attr) {
+                    const parsed = Number.parseInt(attr, 10);
+                    if (Number.isFinite(parsed)) {
+                      targetPeerId = parsed;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (targetPeerId !== null) {
+                void dropToPeer(targetPeerId, event.payload.paths);
+              } else {
+                void attachPaths(event.payload.paths);
+              }
             }
           }
         });
@@ -234,7 +328,40 @@ export function App() {
       window.removeEventListener("dragover", preventDefaultDrag);
       window.removeEventListener("drop", preventDefaultDrag);
     };
-  }, [attachPaths]);
+  }, [attachPaths, dropToPeer]);
+
+  const startResizeLeftColumn = (e: React.MouseEvent) => {
+    e.preventDefault();
+    if (leftSidebarCollapsed) {
+      toggleLeftSidebarCollapsed(false);
+    }
+    const onMouseMove = (ev: MouseEvent) => {
+      setLeftSidebarWidth(ev.clientX);
+    };
+    const onMouseUp = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      document.body.style.cursor = "";
+    };
+    document.body.style.cursor = "col-resize";
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  };
+
+  const startResizeRightColumn = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const onMouseMove = (ev: MouseEvent) => {
+      setRightPanelWidth(window.innerWidth - ev.clientX);
+    };
+    const onMouseUp = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      document.body.style.cursor = "";
+    };
+    document.body.style.cursor = "col-resize";
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  };
 
   const nodeTitleMap = useMemo(() => {
     const map = new Map<number, string>();
@@ -509,6 +636,19 @@ export function App() {
         onOpenMobileAccessModal={() => setActiveModal("mobile_access")}
       />
 
+      {/* Interactive Left Column Resize Handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        title="Потяните для изменения ширины левой панели (двойной клик — сброс)"
+        onMouseDown={startResizeLeftColumn}
+        onDoubleClick={() => {
+          toggleLeftSidebarCollapsed(false);
+          setLeftSidebarWidth(DEFAULT_LEFT_SIDEBAR_WIDTH);
+        }}
+        className="w-1 shrink-0 h-full cursor-col-resize bg-transparent hover:bg-sky-500/45 active:bg-sky-400/70 transition-colors"
+      />
+
       <main className="relative flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {mainView === "projects" ? (
           <ProjectsBoard />
@@ -631,6 +771,18 @@ export function App() {
       )}
 
       <ToastContainer />
+
+      {jarvisPanelMode === "dock" && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          title="Потяните для изменения ширины панели Джарвиса (двойной клик — сброс)"
+          onMouseDown={startResizeRightColumn}
+          onDoubleClick={() => setRightPanelWidth(DEFAULT_RIGHT_PANEL_WIDTH)}
+          className="w-1 shrink-0 h-full cursor-col-resize bg-transparent hover:bg-sky-500/45 active:bg-sky-400/70 transition-colors"
+        />
+      )}
+
       <JarvisPanel />
     </div>
   );

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AccessProfile,
+  ActiveWindowContext,
   AssistantFileResult,
   AssistantReadResult,
   BrowserAutomationReport,
@@ -15,10 +16,13 @@ import type {
   DistributedTaskRequest,
   DistributedTaskResult,
   EditorType,
+  ExtensionClientInfo,
   HardwareStats,
   JarvisJobRecord,
   JarvisJobRunRecord,
+  JarvisMemoryRecord,
   JarvisSkillRecord,
+  MobileDropItem,
   NetworkSettings,
   NodeCapabilities,
   PathInspection,
@@ -47,6 +51,17 @@ export async function getDbUrl(): Promise<string> {
 
 export async function getDefaultTransferDir(): Promise<string> {
   return invoke<string>("get_default_transfer_dir");
+}
+
+export async function getDefaultDropDir(): Promise<string> {
+  return invoke<string>("get_default_drop_dir");
+}
+
+export async function dropPathsToPeer(
+  peerId: number,
+  paths: string[]
+): Promise<TransferResult> {
+  return invoke<TransferResult>("drop_paths_to_peer", { peerId, paths });
 }
 
 export async function inspectPath(path: string): Promise<PathInspection> {
@@ -108,6 +123,18 @@ export async function pickChatAttachmentFile(
   });
   if (!result || Array.isArray(result)) return null;
   return result;
+}
+
+export async function pickDropFiles(
+  title = "Выбрать файлы для отправки по локальной сети (JarvisDrop)"
+): Promise<string[]> {
+  const result = await open({
+    multiple: true,
+    directory: false,
+    title,
+  });
+  if (!result) return [];
+  return Array.isArray(result) ? result : [result];
 }
 
 export async function getNetworkSettings(): Promise<NetworkSettings> {
@@ -247,9 +274,15 @@ export async function pullFromPeer(
 
 export async function createNoteFile(
   title: string,
-  content: string
+  content: string,
+  options?: { filename?: string | null; directory?: string | null }
 ): Promise<CreatedNoteResult> {
-  return invoke<CreatedNoteResult>("create_note_file", { title, content });
+  return invoke<CreatedNoteResult>("create_note_file", {
+    title,
+    content,
+    filename: options?.filename ?? null,
+    directory: options?.directory ?? null,
+  });
 }
 
 export async function jarvisGeminiGenerate(
@@ -574,5 +607,124 @@ export async function browserAutomate(
   return invoke<BrowserAutomationReport>("browser_automate", {
     steps,
     confirmExternalSubmit,
+  });
+}
+
+export async function openUrlOrSearch(
+  query: string,
+  browser?: string | null
+): Promise<string> {
+  return invoke<string>("open_url_or_search", {
+    query,
+    browser: browser ?? null,
+  });
+}
+
+export async function listOrManageFiles(
+  action: string,
+  path: string,
+  target?: string | null
+): Promise<Record<string, unknown>> {
+  return invoke<Record<string, unknown>>("list_or_manage_files", {
+    action,
+    path,
+    target: target ?? null,
+  });
+}
+
+export async function getActiveWindowContext(): Promise<ActiveWindowContext> {
+  return invoke<ActiveWindowContext>("get_active_window_context");
+}
+
+export async function memoryRemember(
+  category: string,
+  key: string,
+  content: string,
+  confidence = 1.0
+): Promise<JarvisMemoryRecord> {
+  return invoke<JarvisMemoryRecord>("memory_remember", {
+    category,
+    key,
+    content,
+    confidence,
+  });
+}
+
+export async function memoryList(
+  category?: string | null,
+  limit = 60
+): Promise<JarvisMemoryRecord[]> {
+  return invoke<JarvisMemoryRecord[]>("memory_list", {
+    category: category ?? null,
+    limit,
+  });
+}
+
+export async function memorySearch(
+  query: string,
+  limit = 15
+): Promise<JarvisMemoryRecord[]> {
+  return invoke<JarvisMemoryRecord[]>("memory_search", { query, limit });
+}
+
+export async function memoryForget(idOrKey: string): Promise<boolean> {
+  return invoke<boolean>("memory_forget", { idOrKey });
+}
+
+export async function openMainWindow(): Promise<void> {
+  return invoke<void>("open_main_window_cmd");
+}
+
+export async function openWidgetWindow(): Promise<void> {
+  return invoke<void>("open_widget_window_cmd");
+}
+
+export async function hideWidgetWindow(): Promise<void> {
+  return invoke<void>("hide_widget_window_cmd");
+}
+
+export async function toggleWidgetWindow(): Promise<boolean> {
+  return invoke<boolean>("toggle_widget_window_cmd");
+}
+
+export async function setWidgetAlwaysOnTop(alwaysOnTop: boolean): Promise<boolean> {
+  return invoke<boolean>("set_widget_always_on_top", { alwaysOnTop });
+}
+
+export async function getAudioFocusOwner(): Promise<string> {
+  return invoke<string>("get_audio_focus_owner");
+}
+
+export async function claimAudioFocus(owner: "main" | "widget"): Promise<string> {
+  return invoke<string>("claim_audio_focus", { owner });
+}
+
+export async function regenerateMobilePin(): Promise<string> {
+  return invoke<string>("regenerate_mobile_pin");
+}
+
+export async function pushFileToMobile(
+  paths: string[]
+): Promise<MobileDropItem[]> {
+  return invoke<MobileDropItem[]>("push_file_to_mobile", { paths });
+}
+
+export async function listMobileDrops(): Promise<MobileDropItem[]> {
+  return invoke<MobileDropItem[]>("list_mobile_drops_cmd");
+}
+
+export async function browserCompanionStatus(): Promise<ExtensionClientInfo[]> {
+  return invoke<ExtensionClientInfo[]>("browser_companion_status");
+}
+
+export async function browserCompanionCommand(
+  command: string,
+  args?: Record<string, unknown>,
+  targetBrowser?: string | null
+): Promise<Record<string, unknown>> {
+  return invoke<Record<string, unknown>>("browser_companion_command", {
+    command,
+    args: args ?? {},
+    targetBrowser: targetBrowser ?? null,
   });
 }

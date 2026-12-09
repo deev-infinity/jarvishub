@@ -1,6 +1,6 @@
 # JarvisHub
 
-Кроссплатформенный виртуальный файловый хаб, P2P-мост между **macOS (Apple Silicon)** и **Windows 11**, ИИ-ассистент с **54 нативными инструментами**, **State Awareness**, Vision («Глаза Джарвиса»), голосовой режим **Gemini Live**, распределённый движок задач, фоновые воркеры («Паук»), **Мобильный пульт (PWA)** и **CRM IT-проектов**.
+Кроссплатформенная экосистема и персональный AI-оператор для **macOS (Apple Silicon)** и **Windows 11**: адаптивный 3-колоночный рабочий хаб, настольный виджет **«Мини-Джарвис»**, **Штаб (War Room)**, **64 нативных инструмента**, **State Awareness**, Vision («Глаза Джарвиса»), **Gemini Live**, долговременная память (`jarvis_memory.db`), **JarvisDrop**, **Мобильный пульт (PWA)** с PIN-доступом и **расширение для Google Chrome / Opera**.
 
 > Подробное руководство пользователя и разработчика с примерами сценариев, хоткеями, реестром инструментов и troubleshooting вынесено в **[docs/JARVIS_GUIDE.md](docs/JARVIS_GUIDE.md)**.
 
@@ -37,25 +37,27 @@
 - **Frontend**: React 18, TypeScript, Tailwind CSS, Zustand, Lucide Icons, `qrcode.react`
 - **Database**: SQLite через `tauri-plugin-sql` (автоинициализация в `app_data_dir`, миграции 1–9)
 
-## Быстрый старт и проверка
+## Быстрый старт и обновление
 
+### macOS (Apple Silicon)
 ```bash
-# Установка зависимостей
 npm install
-
-# Юнит-тесты фронтенда (State Awareness, Blackbox, инструменты и confirmation-gates)
+npm run build:extension
 npm test
-
-# TypeScript + Vite сборка фронтенда
 npm run build
-
-# Проверка и тесты Rust-бэкенда
 DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo check --manifest-path src-tauri/Cargo.toml
 DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo test --manifest-path src-tauri/Cargo.toml
-
-# Запуск в режиме разработки / релизная сборка
-npm run tauri dev
-npm run tauri build
+npm run tauri build -- --bundles app
 ```
+
+### Windows 11 (обновление и сборка одной командой)
+```powershell
+git pull && npm install && npm run build:extension && npm run tauri build
+```
+Или используйте скрипт:
+```powershell
+git pull && npm run setup:win
+```
+Готовое расширение для **Chrome / Opera** собирается в `browser-extension/dist/` (инструкция загрузки в [browser-extension/README.md](browser-extension/README.md)).
 
 Для настройки фоновой службы Windows 11 используйте [scripts/install-windows-service.ps1](scripts/install-windows-service.ps1) (запускает ноду до входа пользователя и открывает TCP `47821` / UDP `47822` в брандмауэре). Подробнее о работе 24/7 на macOS, Tailscale, правах Google Chrome и troubleshooting читайте в **[docs/JARVIS_GUIDE.md](docs/JARVIS_GUIDE.md)**.

@@ -5,6 +5,8 @@ pub mod files;
 pub mod fs_ops;
 pub mod jarvis;
 pub mod jobs;
+pub mod memory;
 pub mod projects;
 pub mod skills;
 pub mod vision;
+pub mod widget;

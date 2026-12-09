@@ -41,6 +41,15 @@ pub fn default_transfer_dir() -> PathBuf {
     base.join("JarvisTransfer")
 }
 
+/// Returns the default P2P File Drop directory (`~/Downloads/JarvisDrop`).
+pub fn default_jarvis_drop_dir() -> PathBuf {
+    let base = dirs::download_dir()
+        .or_else(dirs::desktop_dir)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("JarvisDrop")
+}
+
 /// Opens a shared Tokio/SQLx SQLite pool with WAL mode and busy timeout for the Rust network layer.
 pub async fn open_sqlite_pool(db_path: &PathBuf) -> Result<SqlitePool, String> {
     let opts = SqliteConnectOptions::from_str(&format!("sqlite:{}", db_path.to_string_lossy()))
@@ -65,6 +74,11 @@ pub fn get_db_url(app: AppHandle) -> Result<String, String> {
 #[tauri::command]
 pub fn get_default_transfer_dir() -> String {
     default_transfer_dir().to_string_lossy().to_string()
+}
+
+#[tauri::command]
+pub fn get_default_drop_dir() -> String {
+    default_jarvis_drop_dir().to_string_lossy().to_string()
 }
 
 /// Returns SQLite schema migrations for `jarvishub.db`.

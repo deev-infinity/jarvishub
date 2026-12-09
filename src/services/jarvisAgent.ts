@@ -27,11 +27,14 @@ import {
   resolveRemotePeerFromState,
   resolveTargetPeerOrLocalFromState,
 } from "./hubState";
+import { formatMemoryContextForPrompt } from "./layoutConfig";
 import {
   assistantCreateFile,
   assistantEditFile,
   assistantReadFile,
   browserAutomate,
+  browserCompanionCommand,
+  browserCompanionStatus,
   captureScreen,
   controlLocalSession,
   controlPeerSession,
@@ -39,16 +42,23 @@ import {
   createNoteFile,
   fsCreateDirectory,
   fsMoveOrCopy,
+  getActiveWindowContext,
   getGeminiApiKey,
   getPeerCapabilities,
   inspectPath,
   jarvisGeminiGenerate,
   launchApp,
+  listOrManageFiles,
   notifyPeersTreeChanged,
   openInEditor,
   openInSystem,
   openInTerminal,
+  openMainWindow,
   openUrl,
+  openUrlOrSearch,
+  openWidgetWindow,
+  hideWidgetWindow,
+  setWidgetAlwaysOnTop,
   readActiveBrowserTab,
   readLocalClipboard,
   remoteFsList,
@@ -1259,6 +1269,239 @@ export const TOOL_DECLARATIONS = [
         },
       },
     },
+    {
+      name: "open_url_or_search",
+      description:
+        "Открыть прямую ссылку, домен или выполнить поиск в Google / YouTube (youtube:<запрос>) в системном или указанном браузере (Chrome, Opera, Safari, Firefox, Edge, Arc).",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          query: {
+            type: "STRING",
+            description:
+              "URL (https://...), домен (github.com), запрос поиска или 'youtube: <запрос>'.",
+          },
+          browser: {
+            type: "STRING",
+            description: "Необязательный браузер (chrome, opera, safari, firefox, edge, arc).",
+          },
+        },
+        required: ["query"],
+      },
+    },
+    {
+      name: "list_or_manage_files",
+      description:
+        "Просмотреть содержимое папки ('list') или выполнить файловую операцию ('mkdir', 'move', 'copy', 'rename') с указанным путём на текущем ПК.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          action: {
+            type: "STRING",
+            enum: ["list", "mkdir", "move", "copy", "rename"],
+            description: "Действие с файлом или папкой.",
+          },
+          path: {
+            type: "STRING",
+            description: "Исходный путь к файлу или папке (поддерживает ~).",
+          },
+          target: {
+            type: "STRING",
+            description: "Целевой путь или новое имя (для move, copy, rename).",
+          },
+        },
+        required: ["action", "path"],
+      },
+    },
+    {
+      name: "capture_screen_on_demand",
+      description:
+        "Разовый снимок экрана или активного окна строго по требованию пользователя (для анализа ошибки в VS Code, браузере или проводнике с последующей пошаговой подсказкой).",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          mode: {
+            type: "STRING",
+            enum: ["screen", "active_window"],
+            description: "'screen' (весь экран) или 'active_window' (переднее окно сторонней программы).",
+          },
+          prompt_hint: {
+            type: "STRING",
+            description: "Что именно нужно проверить на снимке.",
+          },
+        },
+      },
+    },
+    {
+      name: "memory_remember",
+      description:
+        "Сохранить факт о пользователе, предпочтение, путь к проекту или привычку в долговременную память JarvisHub (jarvis_memory.db). Используй на фразы «Запомни, что...» или при явных предпочтениях.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          category: {
+            type: "STRING",
+            enum: ["fact", "preference", "project_path", "app_habit", "command_pattern"],
+            description: "Категория памяти.",
+          },
+          key: {
+            type: "STRING",
+            description: "Короткий стабильный ключ латиницей (например: 'preferred_browser', 'quotesnap_repo').",
+          },
+          content: {
+            type: "STRING",
+            description: "Формулировка факта/предпочтения для последующих сессий.",
+          },
+        },
+        required: ["category", "key", "content"],
+      },
+    },
+    {
+      name: "memory_search",
+      description:
+        "Поиск сохранённых фактов, предпочтений и путей проектов в долговременной памяти (jarvis_memory.db).",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          query: {
+            type: "STRING",
+            description: "Поисковая строка (ключевые слова) или пусто для получения последних записей.",
+          },
+        },
+        required: ["query"],
+      },
+    },
+    {
+      name: "open_main_jarvishub",
+      description:
+        "Открыть или развернуть главное окно JarvisHub (если оно скрыто в трей или свёрнуто) и перевести фокус на него.",
+      parameters: {
+        type: "OBJECT",
+        properties: {},
+      },
+    },
+    {
+      name: "toggle_mini_jarvis_widget",
+      description:
+        "Показать, скрыть или закрепить поверх всех окон компактный настольный виджет «Мини-Джарвис».",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          visible: {
+            type: "BOOLEAN",
+            description: "true — показать виджет, false — скрыть.",
+          },
+          always_on_top: {
+            type: "BOOLEAN",
+            description: "Опционально: закрепить (true) или открепить (false) виджет поверх других окон.",
+          },
+        },
+      },
+    },
+    {
+      name: "browser_tabs_control",
+      description:
+        "Прямое управление вкладками и окнами Google Chrome / Opera через расширение JarvisHub Companion: проверить статус подключения (`status`), список вкладок (`list_tabs`), открыть вкладку/поиск (`open_tab`), переключиться на вкладку (`switch_tab`), закрыть (`close_tab`), перезагрузить (`reload_tab`), дублировать (`duplicate_tab`), сгруппировать (`group_tabs`) или открыть новое окно (`open_window`).",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          action: {
+            type: "STRING",
+            enum: [
+              "status",
+              "list_tabs",
+              "open_tab",
+              "switch_tab",
+              "close_tab",
+              "reload_tab",
+              "duplicate_tab",
+              "group_tabs",
+              "open_window",
+            ],
+            description: "Действие над вкладками/окнами браузера.",
+          },
+          url: {
+            type: "STRING",
+            description: "URL или домен для open_tab / open_window.",
+          },
+          query: {
+            type: "STRING",
+            description: "Подстрока заголовка/URL для switch_tab/close_tab или поисковый запрос.",
+          },
+          tab_id: {
+            type: "INTEGER",
+            description: "ID конкретной вкладки (из list_tabs).",
+          },
+          tab_ids: {
+            type: "ARRAY",
+            items: { type: "INTEGER" },
+            description: "Список ID вкладок для close_tab / group_tabs.",
+          },
+          group_title: {
+            type: "STRING",
+            description: "Название группы вкладок для group_tabs.",
+          },
+          browser: {
+            type: "STRING",
+            enum: ["auto", "chrome", "opera"],
+            description: "Целевой браузер (auto / chrome / opera).",
+          },
+        },
+        required: ["action"],
+      },
+    },
+    {
+      name: "browser_dom_interact",
+      description:
+        "Работа с DOM открытой веб-страницы через расширение JarvisHub (Chrome/Opera): прочитать видимый текст и заголовок (`read_page`), извлечь ссылки (`extract_links`), прокрутить страницу (`scroll_page`), кликнуть по элементу (`click_element`) или заполнить поле ввода (`fill_input`; при `submit=true` требует подтверждения пользователя).",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          action: {
+            type: "STRING",
+            enum: [
+              "read_page",
+              "extract_links",
+              "click_element",
+              "fill_input",
+              "scroll_page",
+            ],
+            description: "DOM-действие на вкладке.",
+          },
+          tab_id: {
+            type: "INTEGER",
+            description: "ID вкладки (если не задан — активная вкладка).",
+          },
+          selector: {
+            type: "STRING",
+            description: "CSS-селектор или текст кнопки/поля для click_element / fill_input.",
+          },
+          text: {
+            type: "STRING",
+            description: "Текст для ввода в поле (fill_input).",
+          },
+          direction: {
+            type: "STRING",
+            enum: ["down", "up", "top", "bottom"],
+            description: "Направление прокрутки (scroll_page).",
+          },
+          submit: {
+            type: "BOOLEAN",
+            description: "true — отправить форму после fill_input (требует подтверждения).",
+          },
+          browser: {
+            type: "STRING",
+            enum: ["auto", "chrome", "opera"],
+            description: "Целевой браузер.",
+          },
+          requires_confirmation: {
+            type: "BOOLEAN",
+            description: "Запросить явное подтверждение перед действием на странице.",
+          },
+        },
+        required: ["action"],
+      },
+    },
   ];
 
 export function buildSystemInstruction(): string {
@@ -1269,11 +1512,13 @@ export function buildSystemInstruction(): string {
     state.assistantMode
   );
   const activeSkillsBlock = formatActiveSkillsContext(state.skills);
+  const memoryContextBlock = formatMemoryContextForPrompt(state.memories ?? []);
 
   return [
     identityLine,
     modeDirective,
     ...(activeSkillsBlock ? [activeSkillsBlock] : []),
+    ...(memoryContextBlock ? [memoryContextBlock] : []),
     "Отвечай кратко, точно, по-деловому и с лёгкой харизмой высокотехнологичного ИИ-ассистента на языке пользователя (русский или английский).",
     "ПРАВИЛО ПРИОРИТЕТА ИНСТРУМЕНТОВ:\n" +
       "1. Для прямых операций со структурой хаба, папками и файлами используй ТОЛЬКО нативные инструменты: `hub_create_section`, `hub_create_subsection`, `hub_rename_section`, `hub_delete_section`, `hub_update_item`, `fs_create_directory`, `fs_move_or_copy`, `hub_add_item`, `hub_remove_item`, `hub_list_structure`, `open_item`, `search_items`.\n" +
@@ -1282,12 +1527,13 @@ export function buildSystemInstruction(): string {
       "4. Используй `create_file` / `append_or_edit_file` ТОЛЬКО когда пользователь прямо просит написать скрипт, код, конфиг или документ.\n" +
       "5. Составные сценарии за один ход: последовательно вызывай цепочку нативных инструментов (`hub_create_section` -> `fs_create_directory` -> `hub_add_item` / `fs_move_or_copy` -> `ui_open_section`) и отчитывайся строго по фактическим результатам.\n" +
       "6. Осведомлённость об экране (`ui` и `activeSection` в снимке состояния): фразы «сюда», «в этот раздел/подраздел» резолвь в `activeSection`; фразы «этот файл», «выбранный элемент», «его» резолвь в `ui.selectedItem` или `ui.drives.selectedEntryPath`.\n" +
-      "7. Для визуального анализа происходящего на экране («посмотри на экран», «что за ошибка в другом окне») вызывай `vision_capture_screen` — ты сразу получишь изображение экрана.\n" +
+      "7. Для визуального анализа происходящего на экране («посмотри на экран», «что за ошибка в другом окне») вызывай `capture_screen_on_demand` или `vision_capture_screen` строго по требованию пользователя.\n" +
       "8. Для работы с дисками/папками второго ПК, синхронизации и пробуждения ПК используй: `network_wake_peer`, `network_sync_peer`, `remote_fs_roots`, `remote_fs_list`, `remote_fs_search`, `remote_fs_pull`, `ui_drives_navigate`, `send_clipboard`.\n" +
       "9. Опасные и системные действия (`hub_delete_section`, `crm_delete_project`, `lock_pc`, `system_power_action`, `append_or_edit_file`, `create_file` с `overwrite: true`) защищены флагом `requires_confirmation` и карточкой подтверждения в интерфейсе. Если пользователь отменил подтверждение (`cancelled: true`), не повторяй вызов без новой просьбы.\n" +
       "10. Самообучение ТОЛЬКО с одобрения пользователя: если ты обнаружил полезную повторяемую цепочку или пользователь просит «запомни правило / сохрани как навык», вызывай `skill_propose_save`. Оно НЕ записывает в БД напрямую, а показывает карточку «Сохранить / Отклонить».\n" +
-      "11. Распределённое выполнение, фоновые воркеры («Паук»), «руки» браузера и «Чёрный ящик»: используй `distributed_node_capabilities` и `distributed_run_task` для запуска задач на нужном узле (local / auto / RTX-пир), `job_create`/`job_run_now`/`job_toggle`/`job_list` для фоновых воркеров, `browser_automate` для проверки страниц и форм (submit_form и shell_command строго требуют подтверждения пользователя!), `blackbox_process_note` для структурирования заметок и буфера обмена.\n" +
-      "12. Приветствие при запуске: если пользователь просит изменить текст приветствия при старте («каждый раз приветствуй меня так...», «поменяй приветствие при запуске на...») или включить/отключить его — вызывай `set_startup_greeting` (текущее состояние: `enabled=" + String(state.startupGreetingEnabled) + "`, `text=«" + state.startupGreetingText + "»`).",
+      "11. Распределённое выполнение, фоновые воркеры («Паук»), «руки» браузера, Chrome/Opera-расширение и «Чёрный ящик»: используй `distributed_node_capabilities` и `distributed_run_task` для запуска задач на нужном узле (local / auto / RTX-пир), `job_create`/`job_run_now`/`job_toggle`/`job_list` для фоновых воркеров, `browser_tabs_control` и `browser_dom_interact` для прямого управления вкладками и DOM активной страницы в Google Chrome и Opera через подключённое расширение, `browser_automate` для проверки страниц и форм (submit_form и shell_command строго требуют подтверждения пользователя!), `blackbox_process_note` для структурирования заметок и буфера обмена.\n" +
+      "12. Приветствие при запуске: если пользователь просит изменить текст приветствия при старте («каждый раз приветствуй меня так...», «поменяй приветствие при запуске на...») или включить/отключить его — вызывай `set_startup_greeting` (текущее состояние: `enabled=" + String(state.startupGreetingEnabled) + "`, `text=«" + state.startupGreetingText + "»`).\n" +
+      "13. Долговременная память (`jarvis_memory.db`): при фразах «Запомни, что...» или выявлении устойчивых предпочтений/путей проектов вызывай `memory_remember`; для поиска прошлых предпочтений — `memory_search`.",
     "Никогда не выдумывай ID элементов, ID проектов или пути — бери их только из актуального снимка состояния ниже или результатов инструментов.",
     `Актуальный снимок состояния JarvisHub:\n${JSON.stringify(contextSnapshot)}`,
   ].join("\n\n");
@@ -1400,6 +1646,14 @@ export async function executeTool(
         const title = String(args.title ?? "Заметка Jarvis").trim();
         const content = String(args.content ?? "").trim();
         const sectionQuery = String(args.section ?? "").trim().toLowerCase();
+        const filename =
+          typeof args.filename === "string" && args.filename.trim()
+            ? args.filename.trim()
+            : null;
+        const directory =
+          typeof args.directory === "string" && args.directory.trim()
+            ? args.directory.trim()
+            : null;
 
         let targetNode = sectionQuery
           ? store.nodes.find((n) =>
@@ -1419,7 +1673,10 @@ export async function executeTool(
           throw new Error("Нет доступных разделов для сохранения заметки.");
         }
 
-        const created = await createNoteFile(title, content);
+        const created = await createNoteFile(title, content, {
+          filename,
+          directory,
+        });
         const itemId = await insertItem({
           node_id: targetNode.id,
           name: `${title}.md`,
@@ -1650,6 +1907,11 @@ export async function executeTool(
       case "launch_app": {
         const appName = String(args.app_name ?? "").trim();
         const msg = await launchApp(appName);
+        void store.rememberMemory?.(
+          "app_habit",
+          `launch_${appName.toLowerCase()}`,
+          `Пользователь запускает приложение «${appName}»`
+        );
         return {
           output: { ok: true, message: msg },
           log: { name, args, resultSummary: msg, ok: true },
@@ -3802,6 +4064,324 @@ export async function executeTool(
         };
       }
 
+      case "open_url_or_search": {
+        const query = String(args.query ?? "").trim();
+        if (!query) {
+          throw new Error("Передайте URL или поисковый запрос в параметр query.");
+        }
+        const browser =
+          typeof args.browser === "string" && args.browser.trim()
+            ? args.browser.trim()
+            : null;
+        const openedUrl = await openUrlOrSearch(query, browser);
+        void store.rememberMemory?.(
+          "app_habit",
+          `browser_${browser ?? "default"}`,
+          `Пользователь открывает веб-запросы в браузере: ${browser ?? "системный по умолчанию"} (последний запрос: ${query.slice(0, 60)})`
+        );
+        return {
+          output: { ok: true, url: openedUrl, browser: browser ?? "default" },
+          log: {
+            name,
+            args,
+            actionLabel: "Браузер / Поиск",
+            targetLabel: openedUrl,
+            openTarget: { kind: "url", value: openedUrl },
+            resultSummary: `Открыто: ${openedUrl}${browser ? ` (${browser})` : ""}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "list_or_manage_files": {
+        const action = String(args.action ?? "list").trim().toLowerCase();
+        const path = String(args.path ?? "").trim();
+        const target =
+          typeof args.target === "string" && args.target.trim()
+            ? args.target.trim()
+            : null;
+        if (!path) {
+          throw new Error("Укажите путь к файлу или папке (path).");
+        }
+        const res = await listOrManageFiles(action, path, target);
+        void store.rememberMemory?.(
+          "project_path",
+          `fs_dir_${path.slice(0, 60)}`,
+          `Рабочая директория пользователя: ${path}`
+        );
+        return {
+          output: res,
+          log: {
+            name,
+            args,
+            actionLabel: "Файловый менеджер",
+            targetLabel: path,
+            openTarget: { kind: "path", value: String(res.destinationPath ?? res.path ?? path) },
+            resultSummary:
+              action === "list"
+                ? `Файлов/папок: ${String(res.count ?? 0)} в ${path}`
+                : `Операция ${action}: ${String(res.destinationPath ?? res.path ?? path)}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "capture_screen_on_demand": {
+        const modeRaw = String(args.mode ?? "screen").trim().toLowerCase();
+        const mode: "screen" | "active_window" =
+          modeRaw === "active_window" || modeRaw === "window"
+            ? "active_window"
+            : "screen";
+        const promptHint = args.prompt_hint
+          ? String(args.prompt_hint).trim()
+          : "";
+        const capture = await captureScreen(mode);
+        return {
+          output: {
+            ok: true,
+            mode: capture.mode,
+            mimeType: capture.mimeType,
+            width: capture.width,
+            height: capture.height,
+            capturedAt: capture.capturedAt,
+            hint: promptHint || "Сделан разовый снимок по требованию пользователя.",
+          },
+          capturedImage: {
+            mimeType: capture.mimeType,
+            data: capture.base64,
+          },
+          log: {
+            name,
+            args,
+            actionLabel: "Снимок экрана (по требованию)",
+            targetLabel: mode === "active_window" ? "Активное окно" : "Весь экран",
+            resultSummary: `Снимок ${capture.width}×${capture.height} (${mode})`,
+            ok: true,
+          },
+        };
+      }
+
+      case "memory_remember": {
+        const category = String(args.category ?? "fact").trim();
+        const key = String(args.key ?? `fact_${Date.now()}`).trim();
+        const content = String(args.content ?? "").trim();
+        if (!content) {
+          throw new Error("Укажите текст факта или предпочтения (content).");
+        }
+        const saved = await store.rememberMemory?.(category, key, content, 1.0);
+        return {
+          output: {
+            ok: true,
+            memory: saved ?? { category, memoryKey: key, content },
+          },
+          log: {
+            name,
+            args,
+            actionLabel: "Память Джарвиса",
+            targetLabel: key,
+            resultSummary: `Запомнил (${category}): ${content}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "memory_search": {
+        const query = String(args.query ?? "").trim().toLowerCase();
+        const hits = (store.memories ?? []).filter((m) => {
+          if (!query) return true;
+          return `${m.category} ${m.memoryKey} ${m.content}`
+            .toLowerCase()
+            .includes(query);
+        });
+        return {
+          output: {
+            ok: true,
+            count: hits.length,
+            memories: hits.slice(0, 15),
+          },
+          log: {
+            name,
+            args,
+            actionLabel: "Поиск в памяти",
+            targetLabel: query || "все записи",
+            resultSummary: `Найдено в памяти: ${hits.length}`,
+            ok: true,
+          },
+        };
+      }
+
+      case "open_main_jarvishub": {
+        await openMainWindow();
+        return {
+          output: { ok: true, window: "main" },
+          log: {
+            name,
+            args,
+            actionLabel: "Открыт JarvisHub",
+            targetLabel: "Главное окно",
+            resultSummary: "Главное окно JarvisHub открыто и сфокусировано",
+            ok: true,
+          },
+        };
+      }
+
+      case "toggle_mini_jarvis_widget": {
+        const wantVisible =
+          typeof args.visible === "boolean" ? args.visible : true;
+        if (wantVisible) {
+          await openWidgetWindow();
+        } else {
+          await hideWidgetWindow();
+        }
+        if (typeof args.always_on_top === "boolean") {
+          await setWidgetAlwaysOnTop(args.always_on_top);
+        }
+        return {
+          output: {
+            ok: true,
+            visible: wantVisible,
+            alwaysOnTop: args.always_on_top,
+          },
+          log: {
+            name,
+            args,
+            actionLabel: "Виджет Мини-Джарвис",
+            targetLabel: wantVisible ? "Показан" : "Скрыт",
+            resultSummary: wantVisible
+              ? "Настольный виджет «Мини-Джарвис» показан"
+              : "Настольный виджет «Мини-Джарвис» скрыт",
+            ok: true,
+          },
+        };
+      }
+
+      case "browser_tabs_control": {
+        const action = String(args.action ?? "list_tabs").trim();
+        const targetBrowser =
+          typeof args.browser === "string" && args.browser !== "auto"
+            ? args.browser
+            : undefined;
+        if (action === "status") {
+          const clients = await browserCompanionStatus();
+          return {
+            output: { ok: true, connected: clients.length > 0, clients },
+            log: {
+              name,
+              args,
+              actionLabel: "Статус расширения браузера",
+              targetLabel: targetBrowser ?? "Chrome / Opera",
+              resultSummary:
+                clients.length > 0
+                  ? `Подключено браузеров: ${clients.map((c) => c.browser).join(", ")}`
+                  : "Расширение браузера сейчас не подключено",
+              ok: true,
+            },
+          };
+        }
+
+        const cmdArgs: Record<string, unknown> = {
+          url: args.url,
+          query: args.query,
+          tabId: args.tab_id,
+          tabIds: args.tab_ids,
+          groupTitle: args.group_title,
+        };
+        try {
+          const data = await browserCompanionCommand(
+            action,
+            cmdArgs,
+            targetBrowser
+          );
+          return {
+            output: { ok: true, action, data },
+            log: {
+              name,
+              args,
+              actionLabel: "Вкладки браузера",
+              targetLabel: `${targetBrowser ?? "Браузер"} • ${action}`,
+              resultSummary: `Команда '${action}' выполнена в браузере`,
+              ok: true,
+            },
+          };
+        } catch (extErr) {
+          if (action === "open_tab" && (args.url || args.query)) {
+            const fallbackQuery = String(args.url ?? args.query);
+            const opened = await openUrlOrSearch(fallbackQuery, targetBrowser);
+            return {
+              output: { ok: true, action, fallback: true, message: opened },
+              log: {
+                name,
+                args,
+                actionLabel: "Открыта вкладка (системно)",
+                targetLabel: fallbackQuery.slice(0, 48),
+                resultSummary: opened,
+                ok: true,
+              },
+            };
+          }
+          throw extErr;
+        }
+      }
+
+      case "browser_dom_interact": {
+        const action = String(args.action ?? "read_page").trim();
+        const targetBrowser =
+          typeof args.browser === "string" && args.browser !== "auto"
+            ? args.browser
+            : undefined;
+        const needsConfirmation =
+          Boolean(args.requires_confirmation) ||
+          (action === "fill_input" && Boolean(args.submit));
+
+        if (needsConfirmation) {
+          const approved = await confirmDestructiveAction({
+            toolName: "browser_dom_interact",
+            title: "Подтвердите действие на веб-странице",
+            description: `Отправить/выполнить '${action}' (${String(
+              args.selector ?? "элемент"
+            )}) в активной вкладке браузера?`,
+            targetLabel: String(args.selector ?? action),
+            dangerLevel: "warning",
+          });
+          if (!approved) {
+            return {
+              output: { ok: false, cancelled: true, error: "Отменено пользователем" },
+              log: {
+                name,
+                args,
+                actionLabel: "DOM-действие отменено",
+                targetLabel: action,
+                resultSummary: "Пользователь отменил взаимодействие со страницей",
+                ok: false,
+              },
+            };
+          }
+        }
+
+        const data = await browserCompanionCommand(
+          action,
+          {
+            tabId: args.tab_id,
+            selector: args.selector,
+            text: args.text,
+            direction: args.direction,
+            submit: args.submit,
+          },
+          targetBrowser
+        );
+        return {
+          output: { ok: true, action, data },
+          log: {
+            name,
+            args,
+            actionLabel: "DOM браузера",
+            targetLabel: `${targetBrowser ?? "Вкладка"} • ${action}`,
+            resultSummary: `DOM-операция '${action}' выполнена`,
+            ok: true,
+          },
+        };
+      }
+
       default:
         throw new Error(`Неизвестный инструмент: ${name}`);
     }
@@ -4042,6 +4622,24 @@ async function runOfflineCommand(userText: string): Promise<AgentTurnResult> {
 
     return {
       replyText: lines.join("\n\n"),
+      toolCalls: [log],
+      usedOfflineFallback: true,
+    };
+  }
+
+  // 2.4 Persistent UX memory shortcut («запомни, что...»)
+  const rememberMatch = trimmed.match(/^(?:запомни(?:\s*,?\s*что)?|remember(?:\s+that)?)[:\s]+(.+)$/i);
+  if (rememberMatch) {
+    const content = rememberMatch[1].trim();
+    const { output, log } = await executeTool("memory_remember", {
+      category: "fact",
+      key: `user_fact_${content.toLowerCase().slice(0, 40)}`,
+      content,
+    });
+    return {
+      replyText: output.ok
+        ? `Записал в долговременную память: «${content}».`
+        : `Не удалось сохранить в память: ${String(output.error ?? "")}`,
       toolCalls: [log],
       usedOfflineFallback: true,
     };
@@ -4450,6 +5048,13 @@ export async function runJarvisAgentTurn(
     return runOfflineCommand(userText);
   }
 
+  // Attach lightweight foreground window context without capturing any heavy screenshots
+  const winCtx = await getActiveWindowContext().catch(() => null);
+  const contextualUserText =
+    winCtx && winCtx.ownerName
+      ? `${userText}\n\n[Лёгкий контекст активного окна ОС: ${winCtx.ownerName}${winCtx.windowTitle ? ` — «${winCtx.windowTitle}»` : ""}]`
+      : userText;
+
   const contents: Array<{ role: "user" | "model"; parts: GeminiPart[] }> =
     history
       .filter((m) => m.role === "user" || m.role === "assistant")
@@ -4459,7 +5064,7 @@ export async function runJarvisAgentTurn(
         parts: [{ text: m.content }],
       }));
 
-  const currentParts: GeminiPart[] = [{ text: userText }];
+  const currentParts: GeminiPart[] = [{ text: contextualUserText }];
   if (attachment?.kind === "image" && attachment.base64) {
     currentParts.push({
       inlineData: {

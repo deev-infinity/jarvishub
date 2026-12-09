@@ -6,10 +6,14 @@ import {
   FolderOpen,
   Globe,
   HardDriveUpload,
+  KeyRound,
   Plus,
   QrCode,
+  RefreshCw,
+  Send,
   Shield,
   ShieldAlert,
+  Smartphone,
   Trash2,
   Wifi,
   X,
@@ -19,10 +23,11 @@ import {
   copyToClipboard,
   createAccessProfile,
   deleteAccessProfile,
+  listMobileDrops,
   toggleAccessProfile,
 } from "../services/tauri";
 import { useJarvisStore } from "../store/useJarvisStore";
-import type { AccessProfile } from "../types";
+import type { AccessProfile, MobileDropItem } from "../types";
 
 export function MobileAccessModal({ onClose }: { onClose: () => void }) {
   const {
@@ -31,12 +36,15 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
     nodes,
     accessProfiles,
     refreshAccessProfiles,
+    regenerateMobileAccessPin,
+    pushFilesToMobile,
     pushToast,
   } = useJarvisStore();
 
   const [urlMode, setUrlMode] = useState<"lan" | "external">("lan");
   const [externalUrl, setExternalUrl] = useState("");
   const [selectedProfileId, setSelectedProfileId] = useState<number | null>(null);
+  const [mobileDrops, setMobileDrops] = useState<MobileDropItem[]>([]);
 
   const [newName, setNewName] = useState("");
   const [newRole, setNewRole] = useState<"guest" | "backup" | "admin">("guest");
@@ -49,6 +57,9 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
     void getSetting("mobile_external_base_url").then((val) => {
       if (val) setExternalUrl(val);
     });
+    void listMobileDrops()
+      .then((list) => setMobileDrops(list))
+      .catch(() => {});
   }, [refreshAccessProfiles]);
 
   useEffect(() => {
@@ -79,15 +90,41 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
     accessProfiles[0] ??
     null;
 
+  const mobilePin = networkSettings?.mobilePin ?? "";
   const qrParams = new URLSearchParams();
   if (selectedProfile) {
     qrParams.set("token", selectedProfile.token);
+    if (selectedProfile.role === "admin" && mobilePin) {
+      qrParams.set("pin", mobilePin);
+    }
   }
   qrParams.set("lan", lanBaseUrl);
   if (cleanExternal) {
     qrParams.set("ext", cleanExternal);
   }
   const qrLink = `${effectiveBaseUrl}/mobile?${qrParams.toString()}`;
+
+  const handlePushFilesToPhone = async () => {
+    try {
+      const picked = await openDialog({
+        multiple: true,
+        directory: false,
+        title: "Выберите файл(ы) для отправки на iPhone / iPad",
+      });
+      if (!picked) return;
+      const paths = Array.isArray(picked) ? picked : [picked];
+      if (paths.length === 0) return;
+      await pushFilesToMobile(paths);
+      const updated = await listMobileDrops().catch(() => []);
+      setMobileDrops(updated);
+    } catch (err) {
+      pushToast({
+        type: "error",
+        title: "Не удалось отправить файл на телефон",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
 
   const toggleNodeSelection = (id: number) => {
     setSelectedNodeIds((prev) =>
@@ -396,6 +433,68 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
           {/* Right: QR Preview + Dual-URL Base Switch */}
           <div className="lg:col-span-5 flex flex-col items-center justify-between rounded-xl bg-[#0B0D10] border border-[#1F2430] p-4 space-y-4">
             <div className="w-full space-y-2.5">
+              {/* LAN IP + 6-digit Pairing PIN */}
+              <div className="rounded-lg bg-[#12151C] border border-[#1F2430] p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-sky-400 truncate">
+                    <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Адрес и PIN для iPhone / iPad</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                    :{networkSettings?.serverPort ?? 47821}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 bg-[#0B0D10] border border-[#1F2430] rounded px-2 py-1 min-w-0">
+                  <span className="text-[11px] font-mono text-slate-200 truncate">
+                    {lanBaseUrl}/mobile
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void copyToClipboard(`${lanBaseUrl}/mobile`).then(() =>
+                        pushToast({ type: "success", title: "LAN-адрес скопирован" })
+                      );
+                    }}
+                    title="Копировать адрес"
+                    className="text-slate-400 hover:text-sky-300 shrink-0"
+                  >
+                    <Copy className="w-3 h-3" />
+                  </button>
+                </div>
+                <div className="flex items-center justify-between gap-2 bg-[#0B0D10] border border-[#1F2430] rounded px-2 py-1">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-400">
+                    <KeyRound className="w-3 h-3 text-amber-400 shrink-0" />
+                    PIN спаривания:
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-sm font-mono font-bold tracking-widest text-amber-300">
+                      {mobilePin || "------"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!mobilePin) return;
+                        void copyToClipboard(mobilePin).then(() =>
+                          pushToast({ type: "success", title: "PIN скопирован" })
+                        );
+                      }}
+                      title="Копировать PIN"
+                      className="p-1 rounded hover:bg-[#171B24] text-slate-400 hover:text-amber-300"
+                    >
+                      <Copy className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void regenerateMobileAccessPin()}
+                      title="Сгенерировать новый 6-значный PIN"
+                      className="p-1 rounded hover:bg-[#171B24] text-slate-400 hover:text-sky-300"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
               <span className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                 Стартовый URL для QR-кода
               </span>
@@ -475,6 +574,22 @@ export function MobileAccessModal({ onClose }: { onClose: () => void }) {
                 <Copy className="w-3.5 h-3.5" />
                 Копировать ссылку для Safari
               </button>
+
+              <div className="pt-2 border-t border-[#1F2430] space-y-1.5 text-left">
+                <button
+                  type="button"
+                  onClick={() => void handlePushFilesToPhone()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 transition-colors"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  Отправить файл на телефон (PWA)
+                </button>
+                {mobileDrops.length > 0 && (
+                  <div className="text-[10px] text-slate-400 truncate">
+                    В очереди на телефон: {mobileDrops.length} (последний: {mobileDrops[0].name})
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>

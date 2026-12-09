@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BookOpen,
@@ -22,6 +23,7 @@ import {
   PanelRightOpen,
   Paperclip,
   Pencil,
+  PictureInPicture2,
   Radio,
   RefreshCw,
   Send,
@@ -44,13 +46,16 @@ import {
   writeCoreSplitHeight,
 } from "../../services/jarvisThreads";
 import {
+  claimAudioFocus,
   copyToClipboard,
   getGeminiApiKey,
   pickChatAttachmentFile,
   readActiveBrowserTab,
   readChatAttachment,
   readLocalClipboard,
+  toggleWidgetWindow,
 } from "../../services/tauri";
+import { matchesWidgetToggleShortcut } from "../../services/widgetConfig";
 import { useJarvisStore } from "../../store/useJarvisStore";
 import type { AssistantPersonaMode, JarvisCoreState } from "../../types";
 import { JarvisCore } from "./JarvisCore";
@@ -79,6 +84,7 @@ export function JarvisPanel() {
     jarvisThreads,
     activeThreadId,
     jarvisPanelMode,
+    rightPanelWidth,
     jarvisThinking,
     jarvisLiveVoice,
     assistantName,
@@ -94,6 +100,8 @@ export function JarvisPanel() {
     liveAutoStart,
     startupGreetingEnabled,
     startupGreetingText,
+    audioFocusOwner,
+    widgetToggleShortcut,
     isInitialized,
     pendingActionConfirmation,
     pendingSkillProposal,
@@ -201,9 +209,12 @@ export function JarvisPanel() {
     },
   });
 
+  const hasAudioFocus = audioFocusOwner === "main";
+
   const wakeWord = useWakeWord({
     enabled: wakeWordEnabled,
     paused:
+      !hasAudioFocus ||
       !isInitialized ||
       !startupCheckDone ||
       live.isActive ||
@@ -212,6 +223,7 @@ export function JarvisPanel() {
     phrase: wakeWordPhrase,
     assistantName,
     onDetected: (commandTail, matchedPhrase) => {
+      if (!hasAudioFocus) return;
       if (jarvisPanelMode === "collapsed") {
         setJarvisPanelMode("dock");
       }
@@ -222,6 +234,12 @@ export function JarvisPanel() {
       });
     },
   });
+
+  useEffect(() => {
+    if (!hasAudioFocus && live.isActive) {
+      live.stopSession();
+    }
+  }, [hasAudioFocus, live]);
 
   useEffect(() => {
     if (!isInitialized || startupGreetedRef.current) return;
@@ -238,7 +256,7 @@ export function JarvisPanel() {
         setSessionWakeWordEnabled(true);
       }
       setStartupCheckDone(true);
-      if (key && !live.isActive) {
+      if (key && !live.isActive && useJarvisStore.getState().audioFocusOwner === "main") {
         void live.startSession({
           greetOnStart: true,
           startupGreetingText,
@@ -342,12 +360,43 @@ export function JarvisPanel() {
     live.liveTools,
   ]);
 
-  // Global shortcuts: Cmd/Ctrl+Shift+J -> Toggle wake-word standby, Cmd/Ctrl+Shift+E -> Vision screen capture, Cmd/Ctrl+Shift+M -> Hands-Free Voice, Cmd/Ctrl+J -> Fullscreen HUD
+  // Tray Menu / Global Wake-Word Toggle Event ("jarvis-toggle-wake")
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      try {
+        unlisten = await listen("jarvis-toggle-wake", () => {
+          const nextEnabled = !useJarvisStore.getState().wakeWordEnabled;
+          setSessionWakeWordEnabled(nextEnabled);
+          pushToast({
+            type: "info",
+            title: nextEnabled ? "Слушать: ВКЛ" : "Микрофон выкл (сессия)",
+            description: nextEnabled
+              ? `Ожидаю «${wakeWordPhrase}» (⌘⇧J / Ctrl+Shift+J)`
+              : "Прослушивание отключено в текущей сессии",
+          });
+        });
+      } catch {
+        // ignore outside Tauri
+      }
+    })();
+    return () => {
+      unlisten?.();
+    };
+  }, [pushToast, setSessionWakeWordEnabled, wakeWordPhrase]);
+
+  // Global shortcuts: Widget shortcut (configurable), Cmd/Ctrl+Shift+J -> wake-word, Cmd/Ctrl+Shift+E -> Vision, Cmd/Ctrl+Shift+M -> Voice, Cmd/Ctrl+J -> Fullscreen HUD
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "j") {
+      if (matchesWidgetToggleShortcut(e, widgetToggleShortcut)) {
+        e.preventDefault();
+        void toggleWidgetWindow();
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "j") {
         e.preventDefault();
         const nextEnabled = !wakeWordEnabled;
+        if (nextEnabled) {
+          void claimAudioFocus("main");
+        }
         setSessionWakeWordEnabled(nextEnabled);
         pushToast({
           type: "info",
@@ -365,6 +414,7 @@ export function JarvisPanel() {
         });
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
+        void claimAudioFocus("main");
         if (jarvisPanelMode === "collapsed") {
           setJarvisPanelMode("dock");
         }
@@ -388,6 +438,7 @@ export function JarvisPanel() {
     toggleJarvisFullscreen,
     wakeWordEnabled,
     wakeWordPhrase,
+    widgetToggleShortcut,
   ]);
 
   const handleBriefingTrigger = useCallback(() => {
@@ -517,7 +568,10 @@ export function JarvisPanel() {
 
         <button
           type="button"
-          onClick={live.toggleSession}
+          onClick={() => {
+            void claimAudioFocus("main");
+            live.toggleSession();
+          }}
           title={
             live.isActive
               ? "Завершить Gemini Live"
@@ -547,10 +601,13 @@ export function JarvisPanel() {
 
   const containerClass = isFullscreen
     ? "fixed inset-0 z-40 bg-[#0B0D10]/95 backdrop-blur-xl flex flex-col"
-    : "relative w-[368px] shrink-0 h-full bg-[#0E1116] border-l border-[#1F2430] flex flex-col";
+    : "relative shrink-0 h-full bg-[#0E1116] border-l border-[#1F2430] flex flex-col";
 
   return (
-    <aside className={containerClass}>
+    <aside
+      className={containerClass}
+      style={isFullscreen ? undefined : { width: `${rightPanelWidth}px` }}
+    >
       {/* Assistant Header */}
       <div className="px-3.5 py-2.5 border-b border-[#1F2430] flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -644,6 +701,15 @@ export function JarvisPanel() {
           >
             <Cpu className="w-3 h-3" />
             <span>{jobs.filter((j) => j.enabled).length}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void toggleWidgetWindow()}
+            title={`Открыть/скрыть виджет «Мини-Джарвис» (${widgetToggleShortcut})`}
+            className="p-1.5 rounded-md bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-cyan-300 hover:text-cyan-200 transition-colors"
+          >
+            <PictureInPicture2 className="w-3.5 h-3.5" />
           </button>
 
           <button
@@ -742,7 +808,10 @@ export function JarvisPanel() {
             activeToolName={activeToolName}
             isLiveActive={live.isActive}
             isCapturingScreen={visionCapturing}
-            onClick={live.toggleSession}
+            onClick={() => {
+              void claimAudioFocus("main");
+              live.toggleSession();
+            }}
             onCaptureScreen={() =>
               void captureVisionScreenshot("screen", {
                 openPanel: true,
@@ -760,7 +829,10 @@ export function JarvisPanel() {
               })
             }
             onBriefing={handleBriefingTrigger}
-            onToggleWakeWord={() => setSessionWakeWordEnabled(!wakeWordEnabled)}
+            onToggleWakeWord={() => {
+              if (!wakeWordEnabled) void claimAudioFocus("main");
+              setSessionWakeWordEnabled(!wakeWordEnabled);
+            }}
           />
 
           {!live.isActive && wakeWordEnabled && wakeWord.status === "unsupported" && (
@@ -1536,7 +1608,10 @@ export function JarvisPanel() {
           >
             <button
               type="button"
-              onClick={live.toggleSession}
+              onClick={() => {
+              void claimAudioFocus("main");
+              live.toggleSession();
+            }}
               title={
                 live.isActive
                   ? "Остановить Gemini Live и вернуться в текстовый режим"

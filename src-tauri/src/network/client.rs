@@ -22,7 +22,7 @@ use crate::system::wol::{parse_mac_address, send_magic_packet};
 use super::protocol::{
     compute_sha256_file, decode_header_value, encode_header_value, sanitize_relative_path,
     verify_sha256, ClipboardRequest, DeviceTreeResponse, DiscoveredPeer, FolderManifestResponse,
-    PingResponse, PullRequest, TransferProgressEvent, UploadAckResponse,
+    MobileDropItemDto, PingResponse, PullRequest, TransferProgressEvent, UploadAckResponse,
 };
 use super::rbac::generate_mobile_token;
 use super::remote_fs::{
@@ -68,6 +68,7 @@ pub struct NetworkSettingsDto {
     pub default_transfer_dir: String,
     pub server_port: u16,
     pub allowed_remote_roots: Vec<String>,
+    pub mobile_pin: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,12 +255,14 @@ pub async fn get_network_settings(
         .unwrap_or_else(|| default_transfer_dir().to_string_lossy().to_string());
 
     let allowed_remote_roots = load_or_init_allowed_remote_roots(&state.db_pool).await;
+    let mobile_pin = state.get_mobile_pin().await;
 
     Ok(NetworkSettingsDto {
         pairing_secret,
         default_transfer_dir: default_dir,
         server_port: state.port,
         allowed_remote_roots,
+        mobile_pin,
     })
 }
 
@@ -299,12 +302,14 @@ pub async fn update_network_settings(
         Some(roots) => save_allowed_remote_roots(&state.db_pool, &roots).await?,
         None => load_or_init_allowed_remote_roots(&state.db_pool).await,
     };
+    let mobile_pin = state.get_mobile_pin().await;
 
     Ok(NetworkSettingsDto {
         pairing_secret: clean_secret,
         default_transfer_dir: clean_dir,
         server_port: state.port,
         allowed_remote_roots: saved_roots,
+        mobile_pin,
     })
 }
 
@@ -847,6 +852,149 @@ pub async fn transfer_to_peer(
         files_transferred: files_total,
         total_bytes,
         target_dir,
+    })
+}
+
+/// Drops one or more local files/folders directly into a peer's `~/Downloads/JarvisDrop` folder over LAN/Tailscale.
+#[tauri::command]
+pub async fn drop_paths_to_peer(
+    state: State<'_, Arc<NetworkState>>,
+    peer_id: i64,
+    paths: Vec<String>,
+) -> Result<TransferResultDto, String> {
+    if paths.is_empty() {
+        return Err("Выберите хотя бы один файл или папку для отправки.".to_string());
+    }
+
+    let (ip, port, secret): (String, i64, String) = sqlx::query_as(
+        "SELECT last_ip, port, pairing_secret FROM peers WHERE id = ?1",
+    )
+    .bind(peer_id)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|_| "Устройство назначения не найдено".to_string())?;
+
+    let effective_secret = if secret.trim().is_empty() {
+        state.get_pairing_secret().await
+    } else {
+        secret
+    };
+
+    let sender_hostname = get_device_info()
+        .map(|d| d.hostname)
+        .unwrap_or_else(|_| "JarvisHub".to_string());
+
+    let mut files_to_send: Vec<(PathBuf, String, u64)> = Vec::new();
+    for raw_path in &paths {
+        let source = PathBuf::from(raw_path.trim());
+        if !source.exists() {
+            return Err(format!("Путь не найден: {}", raw_path));
+        }
+        let root_name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("drop")
+            .to_string();
+        if source.is_dir() {
+            for entry in WalkDir::new(&source).follow_links(false) {
+                let entry = entry.map_err(|e| format!("Ошибка обхода папки: {}", e))?;
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let abs = entry.path().to_path_buf();
+                let rel = abs
+                    .strip_prefix(&source)
+                    .map_err(|e| format!("Ошибка пути: {}", e))?;
+                let rel_str = Path::new(&root_name)
+                    .join(rel)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                files_to_send.push((abs, rel_str, size));
+            }
+        } else {
+            let size = std::fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
+            files_to_send.push((source, root_name, size));
+        }
+    }
+
+    if files_to_send.is_empty() {
+        return Err("В выбранных объектах нет файлов для передачи.".to_string());
+    }
+
+    let total_bytes: u64 = files_to_send.iter().map(|(_, _, sz)| *sz).sum();
+    let files_total = files_to_send.len();
+    let transfer_id = format!("drop-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0));
+    let started_at = Instant::now();
+    let mut bytes_transferred: u64 = 0;
+
+    let drop_url = format!("http://{}:{}/api/drop/upload", ip, port);
+    let client = http_client();
+
+    for (idx, (abs_path, rel_path, file_size)) in files_to_send.iter().enumerate() {
+        let (sha256, _) = compute_sha256_file(abs_path)?;
+        let file = tokio::fs::File::open(abs_path)
+            .await
+            .map_err(|e| format!("Не удалось открыть '{}': {}", abs_path.display(), e))?;
+        let stream = ReaderStream::new(file);
+        let body = reqwest::Body::wrap_stream(stream);
+
+        let resp = client
+            .post(&drop_url)
+            .header("x-jarvis-secret", &effective_secret)
+            .header("x-jarvis-drop", "1")
+            .header("x-jarvis-sender", encode_header_value(&sender_hostname))
+            .header("x-jarvis-relative-path", encode_header_value(rel_path))
+            .header("x-jarvis-sha256", &sha256)
+            .header("x-jarvis-size", file_size.to_string())
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка P2P File Drop '{}': {}", rel_path, e))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(format!("Удалённый ПК вернул HTTP {}: {}", status, err_text));
+        }
+
+        let _ack: UploadAckResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("Ошибка подтверждения приёма: {}", e))?;
+
+        bytes_transferred += *file_size;
+        let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+        let speed_mbps = (bytes_transferred as f64 / (1024.0 * 1024.0)) / elapsed;
+        let is_last = idx + 1 == files_total;
+
+        state.emit_event(
+            "transfer-progress",
+            TransferProgressEvent {
+                transfer_id: transfer_id.clone(),
+                direction: "upload".to_string(),
+                item_name: rel_path.clone(),
+                current_file: rel_path.clone(),
+                files_done: idx + 1,
+                files_total,
+                bytes_transferred,
+                total_bytes,
+                speed_mbps,
+                percent: if is_last {
+                    100.0
+                } else {
+                    compute_percent(bytes_transferred, total_bytes)
+                },
+                status: if is_last { "completed" } else { "in_progress" }.to_string(),
+                message: None,
+            },
+        );
+    }
+
+    Ok(TransferResultDto {
+        files_transferred: files_total,
+        total_bytes,
+        target_dir: "~/Downloads/JarvisDrop".to_string(),
     })
 }
 
@@ -1789,4 +1937,125 @@ pub async fn run_distributed_task(
         request,
     )
     .await
+}
+
+fn guess_mime_from_ext(path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" | "aac" => "audio/mp4",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "log" | "csv" | "rs" | "ts" | "tsx" | "js" | "py" | "json" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+/// Regenerates the 6-digit pairing PIN used for quick mobile PWA authentication over LAN.
+#[tauri::command]
+pub async fn regenerate_mobile_pin(state: State<'_, Arc<NetworkState>>) -> Result<String, String> {
+    let pin = super::generate_mobile_pin();
+    sqlx::query(
+        "INSERT INTO app_settings (key, value) VALUES ('mobile_pairing_pin', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(&pin)
+    .execute(&state.db_pool)
+    .await
+    .map_err(|e| format!("Не удалось обновить PIN: {}", e))?;
+    state.set_mobile_pin(pin.clone()).await;
+    Ok(pin)
+}
+
+/// Queues one or more local files for instant download/preview in connected Mobile PWA clients.
+#[tauri::command]
+pub async fn push_file_to_mobile(
+    state: State<'_, Arc<NetworkState>>,
+    paths: Vec<String>,
+) -> Result<Vec<MobileDropItemDto>, String> {
+    if paths.is_empty() {
+        return Err("Выберите хотя бы один файл для отправки на телефон.".to_string());
+    }
+
+    let sender_hostname = get_device_info()
+        .map(|d| d.hostname)
+        .unwrap_or_else(|_| "JarvisHub".to_string());
+
+    let mut pushed = Vec::new();
+    for raw in &paths {
+        let p = PathBuf::from(raw.trim());
+        if !p.exists() || !p.is_file() {
+            return Err(format!("Файл не найден: {}", raw));
+        }
+        let size_bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let item = MobileDropItemDto {
+            id: format!(
+                "mdrop-{}-{}",
+                Utc::now().timestamp_millis(),
+                rand::random::<u32>()
+            ),
+            name,
+            physical_path: p.to_string_lossy().to_string(),
+            size_bytes,
+            mime_type: guess_mime_from_ext(&p),
+            sender_hostname: sender_hostname.clone(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        state.push_mobile_drop(item.clone()).await;
+        state.broadcast_ws(
+            &serde_json::json!({
+                "type": "mobile_drop_pushed",
+                "drop": item,
+            })
+            .to_string(),
+        );
+        pushed.push(item);
+    }
+
+    Ok(pushed)
+}
+
+#[tauri::command]
+pub async fn list_mobile_drops_cmd(
+    state: State<'_, Arc<NetworkState>>,
+) -> Result<Vec<MobileDropItemDto>, String> {
+    Ok(state.list_mobile_drops().await)
+}
+
+#[tauri::command]
+pub async fn browser_companion_status(
+    state: State<'_, Arc<NetworkState>>,
+) -> Result<Vec<super::ExtensionClientInfo>, String> {
+    Ok(state.list_extension_clients().await)
+}
+
+#[tauri::command]
+pub async fn browser_companion_command(
+    state: State<'_, Arc<NetworkState>>,
+    command: String,
+    args: Option<serde_json::Value>,
+    target_browser: Option<String>,
+) -> Result<serde_json::Value, String> {
+    state
+        .request_extension_command(
+            command.trim(),
+            args.unwrap_or_else(|| serde_json::json!({})),
+            target_browser.as_deref(),
+        )
+        .await
 }

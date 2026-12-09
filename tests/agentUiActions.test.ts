@@ -79,11 +79,12 @@ function seedStore() {
     },
     jobs: [],
     jobRuns: [],
+    memories: [],
   });
 }
 
-test("TOOL_DECLARATIONS includes all 55 expected tools", () => {
-  assert.equal(TOOL_DECLARATIONS.length, 55);
+test("TOOL_DECLARATIONS includes all 64 expected tools", () => {
+  assert.equal(TOOL_DECLARATIONS.length, 64);
   const names = new Set(TOOL_DECLARATIONS.map((t) => t.name));
   for (const required of [
     "ui_set_view_mode",
@@ -109,6 +110,15 @@ test("TOOL_DECLARATIONS includes all 55 expected tools", () => {
     "browser_automate",
     "blackbox_process_note",
     "set_startup_greeting",
+    "open_url_or_search",
+    "list_or_manage_files",
+    "capture_screen_on_demand",
+    "memory_remember",
+    "memory_search",
+    "open_main_jarvishub",
+    "toggle_mini_jarvis_widget",
+    "browser_tabs_control",
+    "browser_dom_interact",
   ]) {
     assert.ok(names.has(required), `Missing tool: ${required}`);
   }
@@ -383,7 +393,49 @@ test("multi-thread Jarvis chat sessions support create, switch, clear active, de
   useJarvisStore.getState().setSessionWakeWordEnabled(true);
   assert.equal(useJarvisStore.getState().wakeWordEnabled, true);
 
-  // 9. Clear entire chat history -> leaves a single fresh empty thread
+  // 9. Persistent UX memory injection & search tool work cleanly
+  useJarvisStore.setState({
+    memories: [
+      {
+        id: 10,
+        category: "fact",
+        memoryKey: "main_ide",
+        content: "Основная IDE — Cursor",
+        confidence: 1,
+        usageCount: 4,
+        createdAt: "2026-01-01",
+        updatedAt: "2026-01-02",
+      },
+    ],
+  });
+  const memSearchRes = await executeTool("memory_search", { query: "Cursor" });
+  assert.equal(memSearchRes.output.ok, true);
+  assert.equal(memSearchRes.output.count, 1);
+  assert.ok(buildSystemInstruction().includes("Основная IDE — Cursor"));
+
+  useJarvisStore.getState().setAudioFocusOwner("widget");
+  assert.equal(useJarvisStore.getState().audioFocusOwner, "widget");
+  useJarvisStore.getState().setAudioFocusOwner("main");
+  assert.equal(useJarvisStore.getState().audioFocusOwner, "main");
+
+  // 10. browser_dom_interact requires confirmation when submit=true
+  let domPromptSeen = false;
+  useJarvisStore.setState({
+    requestActionConfirmation: async (req) => {
+      domPromptSeen = req.toolName === "browser_dom_interact";
+      return false;
+    },
+  });
+  const cancelledDom = await executeTool("browser_dom_interact", {
+    action: "fill_input",
+    selector: "input[name='q']",
+    text: "JarvisHub",
+    submit: true,
+  });
+  assert.equal(domPromptSeen, true);
+  assert.equal(cancelledDom.output.cancelled, true);
+
+  // 11. Clear entire chat history -> leaves a single fresh empty thread
   await useJarvisStore.getState().clearAllJarvisThreads();
   assert.equal(useJarvisStore.getState().jarvisThreads.length, 1);
   assert.equal(useJarvisStore.getState().jarvisMessages.length, 0);

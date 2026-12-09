@@ -7,6 +7,7 @@ import {
   Pencil,
   Pin,
   Send,
+  Smartphone,
   Sparkles,
   Terminal,
   Unlink,
@@ -53,6 +54,7 @@ export function ItemCard({
     selectedItemId,
     selectItem,
     openNotepad,
+    pushFilesToMobile,
     pushToast,
     setSelectedTag,
     unlinkItemById,
@@ -138,6 +140,23 @@ export function ItemCard({
             >
               <FileText className="w-3 h-3 text-emerald-400" />
               <span>Блокнот</span>
+            </button>
+          )}
+
+          {item.item_type === "file" && !isMissing && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void pushFilesToMobile([item.physical_path]);
+              }}
+              title="Отправить файл в мобильный PWA на iPhone / iPad"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#171B24] hover:bg-sky-500/15 border border-[#1F2430] hover:border-sky-500/40 text-slate-300 hover:text-sky-300 transition-colors"
+            >
+              <Smartphone className="w-3 h-3 text-sky-400" />
+              <span className={viewMode === "list" ? "hidden xl:inline" : ""}>
+                На телефон
+              </span>
             </button>
           )}
 
@@ -230,6 +249,11 @@ export function ItemCard({
   if (viewMode === "list") {
     return (
       <div
+        draggable={!isMissing}
+        onDragStart={(e) => {
+          e.dataTransfer.setData("application/x-jarvishub-path", item.physical_path);
+          e.dataTransfer.effectAllowed = "copy";
+        }}
         onClick={() => selectItem(item.id)}
         className={`group flex items-center justify-between gap-4 rounded-xl bg-[#12151C] border px-4 py-3 transition-all ${
           isSelected
@@ -323,6 +347,11 @@ export function ItemCard({
 
   return (
     <div
+      draggable={!isMissing}
+      onDragStart={(e) => {
+        e.dataTransfer.setData("application/x-jarvishub-path", item.physical_path);
+        e.dataTransfer.effectAllowed = "copy";
+      }}
       onClick={() => selectItem(item.id)}
       className={`group flex flex-col justify-between rounded-xl bg-[#12151C] border p-4 transition-all ${
         isSelected

@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "JarvisHub Companion",
+  "short_name": "JarvisHub",
+  "version": "1.0.0",
+  "description": "Футуристичный дашборд новой вкладки, управление вкладками/DOM, буфер и JarvisDrop для Google Chrome и Opera.",
+  "icons": {
+    "32": "icons/icon-32.png",
+    "64": "icons/icon-64.png",
+    "128": "icons/icon-128.png"
+  },
+  "chrome_url_overrides": {
+    "newtab": "newtab.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "JarvisHub Companion"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "permissions": [
+    "storage",
+    "tabs",
+    "tabGroups",
+    "history",
+    "scripting",
+    "activeTab",
+    "alarms",
+    "sidePanel"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ]
+}

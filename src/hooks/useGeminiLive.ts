@@ -147,7 +147,7 @@ function buildLiveContextInstruction(): string {
 
   return (
     base +
-    "\n\nСейчас активен живой голосовой режим Gemini Live. Отвечай живо, естественно и лаконично. Управляй интерфейсом, экраном (Vision), навыками (`skill_propose_save`), распределёнными узлами (`distributed_node_capabilities`, `distributed_run_task`), фоновыми воркерами/пауком (`job_create`, `job_run_now`, `job_toggle`, `job_list`), браузером (`browser_automate`), «Чёрным ящиком» (`blackbox_process_note`), разделами, CRM и дисками." +
+    "\n\nСейчас активен живой голосовой режим Gemini Live. Отвечай живо, естественно и лаконично. Управляй интерфейсом, экраном строго по требованию (`capture_screen_on_demand` / `vision_capture_screen`), памятью UX (`memory_remember`, `memory_search`), навыками (`skill_propose_save`), распределёнными узлами (`distributed_node_capabilities`, `distributed_run_task`), фоновыми воркерами/пауком (`job_create`, `job_run_now`, `job_toggle`, `job_list`), браузером и вкладками Chrome/Opera (`open_url_or_search`, `browser_automate`, `browser_tabs_control`, `browser_dom_interact`), «Чёрным ящиком» (`blackbox_process_note`), разделами, Штабом и дисками." +
     summaryBlock
   );
 }

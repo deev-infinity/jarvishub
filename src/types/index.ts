@@ -81,6 +81,27 @@ export interface NetworkSettings {
   defaultTransferDir: string;
   serverPort: number;
   allowedRemoteRoots: string[];
+  mobilePin?: string;
+}
+
+export interface MobileDropItem {
+  id: string;
+  name: string;
+  physicalPath: string;
+  sizeBytes: number;
+  mimeType: string;
+  senderHostname: string;
+  createdAt: string;
+}
+
+export interface ExtensionClientInfo {
+  id: string;
+  browser: string;
+  version: string;
+  connectedAt: string;
+  activeTabTitle?: string | null;
+  activeTabUrl?: string | null;
+  tabsCount: number;
 }
 
 export interface RemoteRootInfo {
@@ -581,4 +602,34 @@ export interface BrowserAutomationReport {
   stepsTotal: number;
   stepsSucceeded: number;
   results: BrowserStepResult[];
+}
+
+export interface ActiveWindowContext {
+  ownerName: string;
+  windowTitle: string;
+}
+
+export interface DropReceivedEvent {
+  fileName: string;
+  savedPath: string;
+  sizeBytes: number;
+  senderHostname: string;
+}
+
+export type JarvisMemoryCategory =
+  | "fact"
+  | "preference"
+  | "project_path"
+  | "app_habit"
+  | "command_pattern";
+
+export interface JarvisMemoryRecord {
+  id: number;
+  category: JarvisMemoryCategory | string;
+  memoryKey: string;
+  content: string;
+  confidence: number;
+  usageCount: number;
+  createdAt: string;
+  updatedAt: string;
 }

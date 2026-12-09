@@ -10,6 +10,7 @@ pub fn normalize_app_query(raw: &str) -> String {
         "вс код" | "вскод" | "vscode" | "vs code" | "код" => "Visual Studio Code",
         "винамп" | "winamp" => "Winamp",
         "сафари" | "safari" => "Safari",
+        "опера" | "opera" => "Opera",
         "хром" | "гугл хром" | "chrome" | "google chrome" => "Google Chrome",
         "терминал" | "terminal" => "Terminal",
         "телеграм" | "телеграмм" | "telegram" => "Telegram",
@@ -147,8 +148,37 @@ fn collect_windows_apps() -> Vec<(String, PathBuf)> {
 pub fn launch_app(app_name: String) -> Result<String, String> {
     let trimmed = app_name.trim();
     if trimmed.is_empty() {
-        return Err("Укажите название программы для запуска.".to_string());
+        return Err("Укажите название или путь программы для запуска.".to_string());
     }
+
+    // Direct executable / .app / .lnk path support
+    let direct_path = std::path::Path::new(trimmed);
+    if direct_path.exists() {
+        #[cfg(target_os = "macos")]
+        {
+            let status = Command::new("/usr/bin/open")
+                .arg(direct_path)
+                .status()
+                .map_err(|e| format!("Не удалось запустить '{}': {}", trimmed, e))?;
+            if status.success() {
+                return Ok(format!("Запущено: {}", trimmed));
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let status = Command::new("cmd")
+                .args(["/C", "start", "", trimmed])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("Не удалось запустить '{}': {}", trimmed, e))?;
+            if status.success() {
+                return Ok(format!("Запущено: {}", trimmed));
+            }
+        }
+    }
+
     let normalized = normalize_app_query(trimmed);
 
     #[cfg(target_os = "macos")]

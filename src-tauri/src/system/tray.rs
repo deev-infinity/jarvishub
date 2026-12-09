@@ -2,35 +2,74 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
-use crate::network::protocol::DEFAULT_SERVER_PORT;
+use crate::commands::widget::{hide_widget_window_sync, show_main_window_sync, show_widget_window_sync};
 
-pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let open_item = MenuItem::with_id(app, "open", "Открыть JarvisHub", true, None::<&str>)?;
+pub fn setup_tray(app: &AppHandle, server_port: u16) -> Result<(), Box<dyn std::error::Error>> {
+    let open_item = MenuItem::with_id(app, "open", "Открыть полный JarvisHub", true, None::<&str>)?;
+    let widget_item = MenuItem::with_id(
+        app,
+        "toggle_widget",
+        "Мини-Джарвис (Виджет)",
+        true,
+        Some("CmdOrCtrl+Shift+W"),
+    )?;
+    let toggle_wake_item = MenuItem::with_id(
+        app,
+        "toggle_wake",
+        "Прослушивание «Привет Джарвис»",
+        true,
+        Some("CmdOrCtrl+Shift+J"),
+    )?;
     let vision_item = MenuItem::with_id(
         app,
         "vision_capture",
-        "Глаза Джарвиса (Скриншот)",
+        "Глаза Джарвиса (Скриншот по требованию)",
         true,
-        Some("CmdOrCtrl+Shift+J"),
+        Some("CmdOrCtrl+Shift+E"),
     )?;
     let status_item = MenuItem::with_id(
         app,
         "status",
-        &format!("Статус сервера: активен (порт {})", DEFAULT_SERVER_PORT),
+        &format!("P2P / WebSocket активен (порт {})", server_port),
         false,
         None::<&str>,
     )?;
-    let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Выход из JarvisHub", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&open_item, &vision_item, &status_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open_item,
+            &widget_item,
+            &toggle_wake_item,
+            &vision_item,
+            &status_item,
+            &quit_item,
+        ],
+    )?;
 
     let mut builder = TrayIconBuilder::with_id("jarvishub-tray")
         .menu(&menu)
-        .tooltip("JarvisHub • 24/7 P2P Mesh & Mobile Portal")
+        .tooltip(&format!(
+            "JarvisHub • Фон 24/7 (Виджет + Wake-Word + P2P :{})",
+            server_port
+        ))
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "open" => show_main_window(app),
+            "open" => show_main_window_sync(app),
+            "toggle_widget" => {
+                if let Some(win) = app.get_webview_window("widget") {
+                    if win.is_visible().unwrap_or(false) {
+                        hide_widget_window_sync(app);
+                    } else {
+                        let _ = show_widget_window_sync(app);
+                    }
+                }
+            }
+            "toggle_wake" => {
+                let _ = app.emit("jarvis-toggle-wake", ());
+            }
             "vision_capture" => {
-                show_main_window(app);
+                show_main_window_sync(app);
                 let _ = app.emit("jarvis-vision-capture", ());
             }
             "quit" => app.exit(0),
@@ -43,7 +82,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                show_main_window_sync(tray.app_handle());
             }
         });
 
@@ -57,17 +96,16 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
 pub fn handle_window_close_to_tray(window: &tauri::Window, event: &WindowEvent) {
     if let WindowEvent::CloseRequested { api, .. } = event {
-        if window.label() == "main" {
-            api.prevent_close();
-            let _ = window.hide();
+        match window.label() {
+            "main" => {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+            "widget" => {
+                api.prevent_close();
+                hide_widget_window_sync(window.app_handle());
+            }
+            _ => {}
         }
-    }
-}
-
-fn show_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
     }
 }

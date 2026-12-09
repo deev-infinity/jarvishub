@@ -26,6 +26,10 @@ import {
   deriveDefaultWakePhrase,
   normalizeWakeIdleTimeoutSec,
 } from "../../services/wakeWord";
+import {
+  formatShortcutLabel,
+  WIDGET_SHORTCUT_OPTIONS,
+} from "../../services/widgetConfig";
 import { useJarvisStore } from "../../store/useJarvisStore";
 import type {
   AssistantPersonaMode,
@@ -80,11 +84,13 @@ export function JarvisSettingsModal({
     liveAutoStart,
     startupGreetingEnabled,
     startupGreetingText,
+    widgetToggleShortcut,
     skills,
     peers,
     localNodeCapabilities,
     jobs,
     jobRuns,
+    memories,
     setAssistantName,
     setAssistantMode,
     setVisionAutoAnalyze,
@@ -93,6 +99,7 @@ export function JarvisSettingsModal({
     setWakeIdleTimeoutSec,
     setLiveAutoStart,
     setStartupGreeting,
+    setWidgetToggleShortcut,
     setJarvisLiveVoice,
     refreshSkills,
     saveSkill,
@@ -104,6 +111,8 @@ export function JarvisSettingsModal({
     removeJob,
     runJobNow,
     updateLocalNodeTags,
+    refreshMemories,
+    forgetMemory,
     pushToast,
   } = useJarvisStore();
 
@@ -124,6 +133,9 @@ export function JarvisSettingsModal({
   );
   const [draftStartupGreetingText, setDraftStartupGreetingText] = useState(
     startupGreetingText
+  );
+  const [draftWidgetShortcut, setDraftWidgetShortcut] = useState(
+    widgetToggleShortcut
   );
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -162,6 +174,7 @@ export function JarvisSettingsModal({
   useEffect(() => {
     void refreshSkills();
     void refreshJobsAndRuns();
+    void refreshMemories();
     void Promise.all([
       getGeminiApiKey().catch(() => ""),
       getSetting("gemini_model"),
@@ -196,6 +209,7 @@ export function JarvisSettingsModal({
         enabled: draftStartupGreetingEnabled,
         text: draftStartupGreetingText,
       });
+      await setWidgetToggleShortcut(draftWidgetShortcut);
 
       pushToast({
         type: "success",
@@ -580,6 +594,22 @@ export function JarvisSettingsModal({
                     className="w-full rounded-lg bg-[#12151C] border border-[#1F2430] px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-500/60"
                   />
                 </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Горячая клавиша виджета «Мини-Джарвис»
+                  </label>
+                  <select
+                    value={draftWidgetShortcut}
+                    onChange={(e) => setDraftWidgetShortcut(e.target.value)}
+                    className="w-full rounded-lg bg-[#12151C] border border-[#1F2430] px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-500/60"
+                  >
+                    {WIDGET_SHORTCUT_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {formatShortcutLabel(opt)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             </div>
 
@@ -826,6 +856,50 @@ export function JarvisSettingsModal({
                 ))}
               </div>
             )}
+
+            {/* UX Memory Store (jarvis_memory.db) */}
+            <div className="pt-3 border-t border-[#1F2430] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-200">
+                  Долговременная память UX ({memories.length})
+                </span>
+                <span className="text-[10px] font-mono text-slate-500">
+                  jarvis_memory.db
+                </span>
+              </div>
+              {memories.length === 0 ? (
+                <p className="text-[11px] text-slate-500">
+                  Факты, предпочтения («Запомни, что...») и частые пути появятся здесь автоматически.
+                </p>
+              ) : (
+                <div className="space-y-1.5 max-h-[180px] overflow-y-auto pr-1">
+                  {memories.map((mem) => (
+                    <div
+                      key={mem.id}
+                      className="rounded-lg bg-[#0B0D10] border border-[#1F2430] px-2.5 py-1.5 flex items-start justify-between gap-2 text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-[10px] font-mono text-cyan-300">
+                          <span>{mem.category}</span>
+                          {mem.usageCount > 1 && (
+                            <span className="text-slate-500">×{mem.usageCount}</span>
+                          )}
+                        </div>
+                        <p className="text-slate-300 break-words">{mem.content}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void forgetMemory(String(mem.id))}
+                        title="Забыть запись"
+                        className="p-1 rounded text-slate-500 hover:text-rose-400 shrink-0"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         ) : (
           <div className="p-5 space-y-4 overflow-y-auto flex-1">

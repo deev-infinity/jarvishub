@@ -1,10 +1,28 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  DEFAULT_WIDGET_SHORTCUT,
+  formatShortcutLabel,
+  matchesWidgetToggleShortcut,
+  readStoredWidgetConfig,
+  writeStoredWidgetConfig,
+} from "../src/services/widgetConfig.ts";
+import {
   buildOnePromptMissionDraft,
   findMissionLinkedItems,
   getNextPrimaryLever,
 } from "../src/services/warRoom.ts";
+import {
+  clampLeftWidth,
+  clampRightWidth,
+  DEFAULT_LEFT_SIDEBAR_WIDTH,
+  DEFAULT_RIGHT_PANEL_WIDTH,
+  formatMemoryContextForPrompt,
+  MIN_LEFT_SIDEBAR_WIDTH,
+  MIN_RIGHT_PANEL_WIDTH,
+  readStoredLayoutConfig,
+  writeStoredLayoutConfig,
+} from "../src/services/layoutConfig.ts";
 import {
   classifyBlackboxContent,
   structureBlackboxMarkdown,
@@ -678,4 +696,118 @@ test("War Room builds 5-stage mission passport, identifies primary lever, and ma
     nodes
   );
   assert.equal(linked.length, 2);
+});
+
+test("resizable 3-column layout clamps and persists config, and UX memory formats for system prompt", () => {
+  assert.equal(clampLeftWidth(50, 1440), MIN_LEFT_SIDEBAR_WIDTH);
+  assert.equal(clampRightWidth(80, 1440), MIN_RIGHT_PANEL_WIDTH);
+
+  const storeMap = new Map<string, string>();
+  const g = globalThis as unknown as {
+    window?: {
+      innerWidth?: number;
+      localStorage?: {
+        getItem: (k: string) => string | null;
+        setItem: (k: string, v: string) => void;
+      };
+    };
+  };
+  const prevWin = g.window;
+  g.window = {
+    innerWidth: 1440,
+    localStorage: {
+      getItem: (k) => storeMap.get(k) ?? null,
+      setItem: (k, v) => {
+        storeMap.set(k, v);
+      },
+    },
+  };
+  try {
+    const def = readStoredLayoutConfig();
+    assert.equal(def.leftWidth, DEFAULT_LEFT_SIDEBAR_WIDTH);
+    assert.equal(def.rightWidth, DEFAULT_RIGHT_PANEL_WIDTH);
+    assert.equal(def.leftCollapsed, false);
+
+    writeStoredLayoutConfig({ leftWidth: 320, leftCollapsed: true, rightWidth: 420 });
+    const restored = readStoredLayoutConfig();
+    assert.equal(restored.leftWidth, 320);
+    assert.equal(restored.leftCollapsed, true);
+    assert.equal(restored.rightWidth, 420);
+  } finally {
+    g.window = prevWin;
+  }
+
+  const memPrompt = formatMemoryContextForPrompt([
+    {
+      id: 1,
+      category: "preference",
+      memoryKey: "browser_pref",
+      content: "Открывать ссылки в Opera",
+      confidence: 1,
+      usageCount: 3,
+      createdAt: "2026-01-01",
+      updatedAt: "2026-01-02",
+    },
+  ]);
+  assert.ok(memPrompt.includes("jarvis_memory.db"));
+  assert.ok(memPrompt.includes("Открывать ссылки в Opera"));
+});
+
+test("Mini-Jarvis widget config persists geometry, alwaysOnTop, capsule state, and matches shortcuts", () => {
+  assert.equal(formatShortcutLabel("CmdOrCtrl+Shift+W"), "⌘/Ctrl+⇧+W");
+  assert.equal(
+    matchesWidgetToggleShortcut({ metaKey: true, shiftKey: true, key: "w" }, DEFAULT_WIDGET_SHORTCUT),
+    true
+  );
+  assert.equal(
+    matchesWidgetToggleShortcut({ ctrlKey: true, shiftKey: true, key: "m" }, "CmdOrCtrl+Shift+M"),
+    true
+  );
+  assert.equal(
+    matchesWidgetToggleShortcut({ metaKey: true, shiftKey: false, key: "w" }, DEFAULT_WIDGET_SHORTCUT),
+    false
+  );
+
+  const storeMap = new Map<string, string>();
+  const g = globalThis as unknown as {
+    window?: {
+      localStorage?: {
+        getItem: (k: string) => string | null;
+        setItem: (k: string, v: string) => void;
+      };
+    };
+  };
+  const prevWin = g.window;
+  g.window = {
+    localStorage: {
+      getItem: (k) => storeMap.get(k) ?? null,
+      setItem: (k, v) => {
+        storeMap.set(k, v);
+      },
+    },
+  };
+  try {
+    const def = readStoredWidgetConfig();
+    assert.equal(def.alwaysOnTop, true);
+    assert.equal(def.collapsedCapsule, false);
+    assert.equal(def.toggleShortcut, DEFAULT_WIDGET_SHORTCUT);
+
+    writeStoredWidgetConfig({
+      alwaysOnTop: false,
+      collapsedCapsule: true,
+      x: 120,
+      y: 80,
+      width: 390,
+      height: 540,
+      toggleShortcut: "CmdOrCtrl+Shift+M",
+    });
+    const restored = readStoredWidgetConfig();
+    assert.equal(restored.alwaysOnTop, false);
+    assert.equal(restored.collapsedCapsule, true);
+    assert.equal(restored.x, 120);
+    assert.equal(restored.y, 80);
+    assert.equal(restored.toggleShortcut, "CmdOrCtrl+Shift+M");
+  } finally {
+    g.window = prevWin;
+  }
 });

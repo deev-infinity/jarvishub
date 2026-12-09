@@ -14,19 +14,32 @@ use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tauri::Manager;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use walkdir::WalkDir;
 
+use crate::commands::apps::launch_app;
+use crate::commands::browser::open_url_or_search;
 use crate::commands::device::get_device_info;
-use crate::commands::files::expand_user_path;
-use crate::commands::jarvis::{jarvis_gemini_generate, load_gemini_api_key};
+use crate::commands::files::{expand_user_path, list_or_manage_files_impl};
+use crate::commands::jarvis::{
+    create_note_file_with_fallback_dir, jarvis_gemini_generate, load_gemini_api_key,
+};
+use crate::commands::memory::{
+    list_memories_from_pool, search_memories_in_pool, upsert_memory_in_pool,
+};
 use crate::commands::projects::{
     list_projects_from_pool, toggle_project_task_in_pool, upsert_project_in_pool,
     UpsertProjectInput,
 };
-use crate::db::default_transfer_dir;
+use crate::commands::vision::{capture_screen, get_active_window_context};
+use crate::commands::widget::{
+    hide_widget_window_sync, show_main_window_sync, show_widget_window_sync,
+};
+use crate::db::{default_jarvis_drop_dir, default_transfer_dir};
 use crate::system::session::{execute_session_control, SessionControlRequest};
 use crate::system::wol::send_magic_packet;
 
@@ -56,6 +69,29 @@ struct ErrorBody {
 #[derive(Deserialize)]
 pub struct TokenQuery {
     pub token: Option<String>,
+    pub pin: Option<String>,
+    pub client: Option<String>,
+    pub browser: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtensionCommandRequest {
+    command: String,
+    #[serde(default)]
+    args: Value,
+    target_browser: Option<String>,
+    pin: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtensionContextRequest {
+    title: Option<String>,
+    url: Option<String>,
+    selection: Option<String>,
+    target: Option<String>,
+    pin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -65,8 +101,50 @@ struct ToggleProfileBody {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MobileJarvisRequest {
     prompt: String,
+    pin: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MobilePairRequest {
+    pin: String,
+    device_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MobileActionRequest {
+    action: String,
+    #[serde(default)]
+    args: Value,
+    pin: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MobileThreadsPostRequest {
+    threads: Value,
+    active_thread_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MobileMemoryQuery {
+    q: Option<String>,
+    category: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MobileMemoryPostRequest {
+    category: Option<String>,
+    key: String,
+    content: String,
+    confidence: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -119,7 +197,7 @@ fn attach_cors_headers(headers: &mut HeaderMap) {
     headers.insert(
         axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "authorization, content-type, range, x-jarvis-secret, x-jarvis-relative-path, x-jarvis-target-dir, x-jarvis-size, x-jarvis-sha256, x-jarvis-node-id, x-jarvis-attach-rel, x-jarvis-attach-type",
+            "authorization, content-type, range, x-jarvis-secret, x-jarvis-pin, x-jarvis-relative-path, x-jarvis-target-dir, x-jarvis-size, x-jarvis-sha256, x-jarvis-node-id, x-jarvis-attach-rel, x-jarvis-attach-type",
         ),
     );
 }
@@ -144,6 +222,21 @@ pub fn build_router(state: Arc<NetworkState>) -> Router {
         .route("/mobile/icon.png", get(handle_mobile_icon))
         .route("/api/ping", get(handle_ping))
         .route("/api/auth/me", get(handle_auth_me))
+        .route("/api/mobile/pair", post(handle_mobile_pair))
+        .route("/api/mobile/action", post(handle_mobile_action))
+        .route(
+            "/api/mobile/threads",
+            get(handle_mobile_get_threads).post(handle_mobile_post_threads),
+        )
+        .route(
+            "/api/mobile/memory",
+            get(handle_mobile_get_memory).post(handle_mobile_post_memory),
+        )
+        .route("/api/mobile/drops", get(handle_mobile_list_drops))
+        .route("/api/mobile/drops/{id}", get(handle_mobile_download_drop))
+        .route("/api/extension/status", get(handle_extension_status))
+        .route("/api/extension/command", post(handle_extension_command))
+        .route("/api/extension/context", post(handle_extension_context))
         .route("/api/tree", get(handle_tree))
         .route("/api/stats", get(handle_stats))
         .route("/api/peers", get(handle_list_peers))
@@ -156,6 +249,7 @@ pub fn build_router(state: Arc<NetworkState>) -> Router {
         .route("/api/jarvis/chat", post(handle_mobile_jarvis_chat))
         .route("/api/files/{id}/stream", get(handle_file_stream))
         .route("/api/transfer/upload", post(handle_upload))
+        .route("/api/drop/upload", post(handle_drop_upload))
         .route("/api/backup/upload", post(handle_backup_upload))
         .route("/api/transfer/pull", post(handle_pull))
         .route("/api/p2p/fs/roots", post(handle_p2p_fs_roots))
@@ -164,21 +258,56 @@ pub fn build_router(state: Arc<NetworkState>) -> Router {
         .route("/api/p2p/fs/pull", post(handle_p2p_fs_pull))
         .route("/api/p2p/capabilities", get(handle_p2p_capabilities))
         .route("/api/p2p/tasks/run", post(handle_p2p_tasks_run))
-        .route("/api/clipboard", post(handle_clipboard))
+        .route("/api/clipboard", get(handle_get_clipboard).post(handle_clipboard))
         .route("/ws", get(handle_ws))
         .layer(middleware::from_fn(cors_middleware))
         .with_state(state)
 }
 
-pub async fn run_server(state: Arc<NetworkState>) -> Result<(), String> {
-    let addr = format!("0.0.0.0:{}", state.port);
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .map_err(|e| format!("Не удалось запустить сервер на {}: {}", addr, e))?;
+pub async fn bind_listener_with_fallback(
+    preferred_port: u16,
+) -> Result<(tokio::net::TcpListener, u16), String> {
+    let mut candidates = Vec::with_capacity(22);
+    if preferred_port > 0 {
+        candidates.push(preferred_port);
+    }
+    for port in 47821u16..=47840u16 {
+        if port != preferred_port && port != crate::network::protocol::DEFAULT_DISCOVERY_PORT {
+            candidates.push(port);
+        }
+    }
 
+    for port in candidates {
+        let addr = format!("0.0.0.0:{}", port);
+        if let Ok(listener) = tokio::net::TcpListener::bind(&addr).await {
+            let actual = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+            return Ok((listener, actual));
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| format!("Не удалось привязать свободный порт HTTP/WS сервера: {}", e))?;
+    let actual = listener
+        .local_addr()
+        .map(|a| a.port())
+        .map_err(|e| format!("Не удалось определить выделенный порт: {}", e))?;
+    Ok((listener, actual))
+}
+
+pub async fn run_server_with_listener(
+    state: Arc<NetworkState>,
+    listener: tokio::net::TcpListener,
+) -> Result<(), String> {
     axum::serve(listener, build_router(state))
         .await
         .map_err(|e| format!("Ошибка Axum сервера: {}", e))
+}
+
+#[allow(dead_code)]
+pub async fn run_server(state: Arc<NetworkState>) -> Result<(), String> {
+    let (listener, _) = bind_listener_with_fallback(state.port).await?;
+    run_server_with_listener(state, listener).await
 }
 
 async fn handle_mobile_page() -> impl IntoResponse {
@@ -479,7 +608,21 @@ async fn handle_list_peers(
         )
         .collect();
 
-    Json(serde_json::json!({ "peers": peers })).into_response()
+    let discovered: Vec<_> = state
+        .discovered_peers
+        .read()
+        .await
+        .values()
+        .cloned()
+        .collect();
+    let self_ping = local_device_ping(state.port, !state.get_pairing_secret().await.trim().is_empty());
+
+    Json(serde_json::json!({
+        "peers": peers,
+        "discovered": discovered,
+        "self": self_ping,
+    }))
+    .into_response()
 }
 
 async fn handle_peer_cache(
@@ -701,6 +844,645 @@ async fn handle_post_projects(
     }
 }
 
+async fn verify_mobile_pin_access(
+    state: &NetworkState,
+    identity: &AuthIdentity,
+    headers: &HeaderMap,
+    query_pin: Option<&str>,
+    body_pin: Option<&str>,
+) -> Result<(), Response> {
+    if matches!(identity, AuthIdentity::PeerMesh) {
+        return Ok(());
+    }
+    let provided = body_pin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| query_pin.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            headers
+                .get("x-jarvis-pin")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let expected = state.get_mobile_pin().await;
+    match provided {
+        Some(p) if p == expected => Ok(()),
+        Some(_) => Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Неверный 6-значный PIN-код доступа",
+        )),
+        None => Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Требуется 6-значный PIN-код для удалённых OS-команд (x-jarvis-pin)",
+        )),
+    }
+}
+
+async fn handle_mobile_pair(
+    State(state): State<Arc<NetworkState>>,
+    Json(req): Json<MobilePairRequest>,
+) -> Response {
+    let provided_pin = req.pin.trim();
+    if provided_pin.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Введите 6-значный PIN с экрана компьютера");
+    }
+
+    let expected_pin = state.get_mobile_pin().await;
+    if provided_pin != expected_pin {
+        return json_error(StatusCode::UNAUTHORIZED, "Неверный PIN-код спаривания");
+    }
+
+    // Reuse active admin profile if available, or issue a new admin profile for this mobile device.
+    let existing_admin: Option<(String, String)> = sqlx::query_as(
+        "SELECT token, name FROM access_profiles WHERE role = 'admin' AND is_active = 1 ORDER BY id ASC LIMIT 1",
+    )
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten();
+
+    let (token, profile_name) = match existing_admin {
+        Some(pair) => pair,
+        None => {
+            let new_token = super::rbac::generate_mobile_token();
+            let dev_name = req
+                .device_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("iPhone / iPad (PIN)")
+                .to_string();
+            let _ = sqlx::query(
+                "INSERT INTO access_profiles (name, role, token, allowed_node_ids_json, is_active) VALUES (?1, 'admin', ?2, '\"*\"', 1)",
+            )
+            .bind(&dev_name)
+            .bind(&new_token)
+            .execute(&state.db_pool)
+            .await;
+            (new_token, dev_name)
+        }
+    };
+
+    let ext_url: Option<String> = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM app_settings WHERE key = 'mobile_external_base_url' LIMIT 1",
+    )
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten()
+    .map(|s| s.trim().trim_end_matches('/').to_string())
+    .filter(|s| !s.is_empty());
+
+    let ping = local_device_ping(state.port, !state.get_pairing_secret().await.trim().is_empty());
+    let lan_url = format!("http://{}:{}", ping.ip, ping.port);
+
+    Json(serde_json::json!({
+        "ok": true,
+        "token": token,
+        "role": "admin",
+        "profileName": profile_name,
+        "pin": expected_pin,
+        "device": ping,
+        "lanUrl": lan_url,
+        "extUrl": ext_url,
+    }))
+    .into_response()
+}
+
+struct ExecutedMobileTool {
+    message: String,
+    data: Value,
+    image_base64: Option<String>,
+    mime_type: Option<String>,
+}
+
+async fn execute_mobile_os_tool(
+    state: &Arc<NetworkState>,
+    action: &str,
+    args: &Value,
+) -> Result<ExecutedMobileTool, String> {
+    match action.trim().to_lowercase().as_str() {
+        "launch_app" => {
+            let app_name = args
+                .get("appName")
+                .or_else(|| args.get("app_name"))
+                .or_else(|| args.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Укажите appName для launch_app".to_string())?
+                .to_string();
+            let msg = launch_app(app_name)?;
+            Ok(ExecutedMobileTool {
+                message: msg,
+                data: serde_json::json!({ "action": "launch_app" }),
+                image_base64: None,
+                mime_type: None,
+            })
+        }
+        "open_url" | "open_url_or_search" => {
+            let query = args
+                .get("query")
+                .or_else(|| args.get("url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Укажите query или url".to_string())?
+                .to_string();
+            let browser = args
+                .get("browser")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let msg = open_url_or_search(query, browser)?;
+            Ok(ExecutedMobileTool {
+                message: msg,
+                data: serde_json::json!({ "action": "open_url_or_search" }),
+                image_base64: None,
+                mime_type: None,
+            })
+        }
+        "capture_screen" | "capture_screen_on_demand" => {
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let cap = capture_screen(mode).await?;
+            Ok(ExecutedMobileTool {
+                message: format!(
+                    "Снимок экрана ПК ({}×{}, {} КБ)",
+                    cap.width,
+                    cap.height,
+                    (cap.size_bytes / 1024).max(1)
+                ),
+                data: serde_json::json!({
+                    "action": "capture_screen",
+                    "width": cap.width,
+                    "height": cap.height,
+                    "sizeBytes": cap.size_bytes,
+                    "capturedAt": cap.captured_at,
+                    "mode": cap.mode,
+                }),
+                image_base64: Some(cap.base64),
+                mime_type: Some(cap.mime_type),
+            })
+        }
+        "active_window" | "get_active_window_context" => {
+            let ctx = get_active_window_context().await?;
+            Ok(ExecutedMobileTool {
+                message: format!("Активное окно: {} — {}", ctx.owner_name, ctx.window_title),
+                data: serde_json::to_value(&ctx).unwrap_or(Value::Null),
+                image_base64: None,
+                mime_type: None,
+            })
+        }
+        "create_note" | "create_note_file" => {
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Заметка с мобильного")
+                .to_string();
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Укажите текст заметки (content)".to_string())?
+                .to_string();
+            let filename = args
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let directory = args
+                .get("directory")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| Some("Documents".to_string()));
+            let fallback_dir = dirs::document_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("JarvisNotes");
+            let created =
+                create_note_file_with_fallback_dir(fallback_dir, title, content, filename, directory)?;
+            Ok(ExecutedMobileTool {
+                message: format!("Заметка сохранена: {}", created.file_path),
+                data: serde_json::to_value(&created).unwrap_or(Value::Null),
+                image_base64: None,
+                mime_type: None,
+            })
+        }
+        "list_files" | "list_or_manage_files" => {
+            let op = args
+                .get("op")
+                .or_else(|| args.get("action"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("list");
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("~");
+            let target = args.get("target").and_then(|v| v.as_str());
+            let res = list_or_manage_files_impl(op, path, target)?;
+            Ok(ExecutedMobileTool {
+                message: format!("Операция '{}' выполнена для {}", op, path),
+                data: res,
+                image_base64: None,
+                mime_type: None,
+            })
+        }
+        "open_main" => {
+            if let Some(app) = &state.app_handle {
+                show_main_window_sync(app);
+            }
+            Ok(ExecutedMobileTool {
+                message: "Главное окно JarvisHub открыто на компьютере.".to_string(),
+                data: serde_json::json!({ "action": "open_main" }),
+                image_base64: None,
+                mime_type: None,
+            })
+        }
+        "open_widget" => {
+            if let Some(app) = &state.app_handle {
+                let _ = show_widget_window_sync(app);
+            }
+            Ok(ExecutedMobileTool {
+                message: "Виджет «Мини-Джарвис» открыт поверх окон.".to_string(),
+                data: serde_json::json!({ "action": "open_widget" }),
+                image_base64: None,
+                mime_type: None,
+            })
+        }
+        "hide_widget" => {
+            if let Some(app) = &state.app_handle {
+                hide_widget_window_sync(app);
+            }
+            Ok(ExecutedMobileTool {
+                message: "Виджет «Мини-Джарвис» скрыт.".to_string(),
+                data: serde_json::json!({ "action": "hide_widget" }),
+                image_base64: None,
+                mime_type: None,
+            })
+        }
+        "toggle_widget" => {
+            let mut visible_now = false;
+            if let Some(app) = &state.app_handle {
+                if let Some(win) = app.get_webview_window("widget") {
+                    if win.is_visible().unwrap_or(false) {
+                        hide_widget_window_sync(app);
+                        visible_now = false;
+                    } else {
+                        visible_now = show_widget_window_sync(app);
+                    }
+                }
+            }
+            Ok(ExecutedMobileTool {
+                message: if visible_now {
+                    "Виджет «Мини-Джарвис» показан.".to_string()
+                } else {
+                    "Виджет «Мини-Джарвис» скрыт.".to_string()
+                },
+                data: serde_json::json!({ "action": "toggle_widget", "visible": visible_now }),
+                image_base64: None,
+                mime_type: None,
+            })
+        }
+        "wake_pc" => {
+            let peer_id = args.get("peerId").and_then(|v| v.as_i64());
+            let row: Option<(String, String, Option<String>)> = if let Some(pid) = peer_id {
+                sqlx::query_as(
+                    "SELECT device_name, last_ip, mac_address FROM peers WHERE id = ?1 LIMIT 1",
+                )
+                .bind(pid)
+                .fetch_optional(&state.db_pool)
+                .await
+                .ok()
+                .flatten()
+            } else {
+                sqlx::query_as(
+                    "SELECT device_name, last_ip, mac_address FROM peers WHERE mac_address IS NOT NULL AND TRIM(mac_address) != '' LIMIT 1",
+                )
+                .fetch_optional(&state.db_pool)
+                .await
+                .ok()
+                .flatten()
+            };
+            match row {
+                Some((name, ip, Some(mac))) if !mac.trim().is_empty() => {
+                    send_magic_packet(&mac, Some(&ip))?;
+                    Ok(ExecutedMobileTool {
+                        message: format!("Magic Packet отправлен на {} ({})", name, mac),
+                        data: serde_json::json!({ "action": "wake_pc", "deviceName": name }),
+                        image_base64: None,
+                        mime_type: None,
+                    })
+                }
+                _ => Err("Не найдено устройство с настроенным MAC-адресом.".to_string()),
+            }
+        }
+        "memory_remember" => {
+            let Some(store) = &state.memory_store else {
+                return Err("Хранилище jarvis_memory.db недоступно.".to_string());
+            };
+            let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("fact");
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mobile_fact");
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Пустое содержимое факта".to_string())?;
+            let rec = upsert_memory_in_pool(&store.pool, cat, key, content, 0.95).await?;
+            state.emit_event("jarvis-memories-updated", serde_json::json!({ "source": "mobile" }));
+            state.broadcast_ws(&serde_json::json!({ "type": "memories_updated" }).to_string());
+            Ok(ExecutedMobileTool {
+                message: format!("Запомнил [{}]: {}", rec.memory_key, rec.content),
+                data: serde_json::to_value(&rec).unwrap_or(Value::Null),
+                image_base64: None,
+                mime_type: None,
+            })
+        }
+        "browser_tabs_control" | "browser_dom_interact" => {
+            let cmd = args
+                .get("action")
+                .or_else(|| args.get("command"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("list_tabs");
+            let browser = args.get("browser").and_then(|v| v.as_str());
+            let data = state.request_extension_command(cmd, args.clone(), browser).await?;
+            Ok(ExecutedMobileTool {
+                message: format!(
+                    "Команда браузера '{}' выполнена ({}).",
+                    cmd,
+                    serde_json::to_string(&data).unwrap_or_default().chars().take(260).collect::<String>()
+                ),
+                data,
+                image_base64: None,
+                mime_type: None,
+            })
+        }
+        other => Err(format!("Неизвестное мобильное действие: {}", other)),
+    }
+}
+
+async fn handle_mobile_action(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(req): Json<MobileActionRequest>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+    if let Err(resp) =
+        verify_mobile_pin_access(&state, &identity, &headers, None, req.pin.as_deref()).await
+    {
+        return resp;
+    }
+
+    match execute_mobile_os_tool(&state, &req.action, &req.args).await {
+        Ok(res) => Json(serde_json::json!({
+            "ok": true,
+            "message": res.message,
+            "data": res.data,
+            "imageBase64": res.image_base64,
+            "mimeType": res.mime_type,
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn handle_mobile_get_threads(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let raw_threads: Option<String> = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM app_settings WHERE key = 'jarvis_chat_threads' LIMIT 1",
+    )
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten();
+
+    let active_id: Option<String> = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM app_settings WHERE key = 'jarvis_active_thread_id' LIMIT 1",
+    )
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten();
+
+    let threads_val: Value = raw_threads
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.is_array())
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+
+    Json(serde_json::json!({
+        "threads": threads_val,
+        "activeThreadId": active_id.unwrap_or_default(),
+    }))
+    .into_response()
+}
+
+async fn handle_mobile_post_threads(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(req): Json<MobileThreadsPostRequest>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+    if !req.threads.is_array() {
+        return json_error(StatusCode::BAD_REQUEST, "Поле threads должно быть массивом");
+    }
+
+    let serialized = serde_json::to_string(&req.threads).unwrap_or_else(|_| "[]".to_string());
+    let active_id = req.active_thread_id.trim().to_string();
+
+    if let Err(e) = sqlx::query(
+        "INSERT INTO app_settings (key, value) VALUES ('jarvis_chat_threads', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(&serialized)
+    .execute(&state.db_pool)
+    .await
+    {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Ошибка сохранения веток чата: {}", e),
+        );
+    }
+
+    let _ = sqlx::query(
+        "INSERT INTO app_settings (key, value) VALUES ('jarvis_active_thread_id', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(&active_id)
+    .execute(&state.db_pool)
+    .await;
+
+    state.emit_event(
+        "jarvis-threads-updated",
+        serde_json::json!({ "activeThreadId": active_id, "source": "mobile" }),
+    );
+    state.broadcast_ws(
+        &serde_json::json!({ "type": "threads_updated", "activeThreadId": active_id }).to_string(),
+    );
+
+    Json(serde_json::json!({ "ok": true, "activeThreadId": active_id })).into_response()
+}
+
+async fn handle_mobile_get_memory(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Query(query): Query<MobileMemoryQuery>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let Some(store) = &state.memory_store else {
+        return Json(serde_json::json!({ "memories": [] })).into_response();
+    };
+
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let res = if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        search_memories_in_pool(&store.pool, q, limit).await
+    } else {
+        list_memories_from_pool(&store.pool, query.category.as_deref(), limit).await
+    };
+
+    match res {
+        Ok(memories) => Json(serde_json::json!({ "memories": memories })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn handle_mobile_post_memory(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(req): Json<MobileMemoryPostRequest>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+    if let Err(resp) = verify_mobile_pin_access(&state, &identity, &headers, None, None).await {
+        return resp;
+    }
+
+    let Some(store) = &state.memory_store else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "База памяти jarvis_memory.db недоступна",
+        );
+    };
+
+    match upsert_memory_in_pool(
+        &store.pool,
+        req.category.as_deref().unwrap_or("fact"),
+        &req.key,
+        &req.content,
+        req.confidence.unwrap_or(0.95),
+    )
+    .await
+    {
+        Ok(record) => {
+            state.emit_event(
+                "jarvis-memories-updated",
+                serde_json::json!({ "source": "mobile" }),
+            );
+            state.broadcast_ws(&serde_json::json!({ "type": "memories_updated" }).to_string());
+            Json(serde_json::json!({ "ok": true, "memory": record })).into_response()
+        }
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn handle_mobile_list_drops(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = authenticate_request(&state, &headers, query.token.as_deref()).await {
+        return resp;
+    }
+    Json(serde_json::json!({ "drops": state.list_mobile_drops().await })).into_response()
+}
+
+async fn handle_mobile_download_drop(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    AxumPath(drop_id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = authenticate_request(&state, &headers, query.token.as_deref()).await {
+        return resp;
+    }
+
+    let Some(item) = state.get_mobile_drop(&drop_id).await else {
+        return json_error(StatusCode::NOT_FOUND, "Файл для скачивания не найден");
+    };
+
+    let file = match tokio::fs::File::open(&item.physical_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                format!("Не удалось открыть файл: {}", e),
+            );
+        }
+    };
+
+    let stream = ReaderStream::new(file);
+    let mut resp = Response::new(Body::from_stream(stream));
+    let encoded_name = encode_header_value(&item.name);
+    if let Ok(ct) = HeaderValue::from_str(&item.mime_type) {
+        resp.headers_mut()
+            .insert(axum::http::header::CONTENT_TYPE, ct);
+    }
+    if let Ok(len) = HeaderValue::from_str(&item.size_bytes.to_string()) {
+        resp.headers_mut()
+            .insert(axum::http::header::CONTENT_LENGTH, len);
+    }
+    if let Ok(disp) = HeaderValue::from_str(&format!(
+        "inline; filename=\"{}\"; filename*=UTF-8''{}",
+        item.name.replace('"', ""),
+        encoded_name
+    )) {
+        resp.headers_mut()
+            .insert(axum::http::header::CONTENT_DISPOSITION, disp);
+    }
+    resp
+}
+
 async fn handle_mobile_jarvis_chat(
     State(state): State<Arc<NetworkState>>,
     headers: HeaderMap,
@@ -720,34 +1502,124 @@ async fn handle_mobile_jarvis_chat(
     }
 
     let lower = prompt.to_lowercase();
-    let reply = if lower.contains("разбуд") || lower.contains("включ") || lower.contains("wake") {
-        let peer_row: Option<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT device_name, last_ip, mac_address FROM peers WHERE mac_address IS NOT NULL AND TRIM(mac_address) != '' LIMIT 1",
-        )
-        .fetch_optional(&state.db_pool)
-        .await
-        .ok()
-        .flatten();
+    let pin_ok =
+        verify_mobile_pin_access(&state, &identity, &headers, None, req.pin.as_deref())
+            .await
+            .is_ok();
 
-        match peer_row {
-            Some((name, ip, Some(mac))) => match send_magic_packet(&mac, Some(&ip)) {
-                Ok(()) => format!("Отправил Wake-on-LAN Magic Packet на {} ({}).", name, mac),
-                Err(e) => format!("Ошибка Wake-on-LAN: {}", e),
-            },
-            _ => "Не найдено устройство с настроенным MAC-адресом.".to_string(),
+    let mut image_base64: Option<String> = None;
+    let mut mime_type: Option<String> = None;
+    let mut tool_actions: Vec<String> = Vec::new();
+    let mut requires_pin = false;
+
+    let reply = if lower.contains("разбуд") || lower.contains("wake") {
+        match execute_mobile_os_tool(&state, "wake_pc", &serde_json::json!({})).await {
+            Ok(r) => {
+                tool_actions.push("wake_pc".to_string());
+                r.message
+            }
+            Err(e) => e,
         }
-    } else if lower.contains("заблок") || lower.contains("lock") {
-        match execute_session_control(SessionControlRequest {
-            action: "lock".to_string(),
-            duration_minutes: None,
-            kids_username: None,
-        })
-        .await
-        {
-            Ok(r) => r.message,
-            Err(e) => format!("Ошибка блокировки: {}", e),
+    } else if lower.contains("заблок") || lower == "lock" {
+        if !pin_ok {
+            requires_pin = true;
+            "Для блокировки экрана ПК введите 6-значный PIN-код с компьютера.".to_string()
+        } else {
+            match execute_session_control(SessionControlRequest {
+                action: "lock".to_string(),
+                duration_minutes: None,
+                kids_username: None,
+            })
+            .await
+            {
+                Ok(r) => {
+                    tool_actions.push("lock_session".to_string());
+                    r.message
+                }
+                Err(e) => format!("Ошибка блокировки: {}", e),
+            }
         }
-    } else if lower.contains("статус") || lower.contains("status") {
+    } else if lower.contains("скриншот") || lower.contains("сфотографируй экран") || lower.contains("покажи экран") {
+        if !pin_ok {
+            requires_pin = true;
+            "Для снимка экрана ПК введите 6-значный PIN-код с компьютера.".to_string()
+        } else {
+            match execute_mobile_os_tool(
+                &state,
+                "capture_screen_on_demand",
+                &serde_json::json!({ "mode": "screen" }),
+            )
+            .await
+            {
+                Ok(r) => {
+                    tool_actions.push("capture_screen_on_demand".to_string());
+                    image_base64 = r.image_base64;
+                    mime_type = r.mime_type;
+                    r.message
+                }
+                Err(e) => format!("Не удалось снять экран: {}", e),
+            }
+        }
+    } else if (lower.starts_with("запусти ") || lower.starts_with("открой программу ") || lower.starts_with("открой браузер "))
+        && !lower.contains("http")
+    {
+        if !pin_ok {
+            requires_pin = true;
+            "Для запуска программ на ПК введите 6-значный PIN-код.".to_string()
+        } else {
+            let app_target = prompt
+                .split_whitespace()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" ");
+            match execute_mobile_os_tool(
+                &state,
+                "launch_app",
+                &serde_json::json!({ "appName": app_target }),
+            )
+            .await
+            {
+                Ok(r) => {
+                    tool_actions.push("launch_app".to_string());
+                    r.message
+                }
+                Err(e) => format!("Ошибка запуска '{}': {}", app_target, e),
+            }
+        }
+    } else if lower.contains("мини-джарвис") || lower.contains("мини джарвис") || lower.contains("виджет") {
+        if !pin_ok {
+            requires_pin = true;
+            "Для управления окном виджета введите 6-значный PIN-код.".to_string()
+        } else {
+            let act = if lower.contains("скрой") || lower.contains("сверни") || lower.contains("закрой") {
+                "hide_widget"
+            } else if lower.contains("покажи") || lower.contains("открой") {
+                "open_widget"
+            } else {
+                "toggle_widget"
+            };
+            match execute_mobile_os_tool(&state, act, &serde_json::json!({})).await {
+                Ok(r) => {
+                    tool_actions.push(act.to_string());
+                    r.message
+                }
+                Err(e) => e,
+            }
+        }
+    } else if lower.contains("главное окно") || lower.contains("покажи хаб") || lower.contains("открой jarvishub") {
+        if !pin_ok {
+            requires_pin = true;
+            "Для открытия главного окна введите 6-значный PIN-код.".to_string()
+        } else {
+            match execute_mobile_os_tool(&state, "open_main", &serde_json::json!({})).await {
+                Ok(r) => {
+                    tool_actions.push("open_main".to_string());
+                    r.message
+                }
+                Err(e) => e,
+            }
+        }
+    } else if lower.contains("статус") || lower == "status" {
         let stats = state.hardware_monitor.snapshot();
         let tree = query_local_tree(&state).await.ok();
         format!(
@@ -775,29 +1647,223 @@ async fn handle_mobile_jarvis_chat(
         if let Some(key) = api_key {
             let tree = query_local_tree(&state).await.ok();
             let stats = state.hardware_monitor.snapshot();
+            let memory_snippet = if let Some(store) = &state.memory_store {
+                let items = list_memories_from_pool(&store.pool, None, 15)
+                    .await
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    String::new()
+                } else {
+                    let lines: Vec<String> = items
+                        .into_iter()
+                        .map(|m| format!("- [{}] {}: {}", m.category, m.memory_key, m.content))
+                        .collect();
+                    format!("\nПамять пользователя:\n{}", lines.join("\n"))
+                }
+            } else {
+                String::new()
+            };
+
             let sys_prompt = format!(
-                "Ты J.A.R.V.I.S. (мобильный пульт JarvisHub). Отвечай кратко на русском. Ресурсы: CPU {}%, RAM {}/{} ГБ. Элементов: {}.",
+                "Ты J.A.R.V.I.S. (мобильный мост JarvisHub Mobile -> этот ПК/Mac). Отвечай кратко и по делу на русском. При необходимости запускай программы, ссылки, заметки, файлы, скриншот экрана, управление окнами или запоминай факты через доступные tools. Ресурсы: CPU {}%, RAM {}/{} ГБ. Элементов в хабе: {}.{}",
                 stats.cpu_percent,
                 stats.ram_used_gb,
                 stats.ram_total_gb,
-                tree.as_ref().map(|t| t.items.len()).unwrap_or(0)
+                tree.as_ref().map(|t| t.items.len()).unwrap_or(0),
+                memory_snippet,
             );
+
+            let tools_decl = serde_json::json!([{
+                "functionDeclarations": [
+                    {
+                        "name": "launch_app",
+                        "description": "Запустить приложение на компьютере (Chrome, Opera, VS Code, Telegram и т.д.)",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": { "appName": { "type": "STRING" } },
+                            "required": ["appName"]
+                        }
+                    },
+                    {
+                        "name": "open_url_or_search",
+                        "description": "Открыть URL или поиск Google/YouTube на компьютере",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "query": { "type": "STRING" },
+                                "browser": { "type": "STRING" }
+                            },
+                            "required": ["query"]
+                        }
+                    },
+                    {
+                        "name": "create_note_file",
+                        "description": "Создать заметку .md/.txt на компьютере",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "title": { "type": "STRING" },
+                                "content": { "type": "STRING" },
+                                "directory": { "type": "STRING" }
+                            },
+                            "required": ["title", "content"]
+                        }
+                    },
+                    {
+                        "name": "list_or_manage_files",
+                        "description": "Показать или организовать файлы на компьютере (list, inspect, rename, copy, move)",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "op": { "type": "STRING" },
+                                "path": { "type": "STRING" },
+                                "target": { "type": "STRING" }
+                            },
+                            "required": ["op", "path"]
+                        }
+                    },
+                    {
+                        "name": "capture_screen_on_demand",
+                        "description": "Сделать разовый скриншот экрана ПК и отправить превью на телефон",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "mode": { "type": "STRING" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "window_control",
+                        "description": "Открыть главное окно JarvisHub или открыть/скрыть Мини-Джарвис",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "target": { "type": "STRING", "description": "open_main | open_widget | hide_widget | toggle_widget" }
+                            },
+                            "required": ["target"]
+                        }
+                    },
+                    {
+                        "name": "memory_remember",
+                        "description": "Сохранить важный факт, путь или предпочтение пользователя в jarvis_memory.db",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "category": { "type": "STRING" },
+                                "key": { "type": "STRING" },
+                                "content": { "type": "STRING" }
+                            },
+                            "required": ["key", "content"]
+                        }
+                    },
+                    {
+                        "name": "browser_tabs_control",
+                        "description": "Прямое управление вкладками и окнами Google Chrome / Opera через расширение JarvisHub (list_tabs, open_tab, switch_tab, close_tab, reload_tab, duplicate_tab, group_tabs, open_window)",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "action": { "type": "STRING" },
+                                "url": { "type": "STRING" },
+                                "query": { "type": "STRING" },
+                                "tabId": { "type": "INTEGER" },
+                                "browser": { "type": "STRING" },
+                                "groupTitle": { "type": "STRING" }
+                            },
+                            "required": ["action"]
+                        }
+                    },
+                    {
+                        "name": "browser_dom_interact",
+                        "description": "Прочитать или взаимодействовать с открытой страницей в Chrome/Opera (read_page, extract_links, click_element, fill_input, scroll_page)",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "action": { "type": "STRING" },
+                                "selector": { "type": "STRING" },
+                                "text": { "type": "STRING" },
+                                "direction": { "type": "STRING" },
+                                "browser": { "type": "STRING" }
+                            },
+                            "required": ["action"]
+                        }
+                    }
+                ]
+            }]);
 
             let payload = serde_json::json!({
                 "systemInstruction": { "parts": [{ "text": sys_prompt }] },
-                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }]
+                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+                "tools": tools_decl,
             });
 
             let m = model
                 .map(|(v,)| v)
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
-            match jarvis_gemini_generate(key, m, payload).await {
-                Ok(val) => val
-                    .pointer("/candidates/0/content/parts/0/text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Готово.")
-                    .to_string(),
+            match jarvis_gemini_generate(key.clone(), m.clone(), payload).await {
+                Ok(val) => {
+                    let parts = val
+                        .pointer("/candidates/0/content/parts")
+                        .and_then(|p| p.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut calls: Vec<(String, Value)> = Vec::new();
+                    let mut text_parts: Vec<String> = Vec::new();
+                    for part in &parts {
+                        if let Some(fc) = part.get("functionCall") {
+                            if let Some(name) = fc.get("name").and_then(|v| v.as_str()) {
+                                calls.push((
+                                    name.to_string(),
+                                    fc.get("args").cloned().unwrap_or_else(|| serde_json::json!({})),
+                                ));
+                            }
+                        }
+                        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                            if !t.trim().is_empty() {
+                                text_parts.push(t.trim().to_string());
+                            }
+                        }
+                    }
+
+                    if !calls.is_empty() {
+                        if !pin_ok {
+                            requires_pin = true;
+                            "Для выполнения системного инструмента на ПК введите 6-значный PIN-код в настройках пульта.".to_string()
+                        } else {
+                            let mut exec_outputs = Vec::new();
+                            for (fname, fargs) in &calls {
+                                let mapped = if fname == "window_control" {
+                                    fargs
+                                        .get("target")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("toggle_widget")
+                                } else {
+                                    fname.as_str()
+                                };
+                                match execute_mobile_os_tool(&state, mapped, fargs).await {
+                                    Ok(res) => {
+                                        tool_actions.push(fname.clone());
+                                        if res.image_base64.is_some() {
+                                            image_base64 = res.image_base64;
+                                            mime_type = res.mime_type;
+                                        }
+                                        exec_outputs.push(res.message);
+                                    }
+                                    Err(err) => exec_outputs.push(format!("{}: {}", fname, err)),
+                                }
+                            }
+                            if text_parts.is_empty() {
+                                exec_outputs.join("\n")
+                            } else {
+                                format!("{}\n{}", text_parts.join("\n"), exec_outputs.join("\n"))
+                            }
+                        }
+                    } else if !text_parts.is_empty() {
+                        text_parts.join("\n")
+                    } else {
+                        "Готово.".to_string()
+                    }
+                }
                 Err(e) => format!("Ошибка Gemini: {}", e),
             }
         } else {
@@ -819,14 +1885,21 @@ async fn handle_mobile_jarvis_chat(
                 .unwrap_or_default();
 
             if matches.is_empty() {
-                "Доступные быстрые команды: «Статус системы», «Найди <имя>», «Разбуди ПК», «Заблокировать ПК».".to_string()
+                "Быстрые команды: «Статус системы», «Скриншот экрана», «Запусти Chrome», «Открой мини-джарвис», «Найди <имя>», «Разбуди ПК».".to_string()
             } else {
                 format!("Найдено в хабе:\n{}", matches.join("\n"))
             }
         }
     };
 
-    Json(serde_json::json!({ "reply": reply })).into_response()
+    Json(serde_json::json!({
+        "reply": reply,
+        "imageBase64": image_base64,
+        "mimeType": mime_type,
+        "toolActions": tool_actions,
+        "requiresPin": requires_pin,
+    }))
+    .into_response()
 }
 
 /// Parses an HTTP `Range: bytes=start-end` header into inclusive `(start, end)` bounds.
@@ -1007,6 +2080,24 @@ async fn handle_file_stream(
     resp
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropReceivedEvent {
+    pub file_name: String,
+    pub saved_path: String,
+    pub size_bytes: u64,
+    pub sender_hostname: String,
+}
+
+async fn handle_drop_upload(
+    State(state): State<Arc<NetworkState>>,
+    mut headers: HeaderMap,
+    body: Body,
+) -> Response {
+    headers.insert("x-jarvis-drop", HeaderValue::from_static("1"));
+    handle_upload(State(state), headers, body).await
+}
+
 async fn handle_upload(
     State(state): State<Arc<NetworkState>>,
     headers: HeaderMap,
@@ -1031,8 +2122,15 @@ async fn handle_upload(
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
 
+    let is_drop = headers
+        .get("x-jarvis-drop")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
     let target_dir = match header_decoded(&headers, "x-jarvis-target-dir") {
         Ok(Some(val)) if !val.trim().is_empty() => PathBuf::from(val.trim()),
+        Ok(_) if is_drop => default_jarvis_drop_dir(),
         Ok(_) => default_transfer_dir(),
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
@@ -1147,6 +2245,28 @@ async fn handle_upload(
     if attached_item_id.is_some() {
         state.emit_event("local-items-updated", saved_str.clone());
         state.broadcast_ws("tree_changed");
+    }
+
+    if is_drop {
+        let sender_hostname = header_decoded(&headers, "x-jarvis-sender")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "P2P Узел".to_string());
+        let file_name = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        state.emit_event(
+            "jarvis-drop-received",
+            DropReceivedEvent {
+                file_name,
+                saved_path: saved_str.clone(),
+                size_bytes: total_bytes,
+                sender_hostname,
+            },
+        );
     }
 
     Json(UploadAckResponse {
@@ -1708,6 +2828,41 @@ fn build_manifest(root: &Path) -> Result<FolderManifestResponse, String> {
     })
 }
 
+async fn handle_get_clipboard(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+    if let Err(resp) = verify_mobile_pin_access(&state, &identity, &headers, None, None).await {
+        return resp;
+    }
+
+    let text = tokio::task::spawn_blocking(|| {
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.get_text())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+
+    let hostname = get_device_info()
+        .map(|d| d.hostname)
+        .unwrap_or_else(|_| "JarvisHub".to_string());
+
+    Json(serde_json::json!({
+        "text": text,
+        "hostname": hostname,
+        "fetchedAt": Utc::now().to_rfc3339(),
+    }))
+    .into_response()
+}
+
 async fn handle_clipboard(
     State(state): State<Arc<NetworkState>>,
     headers: HeaderMap,
@@ -1787,10 +2942,9 @@ async fn handle_p2p_tasks_run(
     }
 }
 
-async fn handle_ws(
+async fn handle_extension_status(
     State(state): State<Arc<NetworkState>>,
     headers: HeaderMap,
-    ws: WebSocketUpgrade,
 ) -> Response {
     let identity = match authenticate_request(&state, &headers, None).await {
         Ok(id) => id,
@@ -1800,11 +2954,197 @@ async fn handle_ws(
         return resp;
     }
 
-    ws.on_upgrade(move |socket| ws_session(state, socket))
+    let clients = state.list_extension_clients().await;
+    Json(serde_json::json!({
+        "connected": !clients.is_empty(),
+        "clients": clients,
+    }))
+    .into_response()
 }
 
-async fn ws_session(state: Arc<NetworkState>, mut socket: WebSocket) {
+async fn handle_extension_command(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(req): Json<ExtensionCommandRequest>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+    if let Err(resp) =
+        verify_mobile_pin_access(&state, &identity, &headers, None, req.pin.as_deref()).await
+    {
+        return resp;
+    }
+
+    match state
+        .request_extension_command(
+            req.command.trim(),
+            req.args,
+            req.target_browser.as_deref(),
+        )
+        .await
+    {
+        Ok(data) => Json(serde_json::json!({ "ok": true, "data": data })).into_response(),
+        Err(err) => json_error(StatusCode::BAD_GATEWAY, err),
+    }
+}
+
+async fn handle_extension_context(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Json(req): Json<ExtensionContextRequest>,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, None).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+    if let Err(resp) =
+        verify_mobile_pin_access(&state, &identity, &headers, None, req.pin.as_deref()).await
+    {
+        return resp;
+    }
+
+    let title = req.title.unwrap_or_else(|| "Страница из браузера".to_string());
+    let url = req.url.unwrap_or_default();
+    let selection = req.selection.unwrap_or_default();
+    let target = req.target.unwrap_or_else(|| "clipboard".to_string());
+
+    let combined = if selection.trim().is_empty() {
+        if url.trim().is_empty() {
+            title.clone()
+        } else {
+            format!("{} — {}", title, url)
+        }
+    } else {
+        format!("{}\n{}\n\n{}", title, url, selection.trim())
+    };
+
+    match target.trim().to_lowercase().as_str() {
+        "clipboard" => {
+            let clip_text = if selection.trim().is_empty() && !url.trim().is_empty() {
+                url.clone()
+            } else {
+                combined.clone()
+            };
+            let for_cb = clip_text.clone();
+            let ok = tokio::task::spawn_blocking(move || {
+                arboard::Clipboard::new()
+                    .and_then(|mut cb| cb.set_text(for_cb))
+                    .is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            Json(serde_json::json!({
+                "ok": true,
+                "target": "clipboard",
+                "clipboardWritten": ok,
+                "preview": clip_text,
+            }))
+            .into_response()
+        }
+        "drop" | "note" => {
+            let drop_dir = default_jarvis_drop_dir();
+            match create_note_file_with_fallback_dir(
+                drop_dir,
+                title.clone(),
+                combined.clone(),
+                None,
+                None,
+            ) {
+                Ok(created) => {
+                    state.broadcast_ws("tree_changed");
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "target": target,
+                        "filePath": created.file_path,
+                        "fileName": created.file_name,
+                    }))
+                    .into_response()
+                }
+                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
+        }
+        _ => Json(serde_json::json!({
+            "ok": true,
+            "target": "context",
+            "preview": combined,
+        }))
+        .into_response(),
+    }
+}
+
+async fn handle_ws(
+    State(state): State<Arc<NetworkState>>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let identity = match authenticate_request(&state, &headers, query.token.as_deref()).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_admin(&identity) {
+        return resp;
+    }
+
+    let is_extension = query
+        .client
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("extension"))
+        .unwrap_or(false);
+
+    if is_extension {
+        if let Err(resp) =
+            verify_mobile_pin_access(&state, &identity, &headers, query.pin.as_deref(), None).await
+        {
+            return resp;
+        }
+    }
+
+    let browser_hint = query
+        .browser
+        .clone()
+        .unwrap_or_else(|| "chromium".to_string());
+
+    ws.on_upgrade(move |socket| ws_session(state, socket, is_extension, browser_hint))
+}
+
+async fn ws_session(
+    state: Arc<NetworkState>,
+    mut socket: WebSocket,
+    is_extension: bool,
+    browser_hint: String,
+) {
     let mut rx = state.ws_tx.subscribe();
+    let ext_id = if is_extension {
+        let id = format!(
+            "ext-{}-{}",
+            Utc::now().timestamp_millis(),
+            rand::random::<u32>()
+        );
+        state
+            .register_extension_client(super::ExtensionClientInfo {
+                id: id.clone(),
+                browser: browser_hint,
+                version: "1.0.0".to_string(),
+                connected_at: Utc::now().to_rfc3339(),
+                active_tab_title: None,
+                active_tab_url: None,
+                tabs_count: 0,
+            })
+            .await;
+        Some(id)
+    } else {
+        None
+    };
+
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -1825,11 +3165,66 @@ async fn ws_session(state: Arc<NetworkState>, mut socket: WebSocket) {
                             break;
                         }
                     }
+                    Some(Ok(Message::Text(txt))) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                            let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            match kind {
+                                "extension_hello" | "extension_state" => {
+                                    if let Some(id) = ext_id.as_deref() {
+                                        let browser = val.get("browser").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                        let version = val.get("version").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                        let active_title = val
+                                            .pointer("/activeTab/title")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s.to_string());
+                                        let active_url = val
+                                            .pointer("/activeTab/url")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s.to_string());
+                                        let tabs_count = val
+                                            .get("tabsCount")
+                                            .and_then(|v| v.as_u64())
+                                            .map(|n| n as usize);
+                                        state
+                                            .update_extension_client_state(
+                                                id,
+                                                browser,
+                                                version,
+                                                active_title,
+                                                active_url,
+                                                tabs_count,
+                                            )
+                                            .await;
+                                    }
+                                }
+                                "extension_response" => {
+                                    if let Some(req_id) = val.get("requestId").and_then(|v| v.as_str()) {
+                                        let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let result = if ok {
+                                            Ok(val.get("data").cloned().unwrap_or(Value::Null))
+                                        } else {
+                                            Err(val
+                                                .get("error")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("Ошибка команды в расширении браузера")
+                                                .to_string())
+                                        };
+                                        let _ = state.resolve_extension_response(req_id, result).await;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     Some(Ok(_)) => {}
                     Some(Err(_)) => break,
                 }
             }
         }
+    }
+
+    if let Some(id) = ext_id {
+        state.unregister_extension_client(&id).await;
     }
 }
 
@@ -2527,6 +3922,375 @@ mod tests {
         .unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(body["taskKind"], "system_probe");
+
+        let _ = fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn mobile_pin_pairing_and_action_guard_work() {
+        let (state, db_path) = setup_test_state().await;
+        state.set_mobile_pin("654321".to_string()).await;
+        let app = build_router(state);
+
+        // Wrong PIN rejected
+        let bad_pair = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mobile/pair")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"pin":"000000"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_pair.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct PIN returns active admin token
+        let ok_pair = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mobile/pair")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"pin":"654321","deviceName":"iPhone 16 Pro"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_pair.status(), StatusCode::OK);
+        let pair_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_pair.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pair_json["ok"], true);
+        assert_eq!(pair_json["role"], "admin");
+        assert_eq!(pair_json["token"], "jhm-admin-mock");
+
+        // Admin token WITHOUT PIN is rejected from OS actions
+        let no_pin_act = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mobile/action")
+                    .header("authorization", "Bearer jhm-admin-mock")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"action":"open_main"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_pin_act.status(), StatusCode::FORBIDDEN);
+
+        // Guest token WITH PIN is still forbidden
+        let guest_act = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mobile/action")
+                    .header("authorization", "Bearer jhm-guest-mock")
+                    .header("x-jarvis-pin", "654321")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"action":"open_main"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_act.status(), StatusCode::FORBIDDEN);
+
+        // Admin token + valid PIN executes create_note and open_main cleanly
+        let ok_act = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mobile/action")
+                    .header("authorization", "Bearer jhm-admin-mock")
+                    .header("x-jarvis-pin", "654321")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"action":"open_main"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_act.status(), StatusCode::OK);
+
+        // GET /api/clipboard also requires valid PIN for mobile admin
+        let clip_no_pin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/clipboard")
+                    .header("authorization", "Bearer jhm-admin-mock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clip_no_pin.status(), StatusCode::FORBIDDEN);
+
+        let _ = fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn mobile_threads_memory_and_drops_sync_roundtrip() {
+        let (raw_state, db_path) = setup_test_state().await;
+        let mem_db_path = std::env::temp_dir().join(format!(
+            "jarvishub_mobile_mem_test_{}_{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mem_store = Arc::new(
+            crate::commands::memory::init_memory_store_at_path(&mem_db_path)
+                .await
+                .unwrap(),
+        );
+        let state = Arc::new(
+            NetworkState::new(
+                raw_state.db_pool.clone(),
+                None,
+                raw_state.port,
+                raw_state.get_pairing_secret().await,
+            )
+            .await
+            .with_mobile_pin("246810".to_string())
+            .with_memory_store(Arc::clone(&mem_store)),
+        );
+
+        let sample_drop_path = std::env::temp_dir().join(format!(
+            "jarvishub_drop_item_{}.txt",
+            std::process::id()
+        ));
+        fs::write(&sample_drop_path, b"hello-from-desktop").unwrap();
+        state
+            .push_mobile_drop(crate::network::protocol::MobileDropItemDto {
+                id: "drop-1".to_string(),
+                name: "hello.txt".to_string(),
+                physical_path: sample_drop_path.to_string_lossy().to_string(),
+                size_bytes: 18,
+                mime_type: "text/plain; charset=utf-8".to_string(),
+                sender_hostname: "MacBook-M1".to_string(),
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .await;
+
+        let app = build_router(state);
+
+        // Threads roundtrip
+        let post_threads = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mobile/threads")
+                    .header("authorization", "Bearer jhm-admin-mock")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "threads": [{ "id": "t1", "title": "Чат с iPhone", "messages": [] }],
+                            "activeThreadId": "t1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_threads.status(), StatusCode::OK);
+
+        let get_threads = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mobile/threads")
+                    .header("authorization", "Bearer jhm-admin-mock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_threads.status(), StatusCode::OK);
+        let t_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(get_threads.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(t_json["activeThreadId"], "t1");
+        assert_eq!(t_json["threads"][0]["title"], "Чат с iPhone");
+
+        // Memory roundtrip
+        let post_mem = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mobile/memory")
+                    .header("authorization", "Bearer jhm-admin-mock")
+                    .header("x-jarvis-pin", "246810")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "category": "preference",
+                            "key": "mobile_browser",
+                            "content": "Предпочитаю Opera"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_mem.status(), StatusCode::OK);
+
+        let get_mem = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mobile/memory?q=Opera")
+                    .header("authorization", "Bearer jhm-admin-mock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_mem.status(), StatusCode::OK);
+        let m_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(get_mem.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(m_json["memories"].as_array().unwrap().len(), 1);
+        assert_eq!(m_json["memories"][0]["memoryKey"], "mobile_browser");
+
+        // Mobile Drop list and query-token download
+        let dl = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mobile/drops/drop-1?token=jhm-admin-mock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(dl.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"hello-from-desktop");
+
+        let _ = fs::remove_file(&sample_drop_path);
+        let _ = fs::remove_file(&mem_db_path);
+        let _ = fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn extension_bridge_routes_enforce_pin_and_roundtrip_rpc() {
+        let (state, db_path) = setup_test_state().await;
+        state.set_mobile_pin("778899".to_string()).await;
+
+        state
+            .register_extension_client(crate::network::ExtensionClientInfo {
+                id: "ext-chrome-1".to_string(),
+                browser: "chrome".to_string(),
+                version: "1.0.0".to_string(),
+                connected_at: Utc::now().to_rfc3339(),
+                active_tab_title: Some("GitHub".to_string()),
+                active_tab_url: Some("https://github.com".to_string()),
+                tabs_count: 3,
+            })
+            .await;
+
+        let app = build_router(Arc::clone(&state));
+
+        // Status returns connected chrome client
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/extension/status")
+                    .header("authorization", "Bearer jhm-admin-mock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let st_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(status_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st_json["connected"], true);
+        assert_eq!(st_json["clients"][0]["browser"], "chrome");
+
+        // Extension command without PIN is rejected
+        let no_pin_cmd = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/extension/command")
+                    .header("authorization", "Bearer jhm-admin-mock")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"command":"list_tabs"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_pin_cmd.status(), StatusCode::FORBIDDEN);
+
+        // Simulate live WebSocket extension RPC response resolution
+        let mut ws_rx = state.ws_tx.subscribe();
+        let responder_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            while let Ok(msg) = ws_rx.recv().await {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg) {
+                    if val["type"] == "extension_command" {
+                        if let Some(req_id) = val["requestId"].as_str() {
+                            responder_state
+                                .resolve_extension_response(
+                                    req_id,
+                                    Ok(serde_json::json!({ "total": 3, "tabs": [] })),
+                                )
+                                .await;
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let ok_cmd = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/extension/command")
+                    .header("authorization", "Bearer jhm-admin-mock")
+                    .header("x-jarvis-pin", "778899")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"command":"list_tabs","targetBrowser":"chrome"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_cmd.status(), StatusCode::OK);
+        let cmd_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_cmd.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cmd_json["ok"], true);
+        assert_eq!(cmd_json["data"]["total"], 3);
 
         let _ = fs::remove_file(&db_path);
     }
