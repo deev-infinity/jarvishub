@@ -71,6 +71,7 @@ import {
   getNetworkSettings,
   getPeerTelemetry,
   inspectPath,
+  isWidgetVisible,
   killLocalProcess,
   launchApp,
   listAccessProfiles,
@@ -230,6 +231,7 @@ interface JarvisState {
   leftSidebarCollapsed: boolean;
   rightPanelWidth: number;
   audioFocusOwner: "main" | "widget";
+  widgetVisible: boolean;
   widgetToggleShortcut: string;
 
   toasts: ToastMessage[];
@@ -421,6 +423,7 @@ interface JarvisState {
   ) => Promise<JarvisMemoryRecord | null>;
   forgetMemory: (idOrKey: string) => Promise<void>;
   setAudioFocusOwner: (owner: "main" | "widget") => void;
+  setWidgetVisibleState: (visible: boolean) => void;
   setWidgetToggleShortcut: (shortcut: string) => Promise<void>;
   universalAction: UniversalButtonAction;
   universalAppName: string;
@@ -560,6 +563,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
   leftSidebarCollapsed: initialLayout.leftCollapsed,
   rightPanelWidth: initialLayout.rightWidth,
   audioFocusOwner: "main",
+  widgetVisible: false,
   widgetToggleShortcut: initialWidgetCfg.toggleShortcut || DEFAULT_WIDGET_SHORTCUT,
   universalAction: initialUniversalCfg.action,
   universalAppName: initialUniversalCfg.appName,
@@ -626,6 +630,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         savedUniversalAction,
         savedUniversalApp,
         initialAudioOwner,
+        initialWidgetVisible,
       ] = await Promise.all([
         fetchAllNodes(),
         fetchAllItems(),
@@ -658,6 +663,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         getSetting("jarvis_universal_action").catch(() => null),
         getSetting("jarvis_universal_app").catch(() => null),
         getAudioFocusOwner().catch(() => "main"),
+        isWidgetVisible().catch(() => false),
       ]);
 
       let resolvedProjects = projects;
@@ -784,6 +790,7 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
         startupGreetingEnabled,
         startupGreetingText,
         audioFocusOwner: initialAudioOwner === "widget" ? "widget" : "main",
+        widgetVisible: Boolean(initialWidgetVisible),
         widgetToggleShortcut: normalizeWidgetShortcut(
           savedWidgetShortcut ?? initialWidgetCfg.toggleShortcut
         ),
@@ -2392,6 +2399,10 @@ export const useJarvisStore = create<JarvisState>((set, get) => ({
 
   setAudioFocusOwner: (owner) => {
     set({ audioFocusOwner: owner });
+  },
+
+  setWidgetVisibleState: (visible) => {
+    set({ widgetVisible: Boolean(visible) });
   },
 
   setWidgetToggleShortcut: async (shortcut) => {

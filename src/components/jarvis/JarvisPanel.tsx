@@ -55,9 +55,12 @@ import {
   readLocalClipboard,
   toggleWidgetWindow,
 } from "../../services/tauri";
-import { matchesWidgetToggleShortcut } from "../../services/widgetConfig";
+import {
+  formatShortcutLabel,
+  matchesWidgetToggleShortcut,
+  UNIVERSAL_ACTION_OPTIONS,
+} from "../../services/widgetConfig";
 import { useJarvisStore } from "../../store/useJarvisStore";
-import { UNIVERSAL_ACTION_OPTIONS } from "../../services/widgetConfig";
 import type { AssistantPersonaMode, JarvisCoreState } from "../../types";
 import { JarvisCore } from "./JarvisCore";
 import {
@@ -102,6 +105,7 @@ export function JarvisPanel() {
     startupGreetingEnabled,
     startupGreetingText,
     audioFocusOwner,
+    widgetVisible,
     widgetToggleShortcut,
     universalAction,
     universalAppName,
@@ -111,6 +115,7 @@ export function JarvisPanel() {
     pendingSkillProposal,
     setJarvisPanelMode,
     toggleJarvisFullscreen,
+    setWidgetVisibleState,
     setAssistantName,
     setAssistantMode,
     setPendingVisionCapture,
@@ -391,12 +396,14 @@ export function JarvisPanel() {
     };
   }, [pushToast, setSessionWakeWordEnabled, wakeWordPhrase]);
 
-  // Global shortcuts: Widget shortcut (configurable), Cmd/Ctrl+Shift+J -> wake-word, Cmd/Ctrl+Shift+E -> Vision, Cmd/Ctrl+Shift+M -> Voice, Cmd/Ctrl+J -> Fullscreen HUD
+  // Global shortcuts: Widget shortcut (Cmd/Ctrl+Shift+M by default), Cmd/Ctrl+Shift+J -> wake-word, Cmd/Ctrl+Shift+E -> Vision, Cmd/Ctrl+Shift+V -> Voice, Cmd/Ctrl+J -> Fullscreen HUD
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (matchesWidgetToggleShortcut(e, widgetToggleShortcut)) {
         e.preventDefault();
-        void toggleWidgetWindow();
+        void toggleWidgetWindow()
+          .then((visibleNow) => setWidgetVisibleState(visibleNow))
+          .catch(() => {});
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "j") {
         e.preventDefault();
         const nextEnabled = !wakeWordEnabled;
@@ -418,7 +425,7 @@ export function JarvisPanel() {
             window.setTimeout(() => inputRef.current?.focus(), 60);
           }
         });
-      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "v") {
         e.preventDefault();
         void claimAudioFocus("main");
         if (jarvisPanelMode === "collapsed" && !focusModeActive) {
@@ -436,11 +443,13 @@ export function JarvisPanel() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     captureVisionScreenshot,
+    focusModeActive,
     jarvisPanelMode,
     live,
     pushToast,
     setJarvisPanelMode,
     setSessionWakeWordEnabled,
+    setWidgetVisibleState,
     toggleJarvisFullscreen,
     wakeWordEnabled,
     wakeWordPhrase,
@@ -726,11 +735,37 @@ export function JarvisPanel() {
 
           <button
             type="button"
-            onClick={() => void toggleWidgetWindow()}
-            title={`Открыть/скрыть виджет «Мини-Джарвис» (${widgetToggleShortcut})`}
-            className="p-1.5 rounded-md bg-[#12151C] hover:bg-[#171B24] border border-[#1F2430] text-cyan-300 hover:text-cyan-200 transition-colors"
+            onClick={() =>
+              void toggleWidgetWindow()
+                .then((visibleNow) => setWidgetVisibleState(visibleNow))
+                .catch((err) => {
+                  pushToast({
+                    type: "error",
+                    title: "Не удалось переключить виджет «Мини-Джарвис»",
+                    description: String(err),
+                  });
+                })
+            }
+            title={
+              widgetVisible
+                ? `Скрыть виджет «Мини-Джарвис» (${formatShortcutLabel(widgetToggleShortcut)})`
+                : `Открыть виджет «Мини-Джарвис» (${formatShortcutLabel(widgetToggleShortcut)})`
+            }
+            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium whitespace-nowrap transition-colors ${
+              widgetVisible
+                ? "bg-cyan-500/20 border-cyan-400/60 text-cyan-100 shadow-[0_0_12px_rgba(34,211,238,0.22)]"
+                : "bg-[#12151C] hover:bg-[#171B24] border-[#2B3345] text-cyan-200 hover:border-cyan-500/50"
+            }`}
           >
-            <PictureInPicture2 className="w-3.5 h-3.5" />
+            <PictureInPicture2 className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+            <span>Виджет</span>
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                widgetVisible
+                  ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]"
+                  : "bg-slate-600"
+              }`}
+            />
           </button>
 
           <button

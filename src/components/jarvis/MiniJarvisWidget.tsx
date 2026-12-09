@@ -39,6 +39,7 @@ import {
   setWidgetAlwaysOnTop,
 } from "../../services/tauri";
 import {
+  clampWidgetGeometryToScreen,
   matchesWidgetToggleShortcut,
   readStoredWidgetConfig,
   UNIVERSAL_ACTION_OPTIONS,
@@ -280,16 +281,23 @@ export function MiniJarvisWidget() {
         await win
           .setSize(new LogicalSize(targetSize.width, targetSize.height))
           .catch(() => {});
-        if (
-          typeof stored.x === "number" &&
-          typeof stored.y === "number" &&
-          Number.isFinite(stored.x) &&
-          Number.isFinite(stored.y)
-        ) {
-          await win
-            .setPosition(new LogicalPosition(stored.x, stored.y))
-            .catch(() => {});
+        const clamped = clampWidgetGeometryToScreen(
+          {
+            x: stored.x,
+            y: stored.y,
+            width: targetSize.width,
+            height: targetSize.height,
+          },
+          window.screen
+        );
+        if (clamped.wasReset) {
+          const healed = { ...stored, x: clamped.x, y: clamped.y };
+          writeStoredWidgetConfig(healed);
+          setCfg(healed);
         }
+        await win
+          .setPosition(new LogicalPosition(clamped.x, clamped.y))
+          .catch(() => {});
 
         const scheduleSave = (patch: Partial<typeof stored>) => {
           window.clearTimeout(saveTimer);
@@ -301,12 +309,22 @@ export function MiniJarvisWidget() {
           }, 180);
         };
 
-        unlistenMove = await win.onMoved((ev) => {
+        unlistenMove = await win.onMoved(async (ev) => {
+          const visibleNow = await win.isVisible().catch(() => true);
+          if (!visibleNow) return;
           const dpr = window.devicePixelRatio || 1;
-          scheduleSave({
-            x: Math.round(ev.payload.x / dpr),
-            y: Math.round(ev.payload.y / dpr),
-          });
+          const nextX = Math.round(ev.payload.x / dpr);
+          const nextY = Math.round(ev.payload.y / dpr);
+          const current = readStoredWidgetConfig();
+          const curW = current.collapsedCapsule ? WIDGET_CAPSULE_SIZE.width : current.width;
+          const curH = current.collapsedCapsule ? WIDGET_CAPSULE_SIZE.height : current.height;
+          const check = clampWidgetGeometryToScreen(
+            { x: nextX, y: nextY, width: curW, height: curH },
+            window.screen
+          );
+          if (!check.wasReset) {
+            scheduleSave({ x: check.x, y: check.y });
+          }
         });
         unlistenResize = await win.onResized((ev) => {
           const current = readStoredWidgetConfig();
@@ -537,13 +555,20 @@ export function MiniJarvisWidget() {
               height: nextCfg.height || WIDGET_EXPANDED_SIZE.height,
             };
         await win.setSize(new LogicalSize(size.width, size.height));
-        if (
-          typeof nextCfg.x === "number" &&
-          typeof nextCfg.y === "number" &&
-          Number.isFinite(nextCfg.x) &&
-          Number.isFinite(nextCfg.y)
-        ) {
-          await win.setPosition(new LogicalPosition(nextCfg.x, nextCfg.y)).catch(() => {});
+        const clamped = clampWidgetGeometryToScreen(
+          {
+            x: nextCfg.x,
+            y: nextCfg.y,
+            width: size.width,
+            height: size.height,
+          },
+          window.screen
+        );
+        await win.setPosition(new LogicalPosition(clamped.x, clamped.y)).catch(() => {});
+        if (clamped.wasReset) {
+          const healed = { ...nextCfg, x: clamped.x, y: clamped.y };
+          setCfg(healed);
+          writeStoredWidgetConfig(healed);
         }
         await setWidgetAlwaysOnTop(nextCfg.alwaysOnTop).catch(() => {});
       } catch {

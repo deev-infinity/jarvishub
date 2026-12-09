@@ -77,6 +77,7 @@ export function App() {
     refreshJobsAndRuns,
     refreshMemories,
     setAudioFocusOwner,
+    setWidgetVisibleState,
     setFocusModeActiveState,
     syncThreadsFromStorage,
     syncThreadsFromSqlite,
@@ -206,6 +207,12 @@ export function App() {
         );
 
         unlisteners.push(
+          await listen<{ visible?: boolean }>("jarvis-widget-visibility-changed", (ev) => {
+            setWidgetVisibleState(Boolean(ev.payload?.visible));
+          })
+        );
+
+        unlisteners.push(
           await listen<{ activeThreadId?: string; source?: string }>(
             "jarvis-threads-updated",
             (ev) => {
@@ -263,6 +270,7 @@ export function App() {
     refreshProjects,
     setActiveTransfer,
     setAudioFocusOwner,
+    setWidgetVisibleState,
     setFocusModeActiveState,
     syncThreadsFromSqlite,
     syncThreadsFromStorage,

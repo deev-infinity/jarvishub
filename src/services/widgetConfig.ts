@@ -49,9 +49,8 @@ export const UNIVERSAL_ACTION_OPTIONS: Array<{
   },
 ];
 
-export const DEFAULT_WIDGET_SHORTCUT = "CmdOrCtrl+Shift+W";
+export const DEFAULT_WIDGET_SHORTCUT = "CmdOrCtrl+Shift+M";
 export const WIDGET_SHORTCUT_OPTIONS = [
-  "CmdOrCtrl+Shift+W",
   "CmdOrCtrl+Shift+M",
   "CmdOrCtrl+Shift+K",
 ] as const;
@@ -90,8 +89,63 @@ export function matchesWidgetToggleShortcut(
   const normalized = normalizeWidgetShortcut(shortcut);
   const modPressed = Boolean(e.metaKey || e.ctrlKey);
   if (!modPressed || !e.shiftKey || e.altKey) return false;
-  const targetKey = normalized.split("+").pop()?.toLowerCase() ?? "w";
+  const targetKey = normalized.split("+").pop()?.toLowerCase() ?? "m";
   return e.key.toLowerCase() === targetKey;
+}
+
+export interface ScreenBoundsLike {
+  availLeft?: number;
+  availTop?: number;
+  availWidth: number;
+  availHeight: number;
+}
+
+export function clampWidgetGeometryToScreen(
+  geom: {
+    x?: number | null;
+    y?: number | null;
+    width: number;
+    height: number;
+  },
+  screen?: ScreenBoundsLike | null
+): { x: number; y: number; wasReset: boolean } {
+  const availLeft = Number.isFinite(screen?.availLeft) ? Math.round(screen?.availLeft ?? 0) : 0;
+  const availTop = Number.isFinite(screen?.availTop) ? Math.round(screen?.availTop ?? 0) : 0;
+  const availWidth =
+    screen && Number.isFinite(screen.availWidth) && screen.availWidth > 100
+      ? Math.round(screen.availWidth)
+      : 1440;
+  const availHeight =
+    screen && Number.isFinite(screen.availHeight) && screen.availHeight > 100
+      ? Math.round(screen.availHeight)
+      : 900;
+
+  const winW = Math.max(180, Math.round(geom.width || WIDGET_EXPANDED_SIZE.width));
+  const winH = Math.max(64, Math.round(geom.height || WIDGET_EXPANDED_SIZE.height));
+  const safeX = Math.max(availLeft + 12, availLeft + availWidth - winW - 24);
+  const maxY = Math.max(availTop + 12, availTop + availHeight - winH - 16);
+  const safeY = Math.min(availTop + 48, maxY);
+
+  if (
+    typeof geom.x !== "number" ||
+    typeof geom.y !== "number" ||
+    !Number.isFinite(geom.x) ||
+    !Number.isFinite(geom.y)
+  ) {
+    return { x: safeX, y: safeY, wasReset: true };
+  }
+
+  const x = Math.round(geom.x);
+  const y = Math.round(geom.y);
+  const minOverlapX = Math.max(40, Math.min(120, Math.floor(winW / 2)));
+  const minOverlapY = Math.max(24, Math.min(48, Math.floor(winH / 2)));
+  const overlapX = Math.min(x + winW, availLeft + availWidth) - Math.max(x, availLeft);
+  const overlapY = Math.min(y + winH, availTop + availHeight) - Math.max(y, availTop);
+
+  if (overlapX >= minOverlapX && overlapY >= minOverlapY && y >= availTop - 8) {
+    return { x, y, wasReset: false };
+  }
+  return { x: safeX, y: safeY, wasReset: true };
 }
 
 export function readStoredWidgetConfig(): WidgetWindowConfig {

@@ -11,7 +11,7 @@ pub fn setup_tray(app: &AppHandle, server_port: u16) -> Result<(), Box<dyn std::
         "toggle_widget",
         "Мини-Джарвис (Виджет)",
         true,
-        Some("CmdOrCtrl+Shift+W"),
+        Some("CmdOrCtrl+Shift+M"),
     )?;
     let toggle_wake_item = MenuItem::with_id(
         app,

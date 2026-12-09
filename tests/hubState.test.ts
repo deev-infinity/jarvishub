@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_WIDGET_SHORTCUT,
+  clampWidgetGeometryToScreen,
   formatShortcutLabel,
   matchesWidgetToggleShortcut,
+  normalizeWidgetShortcut,
   readStoredWidgetConfig,
   readUniversalButtonConfig,
   UNIVERSAL_ACTION_OPTIONS,
@@ -756,20 +758,40 @@ test("resizable 3-column layout clamps and persists config, and UX memory format
   assert.ok(memPrompt.includes("Открывать ссылки в Opera"));
 });
 
-test("Mini-Jarvis widget config persists geometry, alwaysOnTop, capsule state, and matches shortcuts", () => {
-  assert.equal(formatShortcutLabel("CmdOrCtrl+Shift+W"), "⌘/Ctrl+⇧+W");
+test("Mini-Jarvis widget config persists geometry, alwaysOnTop, capsule state, validates bounds, and matches shortcuts", () => {
+  assert.equal(DEFAULT_WIDGET_SHORTCUT, "CmdOrCtrl+Shift+M");
+  assert.equal(normalizeWidgetShortcut("CmdOrCtrl+Shift+W"), "CmdOrCtrl+Shift+M");
+  assert.equal(formatShortcutLabel("CmdOrCtrl+Shift+M"), "⌘/Ctrl+⇧+M");
   assert.equal(
-    matchesWidgetToggleShortcut({ metaKey: true, shiftKey: true, key: "w" }, DEFAULT_WIDGET_SHORTCUT),
+    matchesWidgetToggleShortcut({ metaKey: true, shiftKey: true, key: "m" }, DEFAULT_WIDGET_SHORTCUT),
     true
   );
   assert.equal(
-    matchesWidgetToggleShortcut({ ctrlKey: true, shiftKey: true, key: "m" }, "CmdOrCtrl+Shift+M"),
+    matchesWidgetToggleShortcut({ ctrlKey: true, shiftKey: true, key: "k" }, "CmdOrCtrl+Shift+K"),
     true
   );
   assert.equal(
-    matchesWidgetToggleShortcut({ metaKey: true, shiftKey: false, key: "w" }, DEFAULT_WIDGET_SHORTCUT),
+    matchesWidgetToggleShortcut({ metaKey: true, shiftKey: false, key: "m" }, DEFAULT_WIDGET_SHORTCUT),
     false
   );
+
+  // Off-screen or null coordinates reset cleanly inside visible display bounds
+  const screen = { availLeft: 0, availTop: 25, availWidth: 1440, availHeight: 875 };
+  const offscreen = clampWidgetGeometryToScreen(
+    { x: 2400, y: 120, width: 356, height: 500 },
+    screen
+  );
+  assert.equal(offscreen.wasReset, true);
+  assert.equal(offscreen.x, 1440 - 356 - 24);
+  assert.equal(offscreen.y, 25 + 48);
+
+  const visible = clampWidgetGeometryToScreen(
+    { x: 960, y: 120, width: 356, height: 500 },
+    screen
+  );
+  assert.equal(visible.wasReset, false);
+  assert.equal(visible.x, 960);
+  assert.equal(visible.y, 120);
 
   const storeMap = new Map<string, string>();
   const g = globalThis as unknown as {

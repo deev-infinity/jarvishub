@@ -687,6 +687,10 @@ export async function toggleWidgetWindow(): Promise<boolean> {
   return invoke<boolean>("toggle_widget_window_cmd");
 }
 
+export async function isWidgetVisible(): Promise<boolean> {
+  return invoke<boolean>("is_widget_visible_cmd");
+}
+
 export async function setWidgetAlwaysOnTop(alwaysOnTop: boolean): Promise<boolean> {
   return invoke<boolean>("set_widget_always_on_top", { alwaysOnTop });
 }

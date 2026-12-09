@@ -38,9 +38,9 @@ use commands::skills::{
 };
 use commands::vision::{capture_screen, get_active_window_context};
 use commands::widget::{
-    claim_audio_focus, get_audio_focus_owner, hide_widget_window_cmd, open_main_window_cmd,
-    open_widget_window_cmd, set_main_always_on_top, set_main_focus_mode, set_widget_always_on_top,
-    toggle_widget_window_cmd, AudioFocusState, FocusModeState,
+    claim_audio_focus, get_audio_focus_owner, hide_widget_window_cmd, is_widget_visible_cmd,
+    open_main_window_cmd, open_widget_window_cmd, set_main_always_on_top, set_main_focus_mode,
+    set_widget_always_on_top, toggle_widget_window_cmd, AudioFocusState, FocusModeState,
 };
 use db::{get_db_url, get_default_drop_dir, get_default_transfer_dir};
 use network::client::{
@@ -216,6 +216,7 @@ pub fn run() {
             open_widget_window_cmd,
             hide_widget_window_cmd,
             toggle_widget_window_cmd,
+            is_widget_visible_cmd,
             set_widget_always_on_top,
             set_main_focus_mode,
             set_main_always_on_top,
